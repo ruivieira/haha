@@ -162,7 +162,7 @@ pub const PermissionChannel = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         self.answer_slot = value;
-        self.cond.signal(self.io);
+        self.cond.broadcast(self.io);
     }
 
     pub fn wait(self: *PermissionChannel) ?permissions.Answer {
@@ -2889,6 +2889,45 @@ test "chat ui compact request does not publish the turn slot" {
         var owned = msg;
         owned.deinit(a);
     }
+}
+
+test "permission answer broadcasts to wake a foreground waiter" {
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = std.testing.allocator;
+    defer channel.deinit();
+    const id = try channel.register("t-1", "task t-1: probe");
+
+    const Waiters = struct {
+        fn waitId(ch: *PermissionChannel, req_id: u64, out: *?permissions.Answer) void {
+            out.* = ch.waitId(req_id);
+        }
+        fn waitFg(ch: *PermissionChannel, out: *?permissions.Answer) void {
+            out.* = ch.wait();
+        }
+        fn watchdog(ch: *PermissionChannel, done: *std.atomic.Value(bool)) void {
+            var waited: u64 = 0;
+            while (waited < 1000) : (waited += 10) {
+                if (done.load(.acquire)) return;
+                std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+            ch.close();
+        }
+    };
+    var task_answer: ?permissions.Answer = null;
+    var fg_answer: ?permissions.Answer = null;
+    var done = std.atomic.Value(bool).init(false);
+    const task_thread = try std.Thread.spawn(.{}, Waiters.waitId, .{ &channel, id, &task_answer });
+    const fg_thread = try std.Thread.spawn(.{}, Waiters.waitFg, .{ &channel, &fg_answer });
+    const watchdog = try std.Thread.spawn(.{}, Waiters.watchdog, .{ &channel, &done });
+    std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+    channel.answer(.allow_once);
+    fg_thread.join();
+    try std.testing.expectEqual(permissions.Answer.allow_once, fg_answer.?);
+    channel.answerId(id, .deny);
+    task_thread.join();
+    done.store(true, .release);
+    watchdog.join();
+    try std.testing.expectEqual(permissions.Answer.deny, task_answer.?);
 }
 
 test "permission broker routes concurrent task requests by id and cancels per task" {
