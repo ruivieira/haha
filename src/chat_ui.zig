@@ -560,6 +560,12 @@ pub fn handleEventWithPermission(
         switch (ev) {
             .key_press => |key| {
                 if (key.matches('c', .{ .ctrl = true })) {
+                    if (quitNeedsConfirm(s)) {
+                        s.quit = false;
+                        s.quit_armed = true;
+                        s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
+                        return .Redraw;
+                    }
                     if (perm) |p| p.cancel();
                     s.clearPermission();
                     s.quit = true;
@@ -985,12 +991,16 @@ fn sendChatRequestCb(ctx: ?*anyopaque, req: ui.ChatRequest) bool {
     return true;
 }
 
+fn quitNeedsConfirm(s: *ui.UiState) bool {
+    return s.hasRunningTasks() and !s.quit_armed;
+}
+
 pub fn gateQuit(s: *ui.UiState, act: tui.Action) tui.Action {
     if (act != .Quit) {
         s.quit_armed = false;
         return act;
     }
-    if (s.hasRunningTasks() and !s.quit_armed) {
+    if (quitNeedsConfirm(s)) {
         s.quit = false;
         s.quit_armed = true;
         s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
@@ -2350,6 +2360,85 @@ test "chat ui permission ctrl-c denies and quits" {
     try std.testing.expect(s.quit);
     try std.testing.expect(!s.permissionPending());
     try std.testing.expectEqual(permissions.Answer.deny, perm.wait().?);
+}
+
+test "chat ui permission ctrl-c gates quit while tasks are running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    const runtime = tasks.fallbackRuntime(cfg, base, registry.permissions);
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const manager = try tasks.TaskManager.init(a, std.testing.io, runtime, "chat-quit-gate", .{});
+    defer manager.deinit();
+    switch (manager.handleRun(a, "{\"description\":\"running\",\"prompt\":\"work\",\"background\":true}")) {
+        .ok => |json| a.free(json),
+        .err => return error.TestUnexpectedResult,
+    }
+    var waited: u64 = 0;
+    while (waited < 2000 and manager.activeCount() == 0) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(manager.activeCount() > 0);
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var perm = PermissionChannel.init(std.testing.io);
+    defer perm.deinit();
+    perm.arm();
+    const scopes = [_][]const u8{"ls"};
+    _ = ui.onMsg(&s, .{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes } });
+    try std.testing.expect(s.permissionPending());
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('c', .{ .ctrl = true }), &ch, &perm));
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expect(!perm.isCancelled());
+    try std.testing.expect(s.quit_armed);
+    try std.testing.expect(!s.quit);
+
+    try std.testing.expectEqual(tui.Action.Quit, handleEventWithPermission(&s, keyEvent('c', .{ .ctrl = true }), &ch, &perm));
+    try std.testing.expect(s.quit);
+    try std.testing.expect(!s.permissionPending());
+    try std.testing.expect(perm.isCancelled());
 }
 
 test "chat ui slash yolo and permissions use the manager" {
