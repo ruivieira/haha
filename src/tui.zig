@@ -1870,6 +1870,13 @@ fn tryRecvParamCount(comptime Child: type) usize {
     };
 }
 
+fn msgHasDeinit(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(T, "deinit"),
+        else => false,
+    };
+}
+
 fn pollMessage(comptime Msg: type, src: anytype) ?Msg {
     const SrcT = @TypeOf(src);
     const Child = switch (@typeInfo(SrcT)) {
@@ -1951,6 +1958,9 @@ pub fn run(
         while (true) {
             const maybe_msg = pollMessage(Msg, src_ptr);
             const msg = maybe_msg orelse break;
+            defer {
+                if (comptime msgHasDeinit(Msg)) msg.deinit(allocator);
+            }
             const act = onMsgFn(state, msg);
             if (act == .Quit) {
                 result = .Quit;

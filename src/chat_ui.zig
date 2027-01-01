@@ -35,7 +35,9 @@ pub const ChatChannel = struct {
     }
 
     pub fn deinit(self: *ChatChannel) void {
+        for (self.queue.items) |req| req.deinit(self.allocator);
         self.queue.deinit(self.allocator);
+        self.queue = .empty;
     }
 
     pub fn send(self: *ChatChannel, req: ui.ChatRequest) anyerror!void {
@@ -88,7 +90,9 @@ pub const UiQueue = struct {
     }
 
     pub fn deinit(self: *UiQueue) void {
+        for (self.queue.items) |msg| msg.deinit(self.allocator);
         self.queue.deinit(self.allocator);
+        self.queue = .empty;
     }
 
     pub fn send(self: *UiQueue, msg: ui.UiMsg) !void {
@@ -195,6 +199,7 @@ pub fn handleEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8, ch: *Chat
         return .Quit;
     }
     if (s.prompt.takeSubmission()) |text| {
+        defer s.allocator.free(text);
         return submitPrompt(s, text, ch);
     }
     return act;
@@ -218,6 +223,7 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
             if (s.busy) return .Redraw;
             if (s.startCompact()) |req| {
                 ch.send(req) catch {
+                    req.deinit(s.allocator);
                     s.onCompactFailed("chat worker is not running");
                     return .Redraw;
                 };
@@ -229,6 +235,7 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
             if (s.busy) return .Redraw;
             const req = s.startTurn(text);
             ch.send(req) catch {
+                req.deinit(s.allocator);
                 s.onFailed("chat worker is not running");
                 return .Redraw;
             };
@@ -282,8 +289,16 @@ const WorkerCtx = struct {
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) void {
-        self.ui_queue.send(msg) catch {};
+        self.ui_queue.send(msg) catch {
+            msg.deinit(self.allocator);
+            return;
+        };
         self.wake.waker().wake();
+    }
+
+    fn pushClonedWake(self: *WorkerCtx, msg: ui.UiMsg) void {
+        const owned = msg.clone(self.allocator) catch return;
+        self.pushWake(owned);
     }
 };
 
@@ -297,7 +312,9 @@ fn isCancelled(err: agent.Error) bool {
 fn workerEvent(raw: ?*anyopaque, ev: agent.Event) bool {
     const ctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
     if (ctx.stop.load(.acquire)) return false;
-    ctx.pushWake(eventMsg(ev));
+    const borrowed = eventMsg(ev);
+    const msg = borrowed.clone(ctx.allocator) catch return false;
+    ctx.pushWake(msg);
     return true;
 }
 
@@ -305,11 +322,15 @@ fn workerMain(ctx: *WorkerCtx) void {
     while (true) {
         if (ctx.stop.load(.acquire)) break;
         const req = ctx.channel.recvBlocking(ctx.io) orelse break;
+        defer req.deinit(ctx.allocator);
         if (ctx.stop.load(.acquire)) break;
+        var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent };
         if (req.compact) {
             switch (agent.compact(
-                ctx.allocator,
+                arena,
                 ctx.registry,
                 ctx.cfg,
                 ctx.system_prompt,
@@ -319,7 +340,7 @@ fn workerMain(ctx: *WorkerCtx) void {
             )) {
                 .ok => |outcome| {
                     if (ctx.stop.load(.acquire)) break;
-                    ctx.pushWake(.{ .Compacted = .{
+                    ctx.pushClonedWake(.{ .Compacted = .{
                         .messages = outcome.messages,
                         .usage = outcome.usage,
                         .gauge = outcome.gauge,
@@ -327,14 +348,14 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
                 .err => |err| {
                     if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
-                        const message = agent.describe(ctx.allocator, err) catch "unknown error";
-                        ctx.pushWake(.{ .CompactFailed = .{ .message = message } });
+                        const message = agent.describe(arena, err) catch "unknown error";
+                        ctx.pushClonedWake(.{ .CompactFailed = .{ .message = message } });
                     }
                 },
             }
         } else {
             switch (agent.runTurn(
-                ctx.allocator,
+                arena,
                 ctx.io,
                 ctx.registry,
                 ctx.cfg,
@@ -346,11 +367,11 @@ fn workerMain(ctx: *WorkerCtx) void {
                 .ok => |outcome| {
                     if (ctx.stop.load(.acquire)) break;
                     if (outcome.limit_reached) |limit| {
-                        if (agent.limitNotice(ctx.allocator, limit)) |notice| {
-                            ctx.pushWake(.{ .Notice = .{ .text = notice } });
+                        if (agent.limitNotice(arena, limit)) |notice| {
+                            ctx.pushClonedWake(.{ .Notice = .{ .text = notice } });
                         } else |_| {}
                     }
-                    ctx.pushWake(.{ .Done = .{
+                    ctx.pushClonedWake(.{ .Done = .{
                         .messages = outcome.messages,
                         .usage = outcome.usage,
                         .gauge = outcome.gauge,
@@ -358,8 +379,8 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
                 .err => |err| {
                     if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
-                        const message = agent.describe(ctx.allocator, err) catch "unknown error";
-                        ctx.pushWake(.{ .Failed = .{ .message = message } });
+                        const message = agent.describe(arena, err) catch "unknown error";
+                        ctx.pushClonedWake(.{ .Failed = .{ .message = message } });
                     }
                 },
             }
@@ -379,6 +400,7 @@ pub fn run(
     system_prompt: []const u8,
 ) !void {
     var state = ui.UiState.new(allocator, cfg.model_spec);
+    defer state.deinit();
     const caps = terminal.capsFromEnv(env);
     zellij_mode = caps.mux == .Zellij;
 
@@ -439,6 +461,10 @@ fn mouseEvent(kind: u8, button: u8, row: u32) terminal.Event {
 }
 
 const empty_rx: [0]u8 = .{};
+
+fn appendHistory(s: *ui.UiState, message: provider.Message) !void {
+    try s.session.history.append(s.session.allocator, try message.clone(s.session.allocator));
+}
 
 fn requestBody(req: http_client.ClientRequest) []const u8 {
     return req.body;
@@ -777,8 +803,8 @@ test "chat ui slash compact sends a compact request without a user turn" {
     var s = ui.UiState.new(a, "test/test-model");
     var ch = ChatChannel.init(a, std.testing.io);
     defer ch.deinit();
-    try s.session.history.append(a, .{ .role = "user", .content = "hi" });
-    try s.session.history.append(a, .{ .role = "assistant", .content = "ok" });
+    try appendHistory(&s, .{ .role = "user", .content = "hi" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "ok" });
     s.session.gauge = .{ .measured = 100, .appended = 0 };
     const entries_before = s.entries.items.len;
     try s.prompt.input.setText("/compact");
@@ -895,8 +921,8 @@ test "chat ui end to end compact streams notices and rebuilds session" {
     ;
     http_client.stubOnPost("/v1/chat/completions", 200, summary_body);
     var s = ui.UiState.new(a, "test/test-model");
-    try s.session.history.append(a, .{ .role = "user", .content = "first topic" });
-    try s.session.history.append(a, .{ .role = "assistant", .content = "did work" });
+    try appendHistory(&s, .{ .role = "user", .content = "first topic" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "did work" });
     s.session.gauge = .{ .measured = 123, .appended = 45 };
     _ = s.startCompact();
     const system_prompt = "test system prompt";
@@ -941,4 +967,137 @@ fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
     registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
     return registry;
+}
+
+test "chat ui msg clone and deinit own every variant allocation" {
+    const a = std.testing.allocator;
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{
+            .role = "assistant",
+            .content = "ok",
+            .tool_calls = &.{.{ .id = "c1", .kind = "function", .function = .{ .name = "bash", .arguments = "{}" } }},
+            .tool_call_id = "call-1",
+        },
+    };
+    const samples = [_]ui.UiMsg{
+        .{ .ThinkingDelta = .{ .text = "think" } },
+        .{ .Delta = .{ .text = "delta" } },
+        .{ .ToolPending = .{ .id = "c1", .name = "bash" } },
+        .{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "ls" } },
+        .{ .ToolResult = .{
+            .id = "c1",
+            .name = "bash",
+            .text = "out",
+            .output = "out",
+            .annotation = "Exit code: 0",
+            .is_error = false,
+        } },
+        .AssistantStart,
+        .{ .Notice = .{ .text = "notice" } },
+        .{ .Done = .{
+            .messages = messages[0..],
+            .usage = .{ .input = 1, .output = 2, .cache_read = 3 },
+            .gauge = .{ .measured = 4, .appended = 5 },
+        } },
+        .{ .Failed = .{ .message = "failed" } },
+        .{ .Compacted = .{
+            .messages = messages[0..],
+            .usage = null,
+            .gauge = .{},
+        } },
+        .{ .CompactFailed = .{ .message = "compact failed" } },
+        .{ .CompactionStarted = .{ .before_tokens = 10, .context_window = 100 } },
+        .{ .CompactionDone = .{
+            .before_tokens = 10,
+            .after_tokens = 5,
+            .context_window = 100,
+            .summary = "short",
+        } },
+    };
+    for (samples) |sample| {
+        const cloned = try sample.clone(a);
+        cloned.deinit(a);
+    }
+}
+
+test "chat ui channels free queued requests and messages on deinit" {
+    const a = std.testing.allocator;
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    const req = state.startTurn("queued");
+    try ch.send(req);
+    try std.testing.expectEqual(@as(usize, 1), ch.queue.items.len);
+
+    var q = UiQueue.init(a, std.testing.io);
+    defer q.deinit();
+    const borrowed_notice = ui.UiMsg{ .Notice = .{ .text = "queued notice" } };
+    try q.send(try borrowed_notice.clone(a));
+    const messages = [_]provider.Message{.{ .role = "user", .content = "queued message" }};
+    const borrowed_done = ui.UiMsg{ .Done = .{
+        .messages = messages[0..],
+        .usage = null,
+        .gauge = .{},
+    } };
+    try q.send(try borrowed_done.clone(a));
+    try std.testing.expectEqual(@as(usize, 2), q.queue.items.len);
+}
+
+test "chat ui worker handles a request and releases all allocations" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+    http_client.stubReset(4);
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hello"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    var wake = try terminal.WakeChannel.open(a);
+    defer wake.close();
+
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    const req = state.startTurn("hi");
+    try channel.send(req);
+    channel.close(std.testing.io);
+
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .ui_queue = &ui_queue,
+        .wake = &wake,
+    };
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    worker.join();
+    wake.drain();
+
+    var saw_done = false;
+    while (ui_queue.tryRecv()) |msg| {
+        var owned = msg;
+        if (owned == .Done) saw_done = true;
+        _ = ui.onMsg(&state, owned);
+        owned.deinit(a);
+    }
+    try std.testing.expect(saw_done);
+    try std.testing.expect(!state.busy);
+    try std.testing.expectEqual(@as(usize, 2), state.session.history.items.len);
+    try std.testing.expectEqualStrings("Hello", state.session.history.items[1].content);
 }

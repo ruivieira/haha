@@ -74,6 +74,10 @@ pub const ChatRequest = struct {
     messages: []const provider.Message,
     gauge: context.Gauge,
     compact: bool,
+
+    pub fn deinit(self: ChatRequest, allocator: std.mem.Allocator) void {
+        provider.freeMessages(allocator, self.messages);
+    }
 };
 
 pub const UiMsg = union(enum) {
@@ -110,6 +114,104 @@ pub const UiMsg = union(enum) {
         context_window: u64,
         summary: []const u8,
     },
+
+    pub fn clone(self: UiMsg, allocator: std.mem.Allocator) !UiMsg {
+        return switch (self) {
+            .ThinkingDelta => |m| .{ .ThinkingDelta = .{ .text = try allocator.dupe(u8, m.text) } },
+            .Delta => |m| .{ .Delta = .{ .text = try allocator.dupe(u8, m.text) } },
+            .ToolPending => |m| blk: {
+                const id = try allocator.dupe(u8, m.id);
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, m.name);
+                break :blk .{ .ToolPending = .{ .id = id, .name = name } };
+            },
+            .ToolCall => |m| blk: {
+                const id = try allocator.dupe(u8, m.id);
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, m.name);
+                errdefer allocator.free(name);
+                const summary = try allocator.dupe(u8, m.summary);
+                break :blk .{ .ToolCall = .{ .id = id, .name = name, .summary = summary } };
+            },
+            .ToolResult => |m| blk: {
+                const id = try allocator.dupe(u8, m.id);
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, m.name);
+                errdefer allocator.free(name);
+                const text = try allocator.dupe(u8, m.text);
+                errdefer allocator.free(text);
+                const output = try allocator.dupe(u8, m.output);
+                errdefer allocator.free(output);
+                const annotation = try allocator.dupe(u8, m.annotation);
+                break :blk .{ .ToolResult = .{
+                    .id = id,
+                    .name = name,
+                    .text = text,
+                    .output = output,
+                    .annotation = annotation,
+                    .is_error = m.is_error,
+                } };
+            },
+            .AssistantStart => .AssistantStart,
+            .Notice => |m| .{ .Notice = .{ .text = try allocator.dupe(u8, m.text) } },
+            .Done => |m| .{ .Done = .{
+                .messages = try cloneMessagesFallible(allocator, m.messages),
+                .usage = m.usage,
+                .gauge = m.gauge,
+            } },
+            .Failed => |m| .{ .Failed = .{ .message = try allocator.dupe(u8, m.message) } },
+            .Compacted => |m| .{ .Compacted = .{
+                .messages = try cloneMessagesFallible(allocator, m.messages),
+                .usage = m.usage,
+                .gauge = m.gauge,
+            } },
+            .CompactFailed => |m| .{ .CompactFailed = .{ .message = try allocator.dupe(u8, m.message) } },
+            .CompactionStarted => |m| .{ .CompactionStarted = .{
+                .before_tokens = m.before_tokens,
+                .context_window = m.context_window,
+            } },
+            .CompactionDone => |m| blk: {
+                const summary = try allocator.dupe(u8, m.summary);
+                break :blk .{ .CompactionDone = .{
+                    .before_tokens = m.before_tokens,
+                    .after_tokens = m.after_tokens,
+                    .context_window = m.context_window,
+                    .summary = summary,
+                } };
+            },
+        };
+    }
+
+    pub fn deinit(self: UiMsg, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .ThinkingDelta => |m| allocator.free(m.text),
+            .Delta => |m| allocator.free(m.text),
+            .ToolPending => |m| {
+                allocator.free(m.id);
+                allocator.free(m.name);
+            },
+            .ToolCall => |m| {
+                allocator.free(m.id);
+                allocator.free(m.name);
+                allocator.free(m.summary);
+            },
+            .ToolResult => |m| {
+                allocator.free(m.id);
+                allocator.free(m.name);
+                allocator.free(m.text);
+                allocator.free(m.output);
+                allocator.free(m.annotation);
+            },
+            .AssistantStart => {},
+            .Notice => |m| allocator.free(m.text),
+            .Done => |m| provider.freeMessages(allocator, m.messages),
+            .Failed => |m| allocator.free(m.message),
+            .Compacted => |m| provider.freeMessages(allocator, m.messages),
+            .CompactFailed => |m| allocator.free(m.message),
+            .CompactionStarted => {},
+            .CompactionDone => |m| allocator.free(m.summary),
+        }
+    }
 };
 
 pub const UiState = struct {
@@ -130,6 +232,7 @@ pub const UiState = struct {
     turn_start: ?u64 = null,
     view_h: u16 = 0,
     model_spec: []const u8,
+    line_arena: std.heap.ArenaAllocator,
     quit: bool = false,
     repaint: bool = false,
 
@@ -137,16 +240,32 @@ pub const UiState = struct {
         var sess = session.Session.init(allocator);
         const model_copy = dupeString(allocator, model_spec);
         const hint = buildPromptHint(allocator, model_copy, &sess);
+        defer allocator.free(hint);
         return .{
             .allocator = allocator,
             .session = sess,
             .prompt = prompt.PromptState.new(allocator, hint),
             .model_spec = model_copy,
+            .line_arena = std.heap.ArenaAllocator.init(allocator),
         };
+    }
+
+    pub fn deinit(self: *UiState) void {
+        for (self.entries.items) |entry| freeEntry(self.allocator, entry);
+        self.entries.deinit(self.allocator);
+        self.entries = .empty;
+        self.prompt.deinit();
+        self.session.deinit();
+        self.allocator.free(self.model_spec);
+        self.model_spec = "";
+        self.line_arena.deinit();
+        self.lines = .empty;
+        self.entry_starts = .empty;
     }
 
     pub fn refreshHint(self: *UiState) void {
         const hint = buildPromptHint(self.allocator, self.model_spec, &self.session);
+        defer self.allocator.free(hint);
         self.prompt.setHint(hint) catch {};
     }
 
@@ -197,6 +316,19 @@ pub const UiState = struct {
         };
     }
 
+    fn dropEntriesFrom(self: *UiState, start: usize) void {
+        if (start >= self.entries.items.len) return;
+        for (self.entries.items[start..]) |entry| freeEntry(self.allocator, entry);
+        self.entries.items.len = start;
+    }
+
+    fn resetLineCache(self: *UiState) void {
+        _ = self.line_arena.reset(.retain_capacity);
+        self.lines = .empty;
+        self.entry_starts = .empty;
+        self.lines_width = 0;
+    }
+
     fn finishThinking(self: *UiState, drop_empty: bool) void {
         if (self.active_thinking) |idx| {
             self.active_thinking = null;
@@ -205,7 +337,9 @@ pub const UiState = struct {
                 if (self.entries.items[i].kind == .Thinking) {
                     const empty = self.entries.items[i].text.len == 0;
                     if (drop_empty and empty and i + 1 == self.entries.items.len) {
+                        const dropped = self.entries.items[i];
                         self.entries.items.len = i;
+                        freeEntry(self.allocator, dropped);
                         if (self.focused_block) |f| {
                             const flen: u64 = @intCast(self.entries.items.len);
                             if (f >= flen) self.focused_block = null;
@@ -235,7 +369,9 @@ pub const UiState = struct {
             const i: usize = @intCast(idx);
             if (i < self.entries.items.len and self.entries.items[i].kind == .Thinking) {
                 const old = self.entries.items[i].text;
-                self.entries.items[i].text = concatText(self.allocator, old, src);
+                const next = concatText(self.allocator, old, src);
+                self.allocator.free(old);
+                self.entries.items[i].text = next;
                 self.entries.items[i].status = .Running;
                 self.lines_dirty = true;
                 return;
@@ -256,7 +392,9 @@ pub const UiState = struct {
             const i: usize = @intCast(idx);
             if (i < self.entries.items.len and self.entries.items[i].kind == .Assistant) {
                 const old = self.entries.items[i].text;
-                self.entries.items[i].text = concatText(self.allocator, old, src);
+                const next = concatText(self.allocator, old, src);
+                self.allocator.free(old);
+                self.entries.items[i].text = next;
                 self.lines_dirty = true;
                 return;
             }
@@ -275,7 +413,9 @@ pub const UiState = struct {
                     self.entries.items[i].text.len == 0 and
                     i + 1 == self.entries.items.len)
                 {
+                    const dropped = self.entries.items[i];
                     self.entries.items.len = i;
+                    freeEntry(self.allocator, dropped);
                 }
             }
             self.active_entry = null;
@@ -314,8 +454,14 @@ pub const UiState = struct {
             i -= 1;
             const entry = &self.entries.items[i];
             if (entry.kind == .Tool and entry.pending and std.mem.eql(u8, entry.id, id)) {
-                if (name.len > 0) entry.name = dupeString(self.allocator, name);
+                if (name.len > 0) {
+                    const old_name = entry.name;
+                    entry.name = dupeString(self.allocator, name);
+                    self.allocator.free(old_name);
+                }
+                const old_summary = entry.summary;
                 entry.summary = dupeString(self.allocator, summary);
+                self.allocator.free(old_summary);
                 entry.status = .Running;
                 entry.pending = false;
                 self.lines_dirty = true;
@@ -359,9 +505,15 @@ pub const UiState = struct {
             }
         }
         if (found) |fi| {
+            const old_text = self.entries.items[fi].text;
+            const old_output = self.entries.items[fi].output;
+            const old_annotation = self.entries.items[fi].annotation;
             self.entries.items[fi].text = dupeString(self.allocator, src);
             self.entries.items[fi].output = dupeString(self.allocator, output);
             self.entries.items[fi].annotation = dupeString(self.allocator, annotation);
+            self.allocator.free(old_text);
+            self.allocator.free(old_output);
+            self.allocator.free(old_annotation);
             self.entries.items[fi].status = status;
             self.entries.items[fi].expanded = false;
         } else {
@@ -441,14 +593,18 @@ pub const UiState = struct {
         self.turn_start = null;
         self.busy = false;
         self.prompt.locked = false;
-        _ = self.pushEntry(.Error, fmtAlloc(self.allocator, "error: {s}", .{message}));
+        const text = fmtAlloc(self.allocator, "error: {s}", .{message});
+        defer self.allocator.free(text);
+        _ = self.pushEntry(.Error, text);
         self.clampFocus();
         self.follow_tail = true;
         self.refreshHint();
     }
 
     pub fn onCompactionStarted(self: *UiState, before_tokens: u64, context_window: u64) void {
-        _ = self.pushEntry(.System, fmtAlloc(self.allocator, "compacting context: {d} / {d} tokens", .{ before_tokens, context_window }));
+        const text = fmtAlloc(self.allocator, "compacting context: {d} / {d} tokens", .{ before_tokens, context_window });
+        defer self.allocator.free(text);
+        _ = self.pushEntry(.System, text);
         self.follow_tail = true;
     }
 
@@ -461,7 +617,9 @@ pub const UiState = struct {
     ) void {
         _ = context_window;
         _ = summary;
-        _ = self.pushEntry(.System, fmtAlloc(self.allocator, "compacted context: {d} -> {d} tokens", .{ before_tokens, after_tokens }));
+        const text = fmtAlloc(self.allocator, "compacted context: {d} -> {d} tokens", .{ before_tokens, after_tokens });
+        defer self.allocator.free(text);
+        _ = self.pushEntry(.System, text);
         self.follow_tail = true;
     }
 
@@ -469,7 +627,7 @@ pub const UiState = struct {
         if (self.turn_start) |start| {
             const s_idx: usize = @intCast(start);
             if (s_idx < self.entries.items.len) {
-                self.entries.items.len = s_idx + 1;
+                self.dropEntriesFrom(s_idx + 1);
                 self.lines_dirty = true;
             }
         }
@@ -479,7 +637,9 @@ pub const UiState = struct {
         self.session.rollbackUser();
         self.busy = false;
         self.prompt.locked = false;
-        _ = self.pushEntry(.Error, fmtAlloc(self.allocator, "error: {s}", .{message}));
+        const text = fmtAlloc(self.allocator, "error: {s}", .{message});
+        defer self.allocator.free(text);
+        _ = self.pushEntry(.Error, text);
         self.clampFocus();
         self.follow_tail = true;
         self.refreshHint();
@@ -487,6 +647,7 @@ pub const UiState = struct {
 
     pub fn showUsage(self: *UiState) void {
         const line = self.session.usageLine() catch "";
+        defer self.allocator.free(line);
         _ = self.pushEntry(.System, line);
         self.follow_tail = true;
     }
@@ -494,9 +655,9 @@ pub const UiState = struct {
     pub fn clearConversation(self: *UiState) void {
         self.repaint = true;
         self.session.clear();
+        for (self.entries.items) |entry| freeEntry(self.allocator, entry);
         self.entries.clearRetainingCapacity();
-        self.lines.clearRetainingCapacity();
-        self.entry_starts.clearRetainingCapacity();
+        self.resetLineCache();
         self.lines_dirty = true;
         self.active_entry = null;
         self.active_thinking = null;
@@ -671,12 +832,35 @@ fn concatText(allocator: std.mem.Allocator, a: []const u8, b: []const u8) []cons
     return out;
 }
 
+fn cloneMessagesFallible(allocator: std.mem.Allocator, messages: []const provider.Message) ![]const provider.Message {
+    const out = try allocator.alloc(provider.Message, messages.len);
+    var cloned: usize = 0;
+    errdefer {
+        for (out[0..cloned]) |message| message.deinit(allocator);
+        allocator.free(out);
+    }
+    while (cloned < messages.len) : (cloned += 1) {
+        out[cloned] = try messages[cloned].clone(allocator);
+    }
+    return out;
+}
+
 fn cloneMessages(allocator: std.mem.Allocator, messages: []const provider.Message) []const provider.Message {
-    return allocator.dupe(provider.Message, messages) catch @panic("out of memory");
+    return cloneMessagesFallible(allocator, messages) catch @panic("out of memory");
+}
+
+fn freeEntry(allocator: std.mem.Allocator, entry: Entry) void {
+    allocator.free(entry.text);
+    allocator.free(entry.id);
+    allocator.free(entry.name);
+    allocator.free(entry.summary);
+    allocator.free(entry.output);
+    allocator.free(entry.annotation);
 }
 
 fn buildPromptHint(allocator: std.mem.Allocator, model_spec: []const u8, sess: *session.Session) []u8 {
     const usage = sess.usageLine() catch "";
+    defer sess.allocator.free(usage);
     return fmtAlloc(allocator, "{s} · {s}", .{ model_spec, usage });
 }
 
@@ -752,28 +936,28 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
             anchor_row = s.scroll - s.entry_starts.items[@intCast(e)];
         }
     }
+    s.resetLineCache();
     s.lines_width = width;
     s.lines_dirty = false;
-    s.lines.clearRetainingCapacity();
-    s.entry_starts.clearRetainingCapacity();
+    const la = s.line_arena.allocator();
     const w: u64 = @intCast(width);
     const body_w: u64 = if (w > 2) w - 2 else 1;
     for (s.entries.items, 0..) |*entry, idx_usize| {
         const idx: u64 = @intCast(idx_usize);
-        s.entry_starts.append(s.allocator, @intCast(s.lines.items.len)) catch @panic("out of memory");
+        s.entry_starts.append(la, @intCast(s.lines.items.len)) catch @panic("out of memory");
         if (idx > 0) {
-            s.lines.append(s.allocator, blankLine()) catch @panic("out of memory");
+            s.lines.append(la, blankLine()) catch @panic("out of memory");
         }
         switch (entry.kind) {
-            .User => appendEntry(s.allocator, &s.lines, .User, "› ", entry.text, w, method),
+            .User => appendEntry(la, &s.lines, .User, "› ", entry.text, w, method),
             .Assistant => {
                 if (entry.text.len != 0) {
-                    appendAssistant(s.allocator, &s.lines, entry.text, w, method);
+                    appendAssistant(la, &s.lines, entry.text, w, method);
                 }
             },
             .Thinking => {
                 const total = appendThinkingBlock(
-                    s.allocator,
+                    la,
                     &s.lines,
                     idx,
                     entry.text,
@@ -787,7 +971,7 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
             },
             .Tool => {
                 const total = appendToolBlock(
-                    s.allocator,
+                    la,
                     &s.lines,
                     idx,
                     entry.status,
@@ -802,12 +986,12 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
                 );
                 entry.body_rows = total;
             },
-            .System => appendEntry(s.allocator, &s.lines, .System, "", entry.text, w, method),
-            .Error => appendEntry(s.allocator, &s.lines, .Error, "", entry.text, w, method),
-            .Blank => s.lines.append(s.allocator, blankLine()) catch @panic("out of memory"),
+            .System => appendEntry(la, &s.lines, .System, "", entry.text, w, method),
+            .Error => appendEntry(la, &s.lines, .Error, "", entry.text, w, method),
+            .Blank => s.lines.append(la, blankLine()) catch @panic("out of memory"),
         }
     }
-    s.entry_starts.append(s.allocator, @intCast(s.lines.items.len)) catch @panic("out of memory");
+    s.entry_starts.append(la, @intCast(s.lines.items.len)) catch @panic("out of memory");
     if (anchor_entry) |e| {
         const ei: usize = @intCast(e);
         if (ei + 1 < s.entry_starts.items.len) {
@@ -2573,4 +2757,63 @@ test "ui tool pending entry is completed in place by its tool call" {
     try std.testing.expect(!s.entries.items[1].pending);
     try std.testing.expectEqualStrings("ls", s.entries.items[1].summary);
     try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
+}
+
+test "ui state releases transcript session prompt and line cache allocations" {
+    const a = std.testing.allocator;
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+
+    const req = s.startTurn("hello");
+    req.deinit(a);
+
+    _ = s.onMsg(.{ .Delta = .{ .text = "Hi " } });
+    _ = s.onMsg(.{ .Delta = .{ .text = "there" } });
+    _ = s.onMsg(.AssistantStart);
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "thinking about it" } });
+    _ = s.onMsg(.{ .ToolPending = .{ .id = "c1", .name = "bash" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "ls" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "a\nb\nc\nd\ne\nExit code: 0",
+        .output = "a\nb\nc\nd\ne",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hello" },
+        .{ .role = "assistant", .content = "Hi there" },
+    };
+    _ = s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = provider.Usage{ .input = 4, .output = 3, .cache_read = 1 },
+        .gauge = context.Gauge{ .measured = 20, .appended = 4 },
+    } });
+
+    var app_wide = tui.TestApp(UiMsg).new(a, 72, 18);
+    defer app_wide.deinit();
+    try app_wide.drawWith(&s, draw);
+    var app_narrow = tui.TestApp(UiMsg).new(a, 40, 18);
+    defer app_narrow.deinit();
+    try app_narrow.drawWith(&s, draw);
+
+    const fail_req = s.startTurn("fails");
+    fail_req.deinit(a);
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c2", .name = "bash", .summary = "bad" } });
+    _ = s.onMsg(.{ .Failed = .{ .message = "boom" } });
+    _ = s.onMsg(.{ .CompactionStarted = .{ .before_tokens = 10, .context_window = 100 } });
+    _ = s.onMsg(.{ .CompactionDone = .{
+        .before_tokens = 10,
+        .after_tokens = 5,
+        .context_window = 100,
+        .summary = "short",
+    } });
+
+    try app_wide.drawWith(&s, draw);
+    s.clearConversation();
+    s.onNotice("after clear");
+    s.showUsage();
+    _ = s.onMsg(.{ .CompactFailed = .{ .message = "compact boom" } });
+    try app_narrow.drawWith(&s, draw);
 }

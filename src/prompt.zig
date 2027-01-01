@@ -31,8 +31,28 @@ pub const PromptState = struct {
         };
     }
 
+    pub fn deinit(self: *PromptState) void {
+        self.allocator.free(self.hint);
+        self.hint = "";
+        for (self.history.items) |item| self.allocator.free(item);
+        self.history.deinit(self.allocator);
+        self.history = .empty;
+        self.allocator.free(self.draft);
+        self.draft = "";
+        if (self.submitted) |submitted| self.allocator.free(submitted);
+        self.submitted = null;
+        self.input.deinit();
+    }
+
+    fn clearDraft(self: *PromptState) void {
+        self.allocator.free(self.draft);
+        self.draft = "";
+    }
+
     pub fn setHint(self: *PromptState, hint: []const u8) !void {
-        self.hint = try self.allocator.dupe(u8, hint);
+        const copy = try self.allocator.dupe(u8, hint);
+        self.allocator.free(self.hint);
+        self.hint = copy;
     }
 
     pub fn setLocked(self: *PromptState, locked: bool) void {
@@ -136,7 +156,9 @@ fn recallPrevious(s: *PromptState) !void {
             try s.input.setText(s.history.items[@intCast(next)]);
         }
     } else {
-        s.draft = try s.allocator.dupe(u8, s.input.text());
+        const draft_copy = try s.allocator.dupe(u8, s.input.text());
+        s.allocator.free(s.draft);
+        s.draft = draft_copy;
         s.history_index = @intCast(last);
         try s.input.setText(s.history.items[last]);
     }
@@ -151,8 +173,9 @@ fn recallNext(s: *PromptState) !void {
         try s.input.setText(s.history.items[@intCast(next)]);
     } else {
         const restored = s.draft;
-        s.history_index = null;
         s.draft = "";
+        s.history_index = null;
+        defer s.allocator.free(restored);
         try s.input.setText(restored);
     }
 }
@@ -166,12 +189,15 @@ fn submit(s: *PromptState) !tui.Action {
         return .None;
     }
     const history_copy = try s.allocator.dupe(u8, trimmed);
+    errdefer s.allocator.free(history_copy);
     const submitted_copy = try s.allocator.dupe(u8, trimmed);
+    errdefer s.allocator.free(submitted_copy);
     try s.history.append(s.allocator, history_copy);
+    if (s.submitted) |old| s.allocator.free(old);
     s.submitted = submitted_copy;
     s.input.clear();
     s.history_index = null;
-    s.draft = "";
+    s.clearDraft();
     return .Redraw;
 }
 
@@ -179,12 +205,12 @@ fn cancel(s: *PromptState) tui.Action {
     if (s.input.isEmpty()) {
         s.cancelled = true;
         s.history_index = null;
-        s.draft = "";
+        s.clearDraft();
         return .Quit;
     }
     s.input.clear();
     s.history_index = null;
-    s.draft = "";
+    s.clearDraft();
     return .Redraw;
 }
 
@@ -397,4 +423,34 @@ test "prompt draw shows placeholder border text hint and scrolls long input" {
     try std.testing.expect(app.contains("line9"));
     try std.testing.expect(!app.contains("line0"));
     try std.testing.expect(app.contains("model/hint text"));
+}
+
+test "prompt owns hint history draft and submission" {
+    const a = std.testing.allocator;
+    var s = PromptState.new(a, "hint");
+    defer s.deinit();
+
+    try s.setHint("hint two");
+    try s.setHint("hint three");
+    try std.testing.expectEqualStrings("hint three", s.hint);
+
+    try s.input.setText("first");
+    try std.testing.expectEqual(tui.Action.Redraw, press(&s, terminal.KEY_ENTER, 0));
+    const taken_first = s.takeSubmission().?;
+    a.free(taken_first);
+
+    try s.input.setText("draft text");
+    _ = press(&s, terminal.KEY_UP, 0);
+    try std.testing.expectEqualStrings("first", s.input.text());
+    _ = press(&s, terminal.KEY_DOWN, 0);
+    try std.testing.expectEqualStrings("draft text", s.input.text());
+
+    try s.input.setText("second");
+    try std.testing.expectEqual(tui.Action.Redraw, press(&s, terminal.KEY_ENTER, 0));
+    const taken_second = s.takeSubmission().?;
+    a.free(taken_second);
+
+    try s.input.setText("abc");
+    try std.testing.expectEqual(tui.Action.Redraw, press(&s, terminal.KEY_ESCAPE, 0));
+    try s.input.insert("tail");
 }
