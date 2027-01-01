@@ -6,6 +6,7 @@
 //! do not free individual strings).
 
 const std = @import("std");
+const skill_model = @import("skills/model.zig");
 const test_support = @import("test_support.zig");
 const toml = @import("toml.zig");
 
@@ -17,6 +18,10 @@ pub const DEFAULT_RETRY_MAX_MS: u64 = 60_000;
 pub const Header = struct {
     name: []const u8,
     value: []const u8,
+};
+
+pub const SkillsConfig = struct {
+    preset: skill_model.Preset = .catalog,
 };
 
 pub const ModelEntry = struct {
@@ -54,6 +59,7 @@ pub const ResolvedConfig = struct {
     max_retries: u32 = DEFAULT_MAX_RETRIES,
     retry_base_ms: u64 = DEFAULT_RETRY_BASE_MS,
     retry_max_ms: u64 = DEFAULT_RETRY_MAX_MS,
+    skills: SkillsConfig = .{},
 };
 
 pub const KeyResolution = struct {
@@ -190,6 +196,7 @@ pub fn parse_providers(allocator: std.mem.Allocator, text: []const u8) Result([]
             else => continue,
         }
         const val = entry.value;
+        if (!isProviderTable(val)) continue;
 
         const headers = switch (parse_headers_table(allocator, val.getTable("headers"))) {
             .ok => |h| h,
@@ -221,6 +228,59 @@ pub fn parse_providers(allocator: std.mem.Allocator, text: []const u8) Result([]
     if (providers.items.len == 0) return .{ .ok = &[_]ProviderEntry{} };
     const list = providers.toOwnedSlice(allocator) catch return .{ .err = "out of memory" };
     return .{ .ok = list };
+}
+
+fn isProviderTable(val: toml.Value) bool {
+    const keys = [_][]const u8{
+        "protocol",
+        "base_url",
+        "api_key_env",
+        "api_key",
+        "default_model",
+        "models",
+        "context_window",
+        "max_retries",
+        "retry_base_ms",
+        "retry_max_ms",
+        "headers",
+    };
+    for (keys) |key| {
+        if (val.get(key) != null) return true;
+    }
+    return false;
+}
+
+pub fn parse_skills(allocator: std.mem.Allocator, text: []const u8) Result(SkillsConfig) {
+    const doc = switch (toml.parse(allocator, text)) {
+        .ok => |v| v,
+        .err => |e| {
+            const msg = std.fmt.allocPrint(allocator, "invalid providers.toml: {s}", .{e}) catch
+                return .{ .err = "out of memory" };
+            return .{ .err = msg };
+        },
+    };
+    const entries = switch (doc) {
+        .table => |entries| entries,
+        else => return .{ .err = "invalid providers.toml: root is not a table" },
+    };
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.key, "skills")) continue;
+        switch (entry.value) {
+            .table => {},
+            else => continue,
+        }
+        const raw = entry.value.getStr("preset") orelse return .{ .ok = .{} };
+        const preset = skill_model.Preset.parse(raw) orelse {
+            const msg = std.fmt.allocPrint(
+                allocator,
+                "unknown skill preset: {s} (expected one of: {s})",
+                .{ raw, "catalog, on_demand, lexical" },
+            ) catch return .{ .err = "out of memory" };
+            return .{ .err = msg };
+        };
+        return .{ .ok = .{ .preset = preset } };
+    }
+    return .{ .ok = .{} };
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +681,7 @@ pub fn describe_masked(allocator: std.mem.Allocator, cfg: ResolvedConfig) []u8 {
         @panic("out of memory");
     out.print(allocator, "api_key_source: {s}\n", .{cfg.api_key_source}) catch @panic("out of memory");
     out.print(allocator, "context_window: {d}\n", .{cfg.context_window}) catch @panic("out of memory");
+    out.print(allocator, "skills_preset: {s}\n", .{cfg.skills.preset.asStr()}) catch @panic("out of memory");
     out.appendSlice(allocator, "headers:") catch @panic("out of memory");
     if (cfg.headers.len == 0) {
         out.appendSlice(allocator, " (none)\n") catch @panic("out of memory");
@@ -690,9 +751,14 @@ pub fn resolve(
         .err => |e| return .{ .err = e },
     };
     var providers: []const ProviderEntry = &[_]ProviderEntry{};
+    var skills_cfg = SkillsConfig{};
     if (providers_text) |text| {
         providers = switch (parse_providers(allocator, text)) {
             .ok => |p| p,
+            .err => |e| return .{ .err = e },
+        };
+        skills_cfg = switch (parse_skills(allocator, text)) {
+            .ok => |c| c,
             .err => |e| return .{ .err = e },
         };
     }
@@ -779,6 +845,7 @@ pub fn resolve(
         .max_retries = provider.max_retries,
         .retry_base_ms = provider.retry_base_ms,
         .retry_max_ms = provider.retry_max_ms,
+        .skills = skills_cfg,
     } };
 }
 
@@ -1497,4 +1564,87 @@ test "providers.toml parses retry settings with defaults" {
     try std.testing.expectEqual(DEFAULT_MAX_RETRIES, providers[1].max_retries);
     try std.testing.expectEqual(DEFAULT_RETRY_BASE_MS, providers[1].retry_base_ms);
     try std.testing.expectEqual(DEFAULT_RETRY_MAX_MS, providers[1].retry_max_ms);
+}
+
+test "skills preset parses from providers.toml and rejects unknown names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const default_cfg = try unwrapOk(SkillsConfig, parse_skills(arena, "[p]\nprotocol = \"openai\"\n"));
+    try std.testing.expectEqual(skill_model.Preset.catalog, default_cfg.preset);
+
+    const lexical_cfg = try unwrapOk(SkillsConfig, parse_skills(arena,
+        \\[skills]
+        \\preset = "lexical"
+        \\
+    ));
+    try std.testing.expectEqual(skill_model.Preset.lexical, lexical_cfg.preset);
+
+    const on_demand_cfg = try unwrapOk(SkillsConfig, parse_skills(arena, "[skills]\npreset = \"on_demand\"\n"));
+    try std.testing.expectEqual(skill_model.Preset.on_demand, on_demand_cfg.preset);
+
+    const invalid = try unwrapErr(SkillsConfig, parse_skills(arena, "[skills]\npreset = \"graph\"\n"));
+    try expectContains(invalid, "unknown skill preset: graph");
+    try expectContains(invalid, "catalog, on_demand, lexical");
+}
+
+test "parse_providers ignores unrelated tables including skills" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text =
+        \\[skills]
+        \\preset = "lexical"
+        \\
+        \\[one]
+        \\protocol = "openai"
+        \\base_url = "https://one.test/v1"
+        \\default_model = "one/default"
+        \\
+        \\[notes]
+        \\note = "ignore me"
+        \\
+        \\[two]
+        \\protocol = "openai"
+        \\base_url = "https://two.test/v1"
+        \\
+        \\[[two.models]]
+        \\id = "strong-model"
+        \\tier = "strong"
+        \\
+    ;
+    const providers = try unwrapOk([]const ProviderEntry, parse_providers(arena, text));
+    try std.testing.expectEqual(@as(usize, 2), providers.len);
+    try std.testing.expectEqualStrings("one", providers[0].slug);
+    try std.testing.expectEqualStrings("two", providers[1].slug);
+    const spec = try unwrapOk([]const u8, select_model_spec(arena, null, null, providers));
+    try std.testing.expectEqualStrings("one/default", spec);
+}
+
+test "resolve applies skills preset and describes it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var memfs = test_support.MemFs.init(arena);
+    try memfs.writeText("/home/rui/.config/haha/providers.toml",
+        \\[skills]
+        \\preset = "on_demand"
+        \\
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://example.test/v1"
+        \\api_key = "k"
+        \\default_model = "p/m"
+        \\
+    );
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", "/home/rui" }});
+    const cfg = try unwrapOk(
+        ResolvedConfig,
+        resolve(arena, env_map.env(), memfs.fs(), null, null),
+    );
+    try std.testing.expectEqual(skill_model.Preset.on_demand, cfg.skills.preset);
+    try expectContains(describe_masked(arena, cfg), "skills_preset: on_demand");
 }

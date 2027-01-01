@@ -8,6 +8,7 @@ const chat_ui = @import("chat_ui.zig");
 const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const instructions = @import("instructions.zig");
+const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
 
@@ -180,11 +181,23 @@ pub fn main(init: std.process.Init) u8 {
     const cwd_owned: ?[:0]u8 = std.process.currentPathAlloc(io, arena) catch null;
     const cwd: []const u8 = if (cwd_owned) |p| p else ".";
     const global_dir: ?[]const u8 = config.config_dir_optional(arena, env);
+    const skill_service = arena.create(skills.Service) catch {
+        printErr(arena, out, "error: out of memory\n", .{});
+        return 1;
+    };
+    skill_service.* = .{
+        .fs = fs,
+        .env = env,
+        .cwd = cwd,
+        .config_dir = global_dir,
+        .preset = cfg.skills.preset,
+    };
     var registry = tool.Registry.init(arena, io, .{
         .config_dir = global_dir,
         .env = env,
         .cwd = cwd,
         .output = out,
+        .skills = skill_service,
     }) catch |err| {
         printErr(arena, out, "error: failed to initialize tool engine: {s}\n", .{@errorName(err)});
         return 1;
