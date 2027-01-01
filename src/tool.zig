@@ -3,6 +3,7 @@
 //! prompt hints, and host-backed handlers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const config = @import("config.zig");
 const janet = @import("janet.zig");
 const permissions = @import("permissions.zig");
@@ -15,6 +16,19 @@ const text_mod = @import("text.zig");
 const todo = @import("todo.zig");
 
 const shim = janet.shim;
+
+const is_posix_group = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
+fn terminateChildTree(io: std.Io, child: *std.process.Child) void {
+    if (comptime is_posix_group) {
+        const pgid: ?std.posix.pid_t = if (child.id) |id| @intCast(id) else null;
+        if (pgid) |p| std.posix.kill(-p, .TERM) catch {};
+        child.kill(io);
+        if (pgid) |p| std.posix.kill(-p, .KILL) catch {};
+    } else {
+        child.kill(io);
+    }
+}
 
 pub const BASH_TOOL_NAME: []const u8 = "bash";
 pub const BASH_TIMEOUT_NS: u64 = 120_000_000_000;
@@ -1199,12 +1213,13 @@ pub const Registry = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
+            .pgid = if (comptime is_posix_group) 0 else null,
         }) catch |err| {
             setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
             return null;
         };
         var child_alive = true;
-        defer if (child_alive) child.kill(io);
+        defer if (child_alive) terminateChildTree(io, &child);
 
         var mr_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
         var mr: std.Io.File.MultiReader = undefined;
@@ -1220,7 +1235,7 @@ pub const Registry = struct {
         while (!streams_done) {
             if (token.cancelled()) {
                 cancelled = true;
-                child.kill(io);
+                terminateChildTree(io, &child);
                 child_alive = false;
                 break;
             }
@@ -1229,7 +1244,7 @@ pub const Registry = struct {
                 const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
                 if (now_ns >= deadline) {
                     timed_out = true;
-                    child.kill(io);
+                    terminateChildTree(io, &child);
                     child_alive = false;
                     break;
                 }
@@ -1247,12 +1262,12 @@ pub const Registry = struct {
                 error.Timeout => {},
                 error.Canceled => {
                     cancelled = true;
-                    child.kill(io);
+                    terminateChildTree(io, &child);
                     child_alive = false;
                     break;
                 },
                 else => {
-                    child.kill(io);
+                    terminateChildTree(io, &child);
                     child_alive = false;
                     setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
                     return null;
@@ -4013,4 +4028,77 @@ test "task tool without host bridge reports unavailable and task_message/stop ar
     try std.testing.expect(reg.permissions.check("task_message", msg_scopes) == .allowed);
     const task_scopes = try permissions.normalizeCallScopes(arena, "task", &.{});
     try std.testing.expect(reg.permissions.check("task", task_scopes) == .needs_prompt);
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| {
+        return true;
+    } else |_| {
+        return false;
+    }
+}
+
+test "host run kills the process group on cancellation and timeout" {
+    if (!is_posix_group) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+    const io = std.testing.io;
+
+    // Cancel: nested shell would touch the file after 0.3s unless the group dies.
+    const cancelled_path = try std.fs.path.join(arena, &.{ root, "cancelled.txt" });
+    const cancel_cmd = try std.fmt.allocPrint(arena, "sh -c 'sleep 0.3; touch {s}'; echo done", .{cancelled_path});
+    var cancelled_flag = std.atomic.Value(bool).init(false);
+    const CancelCtx = struct {
+        flag: *std.atomic.Value(bool),
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.flag.load(.acquire);
+        }
+    };
+    var cancel_ctx = CancelCtx{ .flag = &cancelled_flag };
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+    reg.setCancelToken(.{ .ctx = &cancel_ctx, .is_cancelled = CancelCtx.cancelled });
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, cmd: []const u8, out: *?ToolOutcome) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("bash", cmd)) catch null;
+        }
+    };
+    const cancel_json = try std.fmt.allocPrint(arena, "{{\"command\":\"{s}\"}}", .{cancel_cmd});
+    var cancel_outcome: ?ToolOutcome = null;
+    const cancel_thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg, arena, cancel_json, &cancel_outcome });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    cancelled_flag.store(true, .release);
+    cancel_thread.join();
+    cancelled_flag.store(false, .release);
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .awake) catch {};
+    try std.testing.expect(!fileExists(io, cancelled_path));
+
+    // Timeout through a user tool with a short :timeout.
+    const timeout_path = try std.fs.path.join(arena, &.{ root, "timeout.txt" });
+    const source = try std.fmt.allocPrint(arena,
+        \\(haha/register-tool
+        \\  {{:name "tmo"
+        \\   :description "Timeout probe"
+        \\   :schema {{:type "object"}}
+        \\   :handler (fn [input]
+        \\     (def res (haha/run "sh -c 'sleep 0.3; touch {s}'; echo done" {{:timeout 0.05}}))
+        \\     {{:text (haha/json/encode res) :output "out"}})}})
+        \\
+    , .{timeout_path});
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("timeout probe source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tmo = try reg.execute(arena, io, testCall("tmo", "{}"));
+    try expectContains(tmo.text, "\"timed-out\":true");
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .awake) catch {};
+    try std.testing.expect(!fileExists(io, timeout_path));
 }
