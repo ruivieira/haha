@@ -137,11 +137,16 @@ var active_transport: Transport = .host;
 /// Initialize the host transport for production use. Called once from main.
 pub fn initHost(io: std.Io) void {
     host_io = io;
+    stubLock();
     active_transport = .host;
+    stubUnlock();
 }
 
 pub fn open(allocator: std.mem.Allocator, req: *const ClientRequest) OpenResult {
-    return switch (active_transport) {
+    stubLock();
+    const transport = active_transport;
+    stubUnlock();
+    return switch (transport) {
         .host => openHost(allocator, req),
         .stub => openStub(allocator, req),
     };
@@ -376,6 +381,25 @@ const StubBodyState = struct {
     counted: bool = true,
 };
 
+var stub_state_lock = std.atomic.Value(bool).init(false);
+
+fn stubLock() void {
+    var spins: usize = 0;
+    while (stub_state_lock.swap(true, .acquire)) {
+        spins += 1;
+        if (spins > 512) {
+            std.Thread.yield() catch {};
+            spins = 0;
+        } else {
+            std.atomic.spinLoopHint();
+        }
+    }
+}
+
+fn stubUnlock() void {
+    stub_state_lock.store(false, .release);
+}
+
 var stub_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var stub_arena_inited: bool = false;
 var stub_alloc: std.mem.Allocator = std.heap.page_allocator;
@@ -388,6 +412,8 @@ var stub_open_body_count: usize = 0;
 /// and reset the open-body counter. `chunk_size == 0` yields whole bodies in a
 /// single chunk.
 pub fn stubReset(chunk_size: usize) void {
+    stubLock();
+    defer stubUnlock();
     if (stub_arena_inited) stub_arena.deinit();
     stub_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     stub_arena_inited = true;
@@ -401,6 +427,8 @@ pub fn stubReset(chunk_size: usize) void {
 
 /// Register (or replace) a POST route. Matching is by `url endsWith path`.
 pub fn stubOnPost(path: []const u8, status: u16, body: []const u8) void {
+    stubLock();
+    defer stubUnlock();
     for (stub_routes.items) |*r| {
         if (std.mem.eql(u8, r.path, path)) {
             const body_copy = stub_alloc.dupe(u8, body) catch return;
@@ -421,6 +449,8 @@ pub fn stubOnPost(path: []const u8, status: u16, body: []const u8) void {
 /// Register a route that returns successive bodies from `bodies`, repeating
 /// the last body once the queue is exhausted.
 pub fn stubOnPostQueue(path: []const u8, status: u16, bodies: []const []const u8) void {
+    stubLock();
+    defer stubUnlock();
     const path_copy = stub_alloc.dupe(u8, path) catch return;
     const queue_copy = stub_alloc.alloc([]const u8, bodies.len) catch return;
     for (bodies, 0..) |body, i| {
@@ -436,26 +466,38 @@ pub fn stubOnPostQueue(path: []const u8, status: u16, bodies: []const []const u8
 }
 
 pub fn stubClearRoutes() void {
+    stubLock();
+    defer stubUnlock();
     stub_routes = .empty;
 }
 
 pub fn stubRequestCount() usize {
+    stubLock();
+    defer stubUnlock();
     return stub_requests.items.len;
 }
 
+/// Return all recorded requests. Only valid while no worker threads are
+/// running against the stub transport; the returned slice is borrowed.
 pub fn stubRequests() []const ClientRequest {
     return stub_requests.items;
 }
 
 pub fn stubOpenBodyCount() usize {
+    stubLock();
+    defer stubUnlock();
     return stub_open_body_count;
 }
 
 pub fn stubSetChunkSize(n: usize) void {
+    stubLock();
+    defer stubUnlock();
     stub_chunk_size = n;
 }
 
 fn stubRelease(state: *StubBodyState) void {
+    stubLock();
+    defer stubUnlock();
     if (state.counted) {
         state.counted = false;
         if (stub_open_body_count > 0) stub_open_body_count -= 1;
@@ -495,6 +537,8 @@ fn stubBodyClose(ctx: ?*anyopaque) void {
 
 fn openStub(allocator: std.mem.Allocator, req: *const ClientRequest) OpenResult {
     _ = allocator;
+    stubLock();
+    defer stubUnlock();
 
     const url_copy = stub_alloc.dupe(u8, req.url) catch return .{ .err = "out of memory" };
     var rec_headers = Headers.init(stub_alloc);
@@ -1090,4 +1134,78 @@ test "SSE parser reports invalid UTF-8 with the absolute byte offset" {
     }
     try std.testing.expectEqual(@as(usize, 1), collect.items.items.len);
     try std.testing.expectEqualStrings("ok", collect.items.items[0]);
+}
+
+test "stub transport synchronizes concurrent opens and queue indexes" {
+    const open_threads = 2;
+    const opens_per_thread = 8;
+    const total = open_threads * opens_per_thread;
+    var bodies_storage: [total][32]u8 = undefined;
+    var lens: [total]usize = @splat(0);
+    var ok_flags: [open_threads]bool = @splat(true);
+
+    var queue_bodies: [total][]const u8 = undefined;
+    var queue_text: [total][16]u8 = undefined;
+    for (0..total) |i| {
+        const slice = std.fmt.bufPrint(&queue_text[i], "body-{d}", .{i}) catch unreachable;
+        queue_bodies[i] = slice;
+    }
+    stubReset(3);
+    stubOnPostQueue("/v1/chat/completions", 200, &queue_bodies);
+
+    const Worker = struct {
+        fn run(thread_idx: usize, storage: *[total][32]u8, lengths: *[total]usize, ok: *[open_threads]bool) void {
+            const headers = Headers.init(std.heap.page_allocator);
+            const req = ClientRequest{
+                .url = "https://stub.test/v1/chat/completions",
+                .headers = headers,
+                .body = "{}",
+            };
+            var i: usize = 0;
+            while (i < opens_per_thread) : (i += 1) {
+                var opened = switch (open(std.heap.page_allocator, &req)) {
+                    .ok => |o| o,
+                    .err => {
+                        ok[thread_idx] = false;
+                        return;
+                    },
+                };
+                var len: usize = 0;
+                var done = false;
+                while (!done) {
+                    switch (opened.body.read(16)) {
+                        .err => {
+                            ok[thread_idx] = false;
+                            return;
+                        },
+                        .chunk => |c| {
+                            const n = @min(c.data.len, storage[0].len - len);
+                            @memcpy(storage[thread_idx * opens_per_thread + i][len .. len + n], c.data[0..n]);
+                            len += n;
+                            done = c.done;
+                        },
+                    }
+                }
+                lengths[thread_idx * opens_per_thread + i] = len;
+                opened.body.close();
+            }
+        }
+    };
+    var threads: [open_threads]std.Thread = undefined;
+    for (0..open_threads) |t| {
+        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ t, &bodies_storage, &lens, &ok_flags });
+    }
+    for (threads) |t| t.join();
+    for (ok_flags) |ok| try std.testing.expect(ok);
+    try std.testing.expectEqual(@as(usize, total), stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 0), stubOpenBodyCount());
+    var seen: [total]bool = @splat(false);
+    for (0..total) |i| {
+        const body = bodies_storage[i][0..lens[i]];
+        try std.testing.expect(std.mem.startsWith(u8, body, "body-"));
+        const idx = std.fmt.parseInt(usize, body["body-".len..], 10) catch return error.TestUnexpectedResult;
+        try std.testing.expect(idx < total);
+        try std.testing.expect(!seen[idx]);
+        seen[idx] = true;
+    }
 }
