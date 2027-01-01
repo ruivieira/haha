@@ -119,15 +119,46 @@ pub const TaskInfo = struct {
     }
 };
 
+fn freeTaskInfo(allocator: std.mem.Allocator, info: TaskInfo) void {
+    allocator.free(info.id);
+    allocator.free(info.description);
+    allocator.free(info.subagent_type);
+    allocator.free(info.model_spec);
+    if (info.result_text) |t| allocator.free(t);
+}
+
 pub fn freeInfos(allocator: std.mem.Allocator, infos: []const TaskInfo) void {
-    for (infos) |info| {
-        allocator.free(info.id);
-        allocator.free(info.description);
-        allocator.free(info.subagent_type);
-        allocator.free(info.model_spec);
-        if (info.result_text) |t| allocator.free(t);
-    }
+    for (infos) |info| freeTaskInfo(allocator, info);
     allocator.free(infos);
+}
+
+fn cloneTaskInfo(allocator: std.mem.Allocator, source: TaskInfo) !TaskInfo {
+    const id = try allocator.dupe(u8, source.id);
+    errdefer allocator.free(id);
+    const description = try allocator.dupe(u8, source.description);
+    errdefer allocator.free(description);
+    const subagent_type = try allocator.dupe(u8, source.subagent_type);
+    errdefer allocator.free(subagent_type);
+    const model_spec = try allocator.dupe(u8, source.model_spec);
+    errdefer allocator.free(model_spec);
+    const result_text: ?[]const u8 = if (source.result_text) |t| try allocator.dupe(u8, t) else null;
+    return .{
+        .id = id,
+        .description = description,
+        .subagent_type = subagent_type,
+        .model_spec = model_spec,
+        .status = source.status,
+        .background = source.background,
+        .movable = source.movable,
+        .stats = source.stats,
+        .created_at = source.created_at,
+        .started_at = source.started_at,
+        .finished_at = source.finished_at,
+        .duration_ns = source.duration_ns,
+        .result_text = result_text,
+        .is_error = source.is_error,
+        .saved = source.saved,
+    };
 }
 
 const Task = struct {
@@ -949,13 +980,7 @@ pub const TaskManager = struct {
     pub fn listInfos(self: *TaskManager, allocator: std.mem.Allocator) ![]TaskInfo {
         var out: std.ArrayList(TaskInfo) = .empty;
         errdefer {
-            for (out.items) |info| {
-                allocator.free(info.id);
-                allocator.free(info.description);
-                allocator.free(info.subagent_type);
-                allocator.free(info.model_spec);
-                if (info.result_text) |t| allocator.free(t);
-            }
+            for (out.items) |info| freeTaskInfo(allocator, info);
             out.deinit(allocator);
         }
         var live_ids = std.StringHashMap(void).init(self.allocator);
@@ -964,30 +989,35 @@ pub const TaskManager = struct {
             while (it.next()) |k| self.allocator.free(k.*);
             live_ids.deinit();
         }
-        self.mutex.lockUncancelable(self.io);
-        for (self.tasks.items) |task| {
-            const info = TaskInfo{
-                .id = try allocator.dupe(u8, task.id),
-                .description = try allocator.dupe(u8, task.description),
-                .subagent_type = try allocator.dupe(u8, @tagName(task.kind)),
-                .model_spec = try allocator.dupe(u8, task.model_spec),
-                .status = task.status,
-                .background = task.background,
-                .movable = !task.completed and !task.background and task.status == .running,
-                .stats = task.stats,
-                .created_at = task.created_at,
-                .started_at = task.started_at,
-                .finished_at = task.finished_at,
-                .duration_ns = task.duration_ns,
-                .result_text = if (task.result_text) |t| try allocator.dupe(u8, t) else null,
-                .is_error = task.is_error,
-                .saved = false,
-            };
-            try out.append(allocator, info);
-            const key = self.allocator.dupe(u8, task.id) catch continue;
-            live_ids.put(key, {}) catch self.allocator.free(key);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.tasks.items) |task| {
+                const info = try cloneTaskInfo(allocator, .{
+                    .id = task.id,
+                    .description = task.description,
+                    .subagent_type = @tagName(task.kind),
+                    .model_spec = task.model_spec,
+                    .status = task.status,
+                    .background = task.background,
+                    .movable = !task.completed and !task.background and task.status == .running,
+                    .stats = task.stats,
+                    .created_at = task.created_at,
+                    .started_at = task.started_at,
+                    .finished_at = task.finished_at,
+                    .duration_ns = task.duration_ns,
+                    .result_text = task.result_text,
+                    .is_error = task.is_error,
+                    .saved = false,
+                });
+                out.append(allocator, info) catch |err| {
+                    freeTaskInfo(allocator, info);
+                    return err;
+                };
+                const key = self.allocator.dupe(u8, task.id) catch continue;
+                live_ids.put(key, {}) catch self.allocator.free(key);
+            }
         }
-        self.mutex.unlock(self.io);
 
         const dir = checkpoint.taskDir(self.allocator, self.rt.state_dir, self.chat_id) catch return out.toOwnedSlice(allocator);
         defer self.allocator.free(dir);
@@ -1005,11 +1035,11 @@ pub const TaskManager = struct {
             defer rec.deinit(self.allocator);
             if (!std.mem.eql(u8, rec.owner, OWNER)) continue;
             if (live_ids.contains(rec.task_id)) continue;
-            const info = TaskInfo{
-                .id = try allocator.dupe(u8, rec.task_id),
-                .description = try allocator.dupe(u8, rec.description),
-                .subagent_type = try allocator.dupe(u8, rec.subagent_type),
-                .model_spec = try allocator.dupe(u8, rec.model_spec),
+            const info = try cloneTaskInfo(allocator, .{
+                .id = rec.task_id,
+                .description = rec.description,
+                .subagent_type = rec.subagent_type,
+                .model_spec = rec.model_spec,
                 .status = .saved,
                 .background = false,
                 .movable = false,
@@ -1021,8 +1051,11 @@ pub const TaskManager = struct {
                 .result_text = null,
                 .is_error = false,
                 .saved = true,
+            });
+            out.append(allocator, info) catch |err| {
+                freeTaskInfo(allocator, info);
+                return err;
             };
-            try out.append(allocator, info);
             const key = self.allocator.dupe(u8, rec.task_id) catch continue;
             live_ids.put(key, {}) catch self.allocator.free(key);
         }
@@ -2300,6 +2333,43 @@ test "task manager keeps completed tasks alive for foreground waiters" {
     var resumed = try okReplyJson(a, manager.handleRun(a, resume_json));
     defer resumed.deinit();
     try expectContains(resumed.value.object.get("text").?.string, "resumed");
+}
+
+test "task manager listInfos releases the lock and frees partial infos on OOM" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-20", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"ok"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var reply = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"one\",\"prompt\":\"work\"}"));
+    defer reply.deinit();
+
+    var failing_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    const failing = failing_state.allocator();
+    try std.testing.expectError(error.OutOfMemory, manager.listInfos(failing));
+    try std.testing.expect(failing_state.has_induced_failure);
+    try std.testing.expectEqual(failing_state.allocated_bytes, failing_state.freed_bytes);
+
+    // The manager mutex was released, so a subsequent list call must not hang.
+    const infos = try manager.listInfos(a);
+    defer freeInfos(a, infos);
+    try std.testing.expectEqual(@as(usize, 1), infos.len);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
