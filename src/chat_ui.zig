@@ -222,7 +222,7 @@ pub const PermissionChannel = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         for (self.pending.items) |*req| {
-            if (req.id == id) {
+            if (req.id == id and req.answer == null) {
                 req.answer = value;
                 self.cond.broadcast(self.io);
                 return;
@@ -579,8 +579,15 @@ pub fn handleEventWithPermission(
                     return .Redraw;
                 }
                 if (permission_ui.answerForKey(key)) |answer| {
+                    const req_id = s.permission_id;
                     s.clearPermission();
-                    if (perm) |p| p.answer(answer);
+                    if (perm) |p| {
+                        if (req_id != 0) {
+                            p.answerId(req_id, answer);
+                        } else {
+                            p.answer(answer);
+                        }
+                    }
                     return .Redraw;
                 }
                 return .None;
@@ -2928,6 +2935,46 @@ test "permission answer broadcasts to wake a foreground waiter" {
     done.store(true, .release);
     watchdog.join();
     try std.testing.expectEqual(permissions.Answer.deny, task_answer.?);
+}
+
+test "chat ui permission key answers task prompts by request id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = a;
+    defer channel.deinit();
+
+    const req_id = try channel.register("t-1", "task t-1: probe");
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &.{},
+        .id = req_id,
+        .label = "task t-1: probe",
+    } });
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqual(req_id, s.permission_id);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &channel));
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(req_id).?);
+
+    // Legacy id 0 path still answers the foreground slot.
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &.{},
+        .id = 0,
+        .label = "",
+    } });
+    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &channel));
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.wait().?);
+
+    // answerId does not overwrite an existing answer.
+    const req2 = try channel.register("t-2", "task t-2: probe");
+    channel.answerId(req2, .allow_once);
+    channel.answerId(req2, .deny);
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(req2).?);
 }
 
 test "permission broker routes concurrent task requests by id and cancels per task" {
