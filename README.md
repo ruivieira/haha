@@ -31,7 +31,7 @@ make install    # install to ~/.local/bin/haha
 ## Usage
 
 ```text
-haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [chat]
+haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [--plan] [chat]
 haha config [--model SPEC] [-m SPEC]
 haha --help | -h
 ```
@@ -42,6 +42,7 @@ haha --help | -h
 - `--model` / `-m` selects a model for this run as `<provider>/<model>`.
 - `--max-steps N` caps the model calls in a single turn; without it the tool loop has no step limit.
 - `--yolo` starts with prompt-based permission checks skipped (deny rules still apply); toggle at runtime with `/yolo`.
+- `--plan` starts in plan mode (same as `/plan` or `Ctrl+P` in the TUI); toggle at runtime with `/plan`.
 - `--help` / `-h` prints usage.
 
 ### Slash commands
@@ -51,11 +52,12 @@ haha --help | -h
 - `/compact` — compact the conversation history now, replacing older history with a model-written summary; works in line mode and the TUI
 - `/yolo` — toggle yolo mode: prompt-based permission checks are skipped, but deny rules still apply and `allow always` rules can still be saved
 - `/permissions` — show the active permission policy: default effect, yolo state, built-in/config/session rules, and any `permissions.toml` faults
+- `/plan` — toggle build/plan mode; entering plan mode allocates a unique plan file under `<state-dir>/plans/` and prints `plan mode on (<path>)` in line mode (TUI toggles also show the `plan ·` hint prefix)
 - `/exit`, `/quit` — leave the chat loop
 
 ### Agent tool loop
 
-The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash`, `skill`, and `todo_write` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash`, `skill`, `todo_write`, and `plan_write` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
 
 `bash` is implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`). Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
 
@@ -69,7 +71,7 @@ Before a request would cross that threshold, the conversation is summarized auto
 
 With piped or redirected stdin, chat uses the line-oriented reader (one message per line). Assistant text is written to stdout and tool progress to stderr, so piped stdout stays the answer. Reasoning is display-only and is never printed to stdout/stderr or added to message history.
 
-There is no one to answer permission prompts in line mode, so calls that would prompt are denied with an explanatory tool result unless a matching allow rule exists or yolo mode is active (`--yolo`, `always_yolo = true` in `permissions.toml`, or `/yolo` in the input).
+There is no one to answer permission prompts in line mode, so calls that would prompt are denied with an explanatory tool result unless a matching allow rule exists or yolo mode is active (`--yolo`, `always_yolo = true` in `permissions.toml`, or `/yolo` in the input). In plan mode user Janet tools are opaque: only an exact tool-name allow rule admits them; wildcard allows, default-allow, and yolo do not bypass the plan-mode prompt, and unattended calls are denied.
 
 ### Errors and exit codes
 
@@ -77,7 +79,7 @@ Provider errors are shown in the transcript in the TUI or printed to stderr in l
 
 ## Janet tools
 
-Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`, `todo_write`), followed by user tools from the global configuration directory:
+Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`, `todo_write`, `plan_write`), followed by user tools from the global configuration directory:
 
 - `<config-dir>/tools/*.janet`, where `<config-dir>` follows the XDG config rules below (`$XDG_CONFIG_HOME/haha` or `~/.config/haha`).
 - Only top-level regular `*.janet` files are read, sorted lexicographically. A missing `tools` directory is fine; files larger than 1 MiB are rejected.
@@ -144,6 +146,8 @@ Host functions are exposed as `haha/...` globals:
 - `haha/json`: `haha/json/encode` and `haha/json/decode`, using the same value conversion as tool arguments and results; encoding emits deterministic canonical key ordering.
 - `haha/skills/info` returns `{:preset "catalog"|"on_demand"|"lexical" :supports-query bool :catalog string}` for the active skill preset, `haha/skills/catalog` returns the current catalog string, `haha/skills/search` takes a query and returns hit structs with `:name`, `:description`, `:score`, and `:matched-fields`, and `haha/skills/load` takes a skill name and returns `{:location :body}` or `nil` when missing.
 - `haha/todo/update` takes the tool input object (`{:todos [...]}`), validates and stores the todo list, and returns `{:text summary :output body}` (or raises an error describing invalid input); the embedded `todo_write` tool wraps it.
+- `haha/plan/write` takes the complete plan content string and writes it to the active plan file while plan mode is active (creating parent directories), raising an error in build mode; the embedded `plan_write` tool wraps it.
+- In plan mode, `haha/fs/write-file` and `haha/fs/append-file` only allow the active plan path (canonical comparison resolving `..` and symlinks), `haha/fs/mkdir`/`remove`/`rename` are blocked with `write restricted to plan file in plan mode`, and read/stat/list/exists remain unrestricted.
 - `haha/register-tool`, `haha/register-prompt-hint`, and `haha/context`.
 
 For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`, and `os/execute`, `os/shell`, and `os/spawn` are disabled in favor of `haha/run` (which provides timeout and working-directory control).
@@ -184,6 +188,8 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `n` / `Esc` | Permission panel: deny this call. |
 | `Ctrl+C` | Permission panel: deny the pending call and quit. |
 | `Ctrl+T` | Toggle the todo panel when a todo list is active; the key falls through when the list is empty. |
+| `Ctrl+P` | Toggle build ↔ plan mode (no-op while a permission prompt or plan review form is capturing keys). |
+| `Ctrl+G` | Reopen/toggle the plan review form when a ready plan exists; while the form is visible it dismisses it. |
 | Paste | Inserted as text with terminal control sequences sanitized. |
 | `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
 | `Ctrl+C` | Cancel and leave. |
@@ -204,6 +210,19 @@ The todo panel and `Ctrl+T` toggle are TUI-only; line mode sees the normal `todo
 Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, and `●` in the theme's success or error indicator color after completion or on error), a header (`bash> <command>` or `thinking> (N lines)`), and a subtly tinted background band across the transcript width. Tool headers render the tool name (`bash>`) and the argument/summary text in separate theme colors; thinking headers keep a single label color. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. Collapsed blocks show a fixed three-row body capped at three wrapped rows: a tool body shows its first three rows, and a thinking body shows its last three rows and keeps following the tail while reasoning streams.
 
 Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
+
+## Plan mode
+
+Plan mode turns the agent into a read-only planner: it inspects the workspace, drafts a plan into a dedicated markdown file, and then hands that plan back for review before implementation.
+
+- **Toggle:** `Ctrl+P` in the TUI or `/plan` in the TUI and line mode toggles build ↔ plan; `--plan` starts a run in plan mode. The prompt hint shows a `plan ·` prefix while plan mode is active. Switching back to build keeps the plan path and revision state (and emits the one-time `Plan mode ended. You may edit files again.` notice), while `/clear` resets the plan state and allocates a fresh draft path when still in plan mode.
+- **Plan file:** entering plan mode allocates a unique file at `<state-dir>/plans/<adj>-<adj>-<noun>.md` (using `<state-dir>` from the XDG state rules; 10 collision-retry attempts, with a fallback path if generation fails).
+- **Prompt:** every non-compaction request in plan mode appends the plan-mode prompt (with the active plan path substituted) to the base system prompt. Because it is re-injected on each request it survives automatic compaction and `/compact`; build and compaction requests use the base prompt, and switching to build simply stops injecting it.
+- **Writing:** the embedded `plan_write` tool writes the complete plan to the active plan file only. Plan mode also activates the host filesystem guard (`haha/plan/write`) described under [Host API](#host-api): writes/appends are allowed only to the active plan path, directory creation/removal/renaming are blocked with `write restricted to plan file in plan mode`, and reads stay unrestricted. `bash` keeps its normal permission flow and is only instructed by the prompt to read/inspect; it is a caveat that shell commands can still modify files according to normal permissions rather than the host filesystem guard.
+- **Permissions:** deny rules always win in plan mode. `plan_write` and built-in plan-file writes are auto-allowed (after deny rules; built-in `bash`, `skill`, and `todo_write` keep their existing flow, with yolo/allow rules applying to them). User Janet tools are opaque in plan mode: they require a prompt unless an **exact tool-name allow rule** matches; wildcard `*` rules, server-style blanket rules, `default = "allow"`, and yolo do **not** bypass plan mode. In line mode the existing unattended denial applies unless an exact allow rule exists.
+- **Revision display:** after a successful turn in plan mode, haha reads the plan file and, when its content changed since the last shown revision, appends a markdown-rendered plan entry (`plan>`) to the transcript and opens the plan review form. Unchanged content and missing files do nothing, and failed turns never offer a plan.
+- **Review form (TUI):** a docked panel titled ` Plan complete ` with three rows: `Refine plan` (dismiss and keep editing the plan), `Clear context and implement` (clear conversation history and transcript, then implement), and `Implement plan` (keep current context and implement). Keys: `↑`/`↓` select, `Enter` confirm, `Esc` or `Ctrl+G` dismiss, `Ctrl+C` quits; other keys are captured while the form is visible. Dismissing shows a compact `Plan · Ctrl+G` hint, `Ctrl+G` reopens the form while a ready plan exists (and a new plan revision re-opens it automatically). Implementing verifies the plan file is still readable (showing `plan file is not readable` otherwise), resets the form and plan state, switches to build mode, and sends ``Implement the plan at `<path>`.`` as the next user turn.
+- **Limitations:** haha has no Lua/plugin hooks (`ui.plan_form*` or `nigiri.plan.*`), no cross-process session persistence, no subagent or parallel-implementation toggle, and no external-editor action. The review form is TUI-only; line mode still gets plan mode, the plan prompt, `plan_write`, and the write/permission restrictions.
 
 ## Configuration
 
@@ -363,12 +382,13 @@ Calling the tool with `name` loads the skill and returns its location followed b
 
 ## Security
 
-haha asks for permission before running model-proposed `bash` commands and any user-defined tools. The built-in `skill` and `todo_write` tools are allowed by default (a deny rule still overrides). Rules live in a single global file, `<config-dir>/permissions.toml` (`$XDG_CONFIG_HOME/haha/permissions.toml` or `~/.config/haha/permissions.toml`; there are no project-level rules or trust subsystem in this version).
+haha asks for permission before running model-proposed `bash` commands and any user-defined tools. The built-in `skill`, `todo_write`, and `plan_write` tools are allowed by default (a deny rule still overrides). Rules live in a single global file, `<config-dir>/permissions.toml` (`$XDG_CONFIG_HOME/haha/permissions.toml` or `~/.config/haha/permissions.toml`; there are no project-level rules or trust subsystem in this version).
 
 - **TUI prompt:** `y` allows once, `s` allows for the session, `a` always allows (saved to `permissions.toml`), and `n`/`Esc` denies. A pending request blocks prompt input; `Ctrl+C` denies and quits.
 - **Yolo mode:** `/yolo` toggles it in-session, `--yolo` enables it for a run, and `always_yolo = true` seeds it from the config. In the TUI, active yolo mode shows a red `yolo` prefix on the prompt hint while the rest of the hint stays dim. Deny rules always win even in yolo mode, and the `force_prompt` guard on complex shell constructs is skipped in yolo mode just like other prompts.
 - **Inspection:** `/permissions` prints the default effect, yolo state, per-tool defaults, built-in/config/session rules, and any config faults.
 - **Unattended calls:** in line mode (or any run without a prompt handler) a call that would prompt is denied with an explanatory tool result unless an allow rule matches or yolo mode is active.
+- **Plan mode:** deny rules always win; `plan_write` and built-in plan-file writes are auto-allowed; built-in `bash`/`skill`/`todo_write` keep their normal flow; user tools are opaque and require an exact tool-name allow rule (wildcard allows, `default = "allow"`, and yolo do not bypass).
 - **Always-allow saving:** saving `a` reloads and validates `permissions.toml` under a lock, merges the new rule, and replaces the file atomically in canonical form. If the file changed since it was loaded, the new rule falls back to session-only. Comments and custom formatting in that file are not preserved.
 
 Bash calls are split into shell-aware segments on top-level `;`, `&&`, `||`, `|`, `&`, and newlines while respecting single/double quotes and backslash escapes. Complex constructs (command substitution and backticks inside or outside double quotes, subshells anywhere in a command, heredocs, unbalanced quotes, `((...))`, and shell keywords such as `for`/`if`) force a prompt for the whole command, though deny rules still inspect the segments inside them. "Always allow" generalizes a segment to `<command> *` only when its first token is a real command word; shell keywords and redirects stay literal.

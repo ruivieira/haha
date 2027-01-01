@@ -21,6 +21,7 @@ pub const PromptState = struct {
     draft: []const u8 = "",
     hint: []const u8,
     hint_prefix_len: usize = 0,
+    hint_prefix_plan: bool = false,
     submitted: ?[]const u8 = null,
     cancelled: bool = false,
     locked: bool = false,
@@ -56,6 +57,7 @@ pub const PromptState = struct {
         self.allocator.free(self.hint);
         self.hint = copy;
         self.hint_prefix_len = 0;
+        self.hint_prefix_plan = false;
     }
 
     pub fn setHintWithPrefix(self: *PromptState, hint: []const u8, prefix_len: usize) !void {
@@ -63,6 +65,16 @@ pub const PromptState = struct {
         self.allocator.free(self.hint);
         self.hint = copy;
         self.hint_prefix_len = @min(prefix_len, copy.len);
+        self.hint_prefix_plan = false;
+    }
+
+    /// Prefix styled with the plan-mode color instead of the yolo warning.
+    pub fn setHintWithPlanPrefix(self: *PromptState, hint: []const u8, prefix_len: usize) !void {
+        const copy = try self.allocator.dupe(u8, hint);
+        self.allocator.free(self.hint);
+        self.hint = copy;
+        self.hint_prefix_len = @min(prefix_len, copy.len);
+        self.hint_prefix_plan = true;
     }
 
     pub fn setLocked(self: *PromptState, locked: bool) void {
@@ -202,8 +214,9 @@ pub fn drawAt(state: *PromptState, win: vaxis.Window, th: tui.Theme, top: u16) v
     if (prefix_len == 0) {
         tui.printRow(win, hint_row, &.{.{ .text = state.hint, .style = hint_style }});
     } else {
+        const prefix_style = if (state.hint_prefix_plan) th.mode_plan else th.yolo;
         tui.printRow(win, hint_row, &.{
-            .{ .text = state.hint[0..prefix_len], .style = th.yolo },
+            .{ .text = state.hint[0..prefix_len], .style = prefix_style },
             .{ .text = state.hint[prefix_len..], .style = hint_style },
         });
     }

@@ -7,6 +7,7 @@ const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
 const permissions = @import("permissions.zig");
+const plan = @import("plan.zig");
 const provider = @import("provider.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
@@ -17,6 +18,7 @@ pub const SlashCommand = enum {
     Compact,
     Yolo,
     Permissions,
+    Plan,
     Exit,
     None,
 };
@@ -28,6 +30,7 @@ pub fn classify(text: []const u8) SlashCommand {
     if (std.mem.eql(u8, text, "/compact")) return .Compact;
     if (std.mem.eql(u8, text, "/yolo")) return .Yolo;
     if (std.mem.eql(u8, text, "/permissions")) return .Permissions;
+    if (std.mem.eql(u8, text, "/plan")) return .Plan;
     return .None;
 }
 
@@ -36,9 +39,44 @@ pub const Session = struct {
     history: std.ArrayList(provider.Message) = .empty,
     usage: provider.Usage = .{ .input = 0, .output = 0, .cache_read = 0 },
     gauge: context.Gauge = .{},
+    mode: plan.Mode = .build,
+    plan_state: plan.State,
+    plan_io: ?std.Io = null,
+    state_dir: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) Session {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .plan_state = plan.State.init(allocator),
+        };
+    }
+
+    pub fn configurePlan(
+        self: *Session,
+        io: std.Io,
+        state_dir: ?[]const u8,
+        initial_mode: plan.Mode,
+    ) void {
+        self.plan_io = io;
+        self.state_dir = state_dir;
+        self.mode = initial_mode;
+        if (initial_mode == .plan) self.plan_state.allocatePath(self.plan_io, self.state_dir);
+    }
+
+    /// Plan file path for the active turn, only while plan mode is on.
+    pub fn planPath(self: *const Session) ?[]const u8 {
+        if (self.mode != .plan) return null;
+        return self.plan_state.path();
+    }
+
+    pub fn togglePlanMode(self: *Session) bool {
+        if (self.mode == .plan) {
+            self.mode = .build;
+            return false;
+        }
+        self.mode = .plan;
+        self.plan_state.allocatePath(self.plan_io, self.state_dir);
+        return true;
     }
 
     fn freeHistory(self: *Session) void {
@@ -50,11 +88,14 @@ pub const Session = struct {
         self.freeHistory();
         self.history.deinit(self.allocator);
         self.history = .empty;
+        self.plan_state.deinit();
     }
 
     pub fn clear(self: *Session) void {
         self.freeHistory();
         self.gauge = context.Gauge.new();
+        self.plan_state.reset();
+        if (self.mode == .plan) self.plan_state.allocatePath(self.plan_io, self.state_dir);
     }
 
     pub fn usageLine(self: *Session) ![]u8 {
@@ -135,6 +176,17 @@ pub const Session = struct {
                 return true;
             },
             .Compact => return true,
+            .Plan => {
+                const on = self.togglePlanMode();
+                if (on) {
+                    try output.writeOut("plan mode on (");
+                    try output.writeOut(self.plan_state.path() orelse "");
+                    try output.writeOut(")\n");
+                } else {
+                    try output.writeOut("plan mode off\n");
+                }
+                return true;
+            },
             .Yolo => {
                 const on = registry.permissions.toggleYolo();
                 if (on) {
@@ -164,13 +216,21 @@ pub const Session = struct {
         output: test_support.Output,
     ) anyerror!void {
         try self.beginUser(text);
+        const active_plan = self.planPath();
+        const effective_system = if (active_plan) |p|
+            try plan.withPrompt(self.allocator, system_prompt, p)
+        else
+            null;
+        defer if (effective_system) |prompt| self.allocator.free(prompt);
+        registry.setPlanPath(active_plan);
+        defer registry.setPlanPath(null);
         var ctx = SubmitCtx{ .allocator = self.allocator, .output = output };
         const result = agent.runTurn(
             self.allocator,
             io,
             registry,
             cfg,
-            system_prompt,
+            effective_system orelse system_prompt,
             self.history.items,
             self.gauge,
             ctx.callback(),
@@ -224,6 +284,7 @@ pub const Session = struct {
             try output.writeErr("nothing to compact\n");
             return;
         }
+        registry.setPlanPath(null);
         var ctx = CompactCtx{ .allocator = self.allocator, .output = output };
         const result = agent.compact(
             self.allocator,
@@ -236,8 +297,18 @@ pub const Session = struct {
         );
         switch (result) {
             .ok => |outcome| {
+                var next: std.ArrayList(provider.Message) = .empty;
+                errdefer {
+                    for (next.items) |message| message.deinit(self.allocator);
+                    next.deinit(self.allocator);
+                }
+                try next.ensureTotalCapacity(self.allocator, outcome.messages.len);
+                for (outcome.messages) |message| {
+                    next.appendAssumeCapacity(try message.clone(self.allocator));
+                }
                 self.freeHistory();
-                try self.history.appendSlice(self.allocator, outcome.messages);
+                self.history.deinit(self.allocator);
+                self.history = next;
                 if (outcome.usage) |u| {
                     self.addUsage(u);
                 }
@@ -437,6 +508,7 @@ test "slash command classification and shared session state" {
     try std.testing.expectEqual(SlashCommand.Compact, classify("/compact"));
     try std.testing.expectEqual(SlashCommand.Yolo, classify("/yolo"));
     try std.testing.expectEqual(SlashCommand.Permissions, classify("/permissions"));
+    try std.testing.expectEqual(SlashCommand.Plan, classify("/plan"));
     try std.testing.expectEqual(SlashCommand.Exit, classify("/exit"));
     try std.testing.expectEqual(SlashCommand.Exit, classify("/quit"));
     try std.testing.expectEqual(SlashCommand.None, classify("hello"));
@@ -937,4 +1009,42 @@ test "session line mode allows bash with an explicit config rule" {
     try s.submit(std.testing.io, registry, cfg, "test system prompt", "run it", out);
     try expectContains(capture.stderrText(), "allowed\nExit code: 0");
     try expectNotContains(capture.stderrText(), "Permission denied");
+}
+
+test "session /plan toggles plan mode allocates paths and clears state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = test_support.Capture.init(arena);
+    defer capture.deinit();
+    const out = capture.output();
+    var s = Session.init(arena);
+    defer s.deinit();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    s.configurePlan(std.testing.io, path_buf[0..base_len], .build);
+
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(s.planPath() == null);
+    try std.testing.expect(try s.handleSlash(.Plan, out, registry));
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    const first_path = try arena.dupe(u8, s.planPath().?);
+    try expectContains(capture.stdoutText(), "plan mode on (");
+    try expectContains(capture.stdoutText(), first_path);
+    try std.testing.expect(std.mem.startsWith(u8, first_path, path_buf[0..base_len]));
+
+    // /clear keeps plan mode and allocates a fresh draft path.
+    try std.testing.expect(try s.handleSlash(.Clear, out, registry));
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(s.planPath() != null);
+    try std.testing.expect(!s.plan_state.isReady());
+
+    try std.testing.expect(try s.handleSlash(.Plan, out, registry));
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(s.planPath() == null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.stdoutText(), "plan mode off\n") != null);
 }

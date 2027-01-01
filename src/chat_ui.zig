@@ -10,6 +10,8 @@ const context = @import("context.zig");
 const http_client = @import("http_client.zig");
 const janet = @import("janet.zig");
 const permission_ui = @import("permission_ui.zig");
+const plan = @import("plan.zig");
+const plan_ui = @import("plan_ui.zig");
 const permissions = @import("permissions.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
@@ -264,8 +266,36 @@ pub fn handleEventWithPermission(
             else => return .None,
         }
     }
+    if (s.plan_form.isVisible()) {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches('c', .{ .ctrl = true })) {
+                    s.quit = true;
+                    return .Quit;
+                }
+                switch (plan_ui.PlanForm.handleKey(&s.plan_form, key)) {
+                    .none => return .None,
+                    .consumed => return .Redraw,
+                    .hide, .refine => {
+                        s.dismissPlanForm();
+                        return .Redraw;
+                    },
+                    .clear_and_implement => return startImplementPlan(s, ch, true),
+                    .implement => return startImplementPlan(s, ch, false),
+                }
+            },
+            else => return .None,
+        }
+    }
     switch (ev) {
         .key_press => |key| {
+            if (key.matches('p', .{ .ctrl = true })) {
+                s.togglePlanMode();
+                return .Redraw;
+            }
+            if (key.matches('g', .{ .ctrl = true })) {
+                if (s.togglePlanForm()) return .Redraw;
+            }
             if (key.matches(vaxis.Key.page_up, .{})) {
                 s.scrollPage(-1);
                 return .Redraw;
@@ -363,6 +393,10 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
             s.refreshHint();
             return .Redraw;
         },
+        .Plan => {
+            s.togglePlanMode();
+            return .Redraw;
+        },
         .Permissions => {
             if (s.permissions) |manager| {
                 if (manager.describe(s.allocator)) |policy_text| {
@@ -387,6 +421,32 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
             return .Redraw;
         },
     }
+}
+
+fn startImplementPlan(s: *ui.UiState, ch: *ChatChannel, clear_context: bool) tui.Action {
+    const path = s.plan.path() orelse {
+        s.onNotice("no plan to implement");
+        return .Redraw;
+    };
+    const io = s.plan_io orelse {
+        s.onNotice("plan file is not readable");
+        return .Redraw;
+    };
+    const path_copy = s.allocator.dupe(u8, path) catch return .Redraw;
+    defer s.allocator.free(path_copy);
+    const content = plan.readFile(s.allocator, io, path_copy) catch {
+        s.onNotice("plan file is not readable");
+        return .Redraw;
+    };
+    s.allocator.free(content);
+    s.plan_form.reset();
+    s.plan.reset();
+    s.mode = .build;
+    if (clear_context) s.clearConversation();
+    s.refreshHint();
+    const msg = std.fmt.allocPrint(s.allocator, "Implement the plan at `{s}`.", .{path_copy}) catch return .Redraw;
+    defer s.allocator.free(msg);
+    return submitPrompt(s, msg, ch);
 }
 
 // ============================================================================
@@ -542,6 +602,7 @@ fn workerMain(ctx: *WorkerCtx) void {
         const arena = arena_state.allocator();
         const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk } };
         if (req.compact) {
+            ctx.registry.setPlanPath(null);
             switch (agent.compact(
                 arena,
                 ctx.registry,
@@ -567,12 +628,20 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
             }
         } else {
+            const active_system = if (req.plan_path) |p| blk: {
+                break :blk plan.withPrompt(arena, ctx.system_prompt, p) catch {
+                    ctx.pushClonedWake(.{ .Failed = .{ .message = "out of memory" } });
+                    continue;
+                };
+            } else ctx.system_prompt;
+            ctx.registry.setPlanPath(req.plan_path);
+            defer ctx.registry.setPlanPath(null);
             switch (agent.runTurn(
                 arena,
                 ctx.io,
                 ctx.registry,
                 ctx.cfg,
-                ctx.system_prompt,
+                active_system,
                 req.messages,
                 req.gauge,
                 cb,
@@ -611,8 +680,14 @@ pub fn run(
     registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
+    state_dir: []const u8,
+    initial_mode: plan.Mode,
 ) !void {
-    var state = ui.UiState.new(allocator, cfg.model_spec);
+    var state = ui.UiState.newWithPlan(allocator, cfg.model_spec, .{
+        .io = io,
+        .state_dir = state_dir,
+        .initial_mode = initial_mode,
+    });
     defer state.deinit();
 
     var channel = ChatChannel.init(allocator, io);
@@ -1840,5 +1915,337 @@ test "chat ui event_msg maps Notice" {
     switch (eventMsg(.{ .Notice = .{ .text = "save failed" } })) {
         .Notice => |m| try std.testing.expectEqualStrings("save failed", m.text),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "chat ui ctrl-p and /plan toggle plan mode and hint" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('p', .{ .ctrl = true }), &ch));
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(s.plan.path() != null);
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "plan · test/test-model"));
+    try std.testing.expect(std.mem.startsWith(u8, s.entries.items[s.entries.items.len - 1].text, "plan mode on ("));
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('p', .{ .ctrl = true }), &ch));
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "plan") == null);
+    try std.testing.expectEqualStrings(plan.PLAN_ENDED, s.entries.items[s.entries.items.len - 1].text);
+
+    try s.prompt.input.setText("/plan");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(std.mem.startsWith(u8, s.entries.items[s.entries.items.len - 1].text, "plan mode on ("));
+    try s.prompt.input.setText("/plan");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(ch.tryRecv() == null);
+}
+
+test "chat ui plan form keys refine dismiss reopen capture and quit" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = s.plan.path().?,
+        .data = "# Plan\n\nbody\n",
+    });
+    const no_messages = [_]provider.Message{};
+    var req = s.startTurn("draft");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expect(s.plan_form.isVisible());
+
+    try s.prompt.input.setText("draft");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 1), s.plan_form.selected);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.up, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 0), s.plan_form.selected);
+
+    // Other keys are captured and never reach the prompt behind the form.
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('x', .{}), &ch));
+    try std.testing.expectEqualStrings("draft", s.prompt.input.text());
+
+    // Enter on Refine dismisses, keeps plan mode, and shows the reopen hint.
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expect(s.plan_form.isDismissed());
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expectEqualStrings("Plan · Ctrl+G", s.entries.items[s.entries.items.len - 1].text);
+
+    // Ctrl+G reopens, Esc dismisses again, Ctrl+G reopens, Ctrl+C quits.
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('g', .{ .ctrl = true }), &ch));
+    try std.testing.expect(s.plan_form.isVisible());
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.escape, .{}), &ch));
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('g', .{ .ctrl = true }), &ch));
+    try std.testing.expectEqual(tui.Action.Quit, handleEvent(&s, keyEvent('c', .{ .ctrl = true }), &ch));
+    try std.testing.expect(s.quit);
+    try std.testing.expect(ch.tryRecv() == null);
+}
+
+test "chat ui implement plan sends prompt keeps context and resets mode" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    const plan_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(plan_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = plan_path, .data = "# Plan\n" });
+    const no_messages = [_]provider.Message{};
+    var req = s.startTurn("draft");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expect(s.plan_form.isVisible());
+    try appendHistory(&s, .{ .role = "user", .content = "prior" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "kept" });
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expect(s.plan.path() == null);
+    try std.testing.expect(s.busy);
+    const sent = ch.tryRecv() orelse return error.TestUnexpectedResult;
+    defer sent.deinit(a);
+    try std.testing.expect(sent.plan_path == null);
+    try std.testing.expectEqual(@as(usize, 3), sent.messages.len);
+    const expected = try std.fmt.allocPrint(a, "Implement the plan at `{s}`.", .{plan_path});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, sent.messages[2].content);
+}
+
+test "chat ui clear context and implement resets history and sends prompt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    const plan_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(plan_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = plan_path, .data = "# Plan\n" });
+    const no_messages = [_]provider.Message{};
+    var req = s.startTurn("draft");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try appendHistory(&s, .{ .role = "user", .content = "old question" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "old answer" });
+    _ = s.pushEntry(.User, "old question");
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expect(s.plan.path() == null);
+    try std.testing.expect(s.busy);
+    const sent = ch.tryRecv() orelse return error.TestUnexpectedResult;
+    defer sent.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), sent.messages.len);
+    const expected = try std.fmt.allocPrint(a, "Implement the plan at `{s}`.", .{plan_path});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, sent.messages[0].content);
+    try std.testing.expectEqual(@as(usize, 1), s.session.history.items.len);
+    var saw_cleared = false;
+    for (s.entries.items) |entry| {
+        if (std.mem.indexOf(u8, entry.text, "Conversation history cleared.") != null) saw_cleared = true;
+    }
+    try std.testing.expect(saw_cleared);
+}
+
+test "chat ui implementing unreadable plan notices and keeps plan mode" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    const plan_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(plan_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = plan_path, .data = "# Plan\n" });
+    const no_messages = [_]provider.Message{};
+    var req = s.startTurn("draft");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, plan_path);
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(s.plan.isReady());
+    try std.testing.expectEqualStrings("plan file is not readable", s.entries.items[s.entries.items.len - 1].text);
+    try std.testing.expect(ch.tryRecv() == null);
+}
+
+test "chat ui worker injects plan prompt and clears plan path for compaction" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hello"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    const CountingWaker = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    var wake_ctx: u8 = 0;
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = CountingWaker.wake };
+
+    var state = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer state.deinit();
+    const plan_path = try a.dupe(u8, state.plan.path().?);
+    defer a.free(plan_path);
+    const req = state.startTurn("hi");
+    try channel.send(req);
+    channel.close(std.testing.io);
+
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .permissions = &permission_channel,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+    };
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    worker.join();
+
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 1), sent.len);
+    try expectContains(sent[0].body, "test system prompt");
+    try expectContains(sent[0].body, "# Plan Mode");
+    try expectContains(sent[0].body, plan_path);
+    try expectContains(sent[0].body, "plan_write");
+    try std.testing.expect(registry.planPath() == null);
+    while (ui_queue.tryRecv()) |msg| {
+        var owned = msg;
+        owned.deinit(a);
+    }
+
+    // Compaction in plan mode uses the base prompt without plan instructions.
+    http_client.stubReset(4);
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, summary_body);
+    var state2 = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer state2.deinit();
+    try appendHistory(&state2, .{ .role = "user", .content = "first" });
+    try appendHistory(&state2, .{ .role = "assistant", .content = "answer" });
+    var channel2 = ChatChannel.init(a, std.testing.io);
+    defer channel2.deinit();
+    const compact_req = state2.startCompact().?;
+    try channel2.send(compact_req);
+    channel2.close(std.testing.io);
+    var permission_channel2 = PermissionChannel.init(std.testing.io);
+    defer permission_channel2.deinit();
+    var ctx2 = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel2,
+        .permissions = &permission_channel2,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+    };
+    const worker2 = try std.Thread.spawn(.{}, workerMain, .{&ctx2});
+    worker2.join();
+    const compact_sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 1), compact_sent.len);
+    try expectContains(compact_sent[0].body, "You summarize a conversation");
+    try std.testing.expect(std.mem.indexOf(u8, compact_sent[0].body, "# Plan Mode") == null);
+    try std.testing.expect(registry.planPath() == null);
+    while (ui_queue.tryRecv()) |msg| {
+        var owned = msg;
+        owned.deinit(a);
     }
 }

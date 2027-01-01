@@ -237,7 +237,7 @@ fn applyReply(
         if (call_scopes) |scopes| {
             var denied_reason: ?[]const u8 = null;
             var denied_scopes: []const []const u8 = scopes.scopes;
-            switch (registry.permissions.check(call.function.name, scopes)) {
+            switch (registry.permissions.checkWithPlan(call.function.name, scopes, registry.planPath(), registry.isBuiltin(call.function.name))) {
                 .allowed => {},
                 .denied => |reason| denied_reason = reason,
                 .needs_prompt => |prompt| {
@@ -2399,4 +2399,66 @@ test "agent permission deny rule and yolo override the prompt" {
     _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history2, reply2, ctx2.callback()));
     try std.testing.expectEqual(@as(usize, 0), ctx2.asked);
     try std.testing.expect(std.mem.indexOf(u8, history2.items[2].content, "yolo") != null);
+}
+
+test "agent plan mode runs plan_write and treats user tools as opaque" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "tools/mytool.janet",
+        .data =
+        \\(haha/register-tool
+        \\  {:name "mytool"
+        \\   :description "Opaque user tool"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] {:text "user tool ran" :output "user tool ran" :annotation "" :is-error false})})
+        \\
+        ,
+    });
+    const plan_path = try std.fs.path.join(arena, &.{ base, "plans", "plan.md" });
+
+    var registry = try tool.Registry.init(arena, io, .{
+        .config_dir = base,
+        .permissions = .{ .default = .allow },
+        .yolo = true,
+    });
+    defer registry.deinit();
+    registry.setPlanPath(plan_path);
+    var ignore = IgnoreCtx{};
+
+    // Built-in plan_write runs without prompting and writes the plan file.
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "draft" });
+    const write_args = "{\"content\":\"# Plan\\n\"}";
+    const write_calls = [_]provider.ToolCall{testCall("c1", "plan_write", write_args)};
+    const write_reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &write_calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history, write_reply, ignore.callback()));
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, "Plan written to") != null);
+    const written = try std.Io.Dir.cwd().readFileAlloc(io, plan_path, arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings("# Plan\n", written);
+
+    // A user tool stays opaque in plan mode even under default=allow and yolo.
+    var history2: std.ArrayList(provider.Message) = .empty;
+    try history2.append(arena, .{ .role = "user", .content = "use tool" });
+    const user_calls = [_]provider.ToolCall{testCall("c2", "mytool", "{}")};
+    const user_reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &user_calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history2, user_reply, ignore.callback()));
+    try std.testing.expect(std.mem.indexOf(u8, history2.items[2].content, permissions.UNATTENDED_REASON) != null);
+    try std.testing.expect(std.mem.indexOf(u8, history2.items[2].content, "user tool ran") == null);
+
+    // An exact tool-name allow rule covers it.
+    registry.permissions.addSessionRule(.{ .tool = "mytool", .scope = null, .effect = .allow });
+    var history3: std.ArrayList(provider.Message) = .empty;
+    try history3.append(arena, .{ .role = "user", .content = "use tool" });
+    _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history3, user_reply, ignore.callback()));
+    try std.testing.expectEqualStrings("user tool ran", history3.items[2].content);
 }
