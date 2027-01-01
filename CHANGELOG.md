@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/yolo` slash command, `--yolo` CLI flag, `always_yolo` config seed, `/permissions` policy view, and unattended calls denied with an explanatory result in line mode.
 - Embedded `bash` tool registers a `:scope` hook (`(get input :command)`) and user tools can declare an optional `:scope` function for permission matching.
 
+### Changed
+
+- TUI colors now come from semantic theme styles: tool headers render the tool name and argument in separate colors, tool success and error indicators use dedicated indicator colors, permission prompt keys and descriptions use distinct colors, and the active `yolo` hint prefix is red while the rest of the hint stays dim.
+
 ## [0.0.2] - 2027-01-01
 
 ### Added

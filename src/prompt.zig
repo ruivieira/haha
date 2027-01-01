@@ -20,6 +20,7 @@ pub const PromptState = struct {
     history_index: ?u64 = null,
     draft: []const u8 = "",
     hint: []const u8,
+    hint_prefix_len: usize = 0,
     submitted: ?[]const u8 = null,
     cancelled: bool = false,
     locked: bool = false,
@@ -54,6 +55,14 @@ pub const PromptState = struct {
         const copy = try self.allocator.dupe(u8, hint);
         self.allocator.free(self.hint);
         self.hint = copy;
+        self.hint_prefix_len = 0;
+    }
+
+    pub fn setHintWithPrefix(self: *PromptState, hint: []const u8, prefix_len: usize) !void {
+        const copy = try self.allocator.dupe(u8, hint);
+        self.allocator.free(self.hint);
+        self.hint = copy;
+        self.hint_prefix_len = @min(prefix_len, copy.len);
     }
 
     pub fn setLocked(self: *PromptState, locked: bool) void {
@@ -189,7 +198,15 @@ pub fn drawAt(state: *PromptState, win: vaxis.Window, th: tui.Theme, top: u16) v
 
     const hint_style = vaxis.Style{ .dim = true };
     const hint_row = top + box_h;
-    tui.printRow(win, hint_row, &.{.{ .text = state.hint, .style = hint_style }});
+    const prefix_len = @min(state.hint_prefix_len, state.hint.len);
+    if (prefix_len == 0) {
+        tui.printRow(win, hint_row, &.{.{ .text = state.hint, .style = hint_style }});
+    } else {
+        tui.printRow(win, hint_row, &.{
+            .{ .text = state.hint[0..prefix_len], .style = th.yolo },
+            .{ .text = state.hint[prefix_len..], .style = hint_style },
+        });
+    }
     tui.printRow(win, hint_row + 1, &.{.{ .text = KEYS_HINT, .style = hint_style }});
 }
 
@@ -550,6 +567,32 @@ test "prompt draw renders tabs as one column space" {
     try std.testing.expect(app.screen.cursor_vis);
     try std.testing.expectEqual(@as(u16, 5), app.screen.cursor.col);
     try std.testing.expectEqual(@as(u16, 8), app.screen.cursor.row);
+}
+
+test "prompt hint styles prefix and resets with plain hint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = PromptState.new(a, "hint");
+    try s.setHintWithPrefix("yolo · model/hint text", "yolo".len);
+    try std.testing.expectEqual(@as(usize, 4), s.hint_prefix_len);
+    var app = tui.TestApp(PromptMsg).new(a, 60, 12);
+    defer app.deinit();
+    try app.drawWith(&s, drawPrompt);
+    try std.testing.expect(app.contains("yolo · model/hint text"));
+    const th = app.theme;
+    try std.testing.expect(vaxis.Color.eql(th.yolo.fg, app.styleAt(0, 10).fg));
+    try std.testing.expect(!app.styleAt(0, 10).dim);
+    try std.testing.expect(app.styleAt(5, 10).dim);
+    try std.testing.expect(!vaxis.Color.eql(th.yolo.fg, app.styleAt(5, 10).fg));
+
+    try s.setHint("plain model/hint text");
+    try std.testing.expectEqual(@as(usize, 0), s.hint_prefix_len);
+    try app.drawWith(&s, drawPrompt);
+    try std.testing.expect(app.contains("plain model/hint text"));
+    try std.testing.expect(app.styleAt(0, 10).dim);
+    try std.testing.expect(!vaxis.Color.eql(th.yolo.fg, app.styleAt(0, 10).fg));
 }
 
 test "prompt owns hint history draft and submission" {

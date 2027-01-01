@@ -309,7 +309,11 @@ pub const UiState = struct {
         else
             fmtAlloc(self.allocator, "{s}{s}", .{ todos_part, base });
         defer self.allocator.free(hint);
-        self.prompt.setHint(hint) catch {};
+        if (yolo) {
+            self.prompt.setHintWithPrefix(hint, "yolo".len) catch {};
+        } else {
+            self.prompt.setHint(hint) catch {};
+        }
     }
 
     pub fn onPermissionRequest(self: *UiState, tool: []const u8, scopes: []const []const u8) void {
@@ -1705,8 +1709,8 @@ fn drawBlockHeader(
     const indicator_color: vaxis.Color = if (line.kind == .ToolHeader)
         switch (line.status) {
             .Running => th.accent.fg,
-            .Ok => th.ok.fg,
-            .Error => th.danger.fg,
+            .Ok => th.tool_success.fg,
+            .Error => th.tool_error.fg,
         }
     else switch (line.status) {
         .Running => th.accent.fg,
@@ -1718,7 +1722,27 @@ fn drawBlockHeader(
     const annotation_style = vaxis.Style{ .fg = th.quiet.fg, .dim = true, .bg = th.block_bg };
     appendSegment(segs, allocator, glyph, indicator_style);
     appendSegment(segs, allocator, " ", indicator_style);
-    appendSegment(segs, allocator, line.text, label_style);
+    if (line.kind == .ToolHeader) {
+        const prefix_style = vaxis.Style{
+            .fg = th.tool_prefix.fg,
+            .bold = true,
+            .reverse = focused,
+            .bg = th.block_bg,
+        };
+        const path_style = vaxis.Style{
+            .fg = th.tool_path.fg,
+            .reverse = focused,
+            .bg = th.block_bg,
+        };
+        if (std.mem.indexOfScalar(u8, line.text, '>')) |gt| {
+            appendSegment(segs, allocator, line.text[0 .. gt + 1], prefix_style);
+            appendSegment(segs, allocator, line.text[gt + 1 ..], path_style);
+        } else {
+            appendSegment(segs, allocator, line.text, prefix_style);
+        }
+    } else {
+        appendSegment(segs, allocator, line.text, label_style);
+    }
     if (line.annotation.len != 0) {
         appendSegment(segs, allocator, " ", annotation_style);
         appendSegment(segs, allocator, line.annotation, annotation_style);
@@ -1879,6 +1903,50 @@ test "ui structured tool call and result render as blocks" {
     try std.testing.expect(s.session.gauge.measured == 7 and s.session.gauge.appended == 0);
     try std.testing.expect(s.turn_start == null);
     try std.testing.expect(s.active_entry == null);
+}
+
+test "ui tool headers and indicators use theme colors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "ls -la" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "ok\nExit code: 0",
+        .output = "ok",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c2", .name = "bash", .summary = "bad cmd" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c2",
+        .name = "bash",
+        .text = "boom\nExit code: 1",
+        .output = "boom",
+        .annotation = "Exit code: 1",
+        .is_error = true,
+    } });
+    var app = tui.TestApp(UiMsg).new(a, 60, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    const th = app.theme;
+
+    const ok_row = try testFindRow(&app, "bash> ls -la");
+    try std.testing.expect(std.mem.startsWith(u8, app.row(ok_row), " ● bash> ls -la"));
+    try std.testing.expect(vaxis.Color.eql(th.tool_success.fg, app.styleAt(1, ok_row).fg));
+    try std.testing.expect(vaxis.Color.eql(th.tool_prefix.fg, app.styleAt(3, ok_row).fg));
+    try std.testing.expect(app.styleAt(3, ok_row).bold);
+    try std.testing.expect(vaxis.Color.eql(th.tool_path.fg, app.styleAt(9, ok_row).fg));
+
+    const err_row = try testFindRow(&app, "bash> bad cmd");
+    try std.testing.expect(std.mem.startsWith(u8, app.row(err_row), " ● bash> bad cmd"));
+    try std.testing.expect(vaxis.Color.eql(th.tool_error.fg, app.styleAt(1, err_row).fg));
+    try std.testing.expect(vaxis.Color.eql(th.tool_prefix.fg, app.styleAt(3, err_row).fg));
+    try std.testing.expect(vaxis.Color.eql(th.tool_path.fg, app.styleAt(9, err_row).fg));
 }
 
 test "ui failure rolls back all entries after the user message" {
@@ -3109,10 +3177,12 @@ test "ui yolo mode prefixes hint and keeps hidden todo segment" {
     s.refreshHint();
     try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "yolo") == null);
     try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "test/test-model"));
+    try std.testing.expectEqual(@as(usize, 0), s.prompt.hint_prefix_len);
 
     _ = manager.toggleYolo();
     s.refreshHint();
     try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "yolo · test/test-model"));
+    try std.testing.expectEqual(@as(usize, 4), s.prompt.hint_prefix_len);
 
     const items = [_]todo.Item{
         .{ .content = "done", .status = .completed },
@@ -3125,6 +3195,7 @@ test "ui yolo mode prefixes hint and keeps hidden todo segment" {
     manager.setYolo(false);
     s.refreshHint();
     try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "todos 1/2 · Ctrl+T · "));
+    try std.testing.expectEqual(@as(usize, 0), s.prompt.hint_prefix_len);
 }
 
 test "ui permission panel sits between todos and prompt and handles tiny screens" {
