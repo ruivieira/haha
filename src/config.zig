@@ -6,6 +6,8 @@
 //! do not free individual strings).
 
 const std = @import("std");
+const permissions = @import("permissions.zig");
+const permissions_config = @import("permissions_config.zig");
 const skill_model = @import("skills/model.zig");
 const test_support = @import("test_support.zig");
 const toml = @import("toml.zig");
@@ -60,6 +62,7 @@ pub const ResolvedConfig = struct {
     retry_base_ms: u64 = DEFAULT_RETRY_BASE_MS,
     retry_max_ms: u64 = DEFAULT_RETRY_MAX_MS,
     skills: SkillsConfig = .{},
+    permissions: permissions.Config = .{},
 };
 
 pub const KeyResolution = struct {
@@ -763,6 +766,11 @@ pub fn resolve(
         };
     }
 
+    const permissions_cfg = switch (permissions_config.load(allocator, fs, paths.config_dir)) {
+        .ok => |c| c,
+        .err => |e| return .{ .err = e },
+    };
+
     const model_path = std.fs.path.join(allocator, &.{ paths.state_dir, "model" }) catch
         return .{ .err = "out of memory" };
     const model_text = switch (read_optional(allocator, fs, model_path)) {
@@ -846,6 +854,7 @@ pub fn resolve(
         .retry_base_ms = provider.retry_base_ms,
         .retry_max_ms = provider.retry_max_ms,
         .skills = skills_cfg,
+        .permissions = permissions_cfg,
     } };
 }
 
@@ -1647,4 +1656,48 @@ test "resolve applies skills preset and describes it" {
     );
     try std.testing.expectEqual(skill_model.Preset.on_demand, cfg.skills.preset);
     try expectContains(describe_masked(arena, cfg), "skills_preset: on_demand");
+}
+
+test "resolve loads permissions.toml from config dir and keeps faults non-fatal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var memfs = test_support.MemFs.init(arena);
+    try memfs.writeText("/home/rui/.config/haha/providers.toml",
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://example.test/v1"
+        \\api_key = "k"
+        \\default_model = "p/m"
+        \\
+    );
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", "/home/rui" }});
+    const env = env_map.env();
+
+    // Absent permissions.toml defaults to prompt with no faults or rules.
+    const defaults = try unwrapOk(ResolvedConfig, resolve(arena, env, memfs.fs(), null, null));
+    try std.testing.expectEqual(permissions.DefaultEffect.prompt, defaults.permissions.default);
+    try std.testing.expectEqual(@as(usize, 0), defaults.permissions.faults.len);
+    try std.testing.expectEqual(@as(usize, 0), defaults.permissions.rules.len);
+
+    try memfs.writeText("/home/rui/.config/haha/permissions.toml",
+        \\default = "deny"
+        \\always_yolo = true
+        \\[tools.bash]
+        \\allow = ["git *"]
+        \\bogus = true
+        \\
+    );
+    const cfg = try unwrapOk(ResolvedConfig, resolve(arena, env, memfs.fs(), null, null));
+    try std.testing.expectEqual(permissions.DefaultEffect.deny, cfg.permissions.default);
+    try std.testing.expect(cfg.permissions.always_yolo);
+    try std.testing.expect(cfg.permissions.faults.len > 0);
+    // The section is in doubt, so its allows were dropped.
+    try std.testing.expectEqual(@as(usize, 0), cfg.permissions.rules.len);
+
+    // Invalid TOML syntax is a startup configuration error.
+    try memfs.writeText("/home/rui/.config/haha/permissions.toml", "default = [\n");
+    const bad = try unwrapErr(ResolvedConfig, resolve(arena, env, memfs.fs(), null, null));
+    try expectContains(bad, "invalid permissions.toml:");
 }

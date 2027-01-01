@@ -5,6 +5,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
+const permissions = @import("permissions.zig");
 const provider = @import("provider.zig");
 const tool = @import("tool.zig");
 const todo = @import("todo.zig");
@@ -25,6 +26,7 @@ pub const Event = union(enum) {
     /// Borrowed todo items emitted after a successful todo_write call; valid
     /// only for the duration of the callback.
     TodoList: struct { items: []const todo.Item },
+    Notice: struct { text: []const u8 },
     AssistantStart,
     CompactionStarted: struct { before_tokens: u64, context_window: u64 },
     CompactionDone: struct {
@@ -54,9 +56,15 @@ pub fn Result(comptime T: type) type {
     };
 }
 
+pub const Asker = struct {
+    ctx: ?*anyopaque = null,
+    ask: ?*const fn (ctx: ?*anyopaque, req: permissions.Prompt) permissions.Answer = null,
+};
+
 pub const EventCallback = struct {
     ctx: ?*anyopaque = null,
     call: *const fn (ctx: ?*anyopaque, ev: Event) bool,
+    permission: Asker = .{},
 };
 
 pub fn describe(allocator: std.mem.Allocator, err: Error) ![]u8 {
@@ -224,7 +232,85 @@ fn applyReply(
         } };
         if (!on_event.call(on_event.ctx, call_event)) return .{ .err = .Cancelled };
 
-        const outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+        var outcome: tool.ToolOutcome = undefined;
+        const call_scopes = registry.callScopes(allocator, call) catch return .{ .err = oomError() };
+        if (call_scopes) |scopes| {
+            var denied_reason: ?[]const u8 = null;
+            var denied_scopes: []const []const u8 = scopes.scopes;
+            switch (registry.permissions.check(call.function.name, scopes)) {
+                .allowed => {},
+                .denied => |reason| denied_reason = reason,
+                .needs_prompt => |prompt| {
+                    if (on_event.permission.ask) |ask| {
+                        switch (ask(on_event.permission.ctx, prompt)) {
+                            .allow_once => {},
+                            .allow_session => {
+                                if (prompt.scopes.len == 0) {
+                                    registry.permissions.addSessionRule(.{
+                                        .tool = call.function.name,
+                                        .scope = null,
+                                        .effect = .allow,
+                                    });
+                                } else {
+                                    const generalized = permissions.generalizeScopes(
+                                        allocator,
+                                        call.function.name,
+                                        prompt.scopes,
+                                    ) catch return .{ .err = oomError() };
+                                    for (generalized) |scope| {
+                                        registry.permissions.addSessionRule(.{
+                                            .tool = call.function.name,
+                                            .scope = scope,
+                                            .effect = .allow,
+                                        });
+                                    }
+                                }
+                            },
+                            .allow_always => {
+                                const saved = registry.permissions.allowAlways(
+                                    allocator,
+                                    call.function.name,
+                                    prompt.scopes,
+                                ) catch return .{ .err = oomError() };
+                                switch (saved) {
+                                    .saved => {},
+                                    .session_only => |reason| {
+                                        if (!on_event.call(on_event.ctx, .{ .Notice = .{ .text = reason } })) {
+                                            return .{ .err = .Cancelled };
+                                        }
+                                    },
+                                }
+                            },
+                            .deny => {
+                                denied_reason = permissions.USER_REJECTED_REASON;
+                                denied_scopes = prompt.scopes;
+                            },
+                        }
+                    } else {
+                        denied_reason = permissions.UNATTENDED_REASON;
+                        denied_scopes = prompt.scopes;
+                    }
+                },
+            }
+            if (denied_reason) |reason| {
+                const message = permissions.denialMessage(
+                    allocator,
+                    call.function.name,
+                    denied_scopes,
+                    reason,
+                ) catch return .{ .err = oomError() };
+                outcome = .{
+                    .text = message,
+                    .output = message,
+                    .annotation = "Permission denied",
+                    .is_error = true,
+                };
+            } else {
+                outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+            }
+        } else {
+            outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+        }
         var pending_todo = registry.takeTodoUpdate();
         defer if (pending_todo) |*list| list.deinit();
         if (!outcome.is_error) {
@@ -513,6 +599,11 @@ pub fn compact(
 // Tests (ported one-for-one from Blood)
 // ---------------------------------------------------------------------------
 
+const test_permissions_rules = [_]permissions.Rule{
+    .{ .tool = "bash", .scope = "*", .effect = .allow },
+};
+const test_permissions = permissions.Config{ .rules = &test_permissions_rules };
+
 fn testConfig() config.ResolvedConfig {
     return .{
         .slug = "test",
@@ -603,6 +694,7 @@ const Recorder = struct {
             },
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
+            .Notice => |e| return self.push("notice:{s}", .{e.text}),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -710,6 +802,7 @@ const DetailedCtx = struct {
             }),
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
+            .Notice => |e| return self.push("notice:{s}", .{e.text}),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -1870,7 +1963,7 @@ const PendingCtx = struct {
             .Delta => |e| return self.push("delta:{s}", .{e.text}),
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
-            .ThinkingDelta, .CompactionStarted, .CompactionDone => return true,
+            .ThinkingDelta, .CompactionStarted, .CompactionDone, .Notice => return true,
         }
     }
 
@@ -2105,6 +2198,205 @@ test "agent emits borrowed TodoList before ToolResult and skips it on errors" {
 
 fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
-    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = test_permissions });
     return registry;
+}
+
+fn testPromptRegistry(allocator: std.mem.Allocator, permissions_config: permissions.Config) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = permissions_config });
+    return registry;
+}
+
+const GateCtx = struct {
+    allocator: std.mem.Allocator,
+    answers: []const permissions.Answer = &.{},
+    asked: usize = 0,
+    events: std.ArrayList([]const u8) = .empty,
+    seen_tool: []const u8 = "",
+    seen_scopes: []const u8 = "",
+
+    fn push(self: *GateCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn call(raw: ?*anyopaque, ev: Event) bool {
+        const self: *GateCtx = @ptrCast(@alignCast(raw.?));
+        switch (ev) {
+            .Notice => |n| return self.push("notice:{s}", .{n.text}),
+            else => return true,
+        }
+    }
+
+    fn ask(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
+        const self: *GateCtx = @ptrCast(@alignCast(raw.?));
+        self.asked += 1;
+        self.seen_tool = self.allocator.dupe(u8, req.tool) catch self.seen_tool;
+        var joined: std.ArrayList(u8) = .empty;
+        for (req.scopes, 0..) |scope, i| {
+            if (i > 0) joined.appendSlice(self.allocator, " ; ") catch {};
+            joined.appendSlice(self.allocator, scope) catch {};
+        }
+        self.seen_scopes = joined.items;
+        if (self.answers.len == 0) return .deny;
+        const idx = @min(self.asked - 1, self.answers.len - 1);
+        return self.answers[idx];
+    }
+
+    fn callback(self: *GateCtx) EventCallback {
+        return .{ .ctx = self, .call = call, .permission = .{ .ctx = self, .ask = ask } };
+    }
+};
+
+fn replyWithCalls(allocator: std.mem.Allocator, calls: []const provider.ToolCall) provider.Reply {
+    const cloned = allocator.alloc(provider.ToolCall, calls.len) catch unreachable;
+    for (calls, 0..) |call, i| cloned[i] = call;
+    return .{ .text = "", .usage = null, .tool_calls = cloned };
+}
+
+test "agent permission asker allow_once executes the tool" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena, .{});
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = GateCtx{ .allocator = arena, .answers = &.{.allow_once} };
+    const replies = [_]provider.ToolCall{testCall("c1", "bash", "{\"command\":\"printf out\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &replies };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqual(@as(usize, 1), ctx.asked);
+    try std.testing.expectEqualStrings("bash", ctx.seen_tool);
+    try std.testing.expectEqualStrings("printf out", ctx.seen_scopes);
+    try std.testing.expectEqualStrings("tool", history.items[2].role);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, "out") != null);
+    // Session rule was not saved for allow_once.
+    try std.testing.expectEqual(@as(usize, 0), (try registry.permissions.sessionRulesSnapshot(arena)).len);
+}
+
+test "agent permission asker allow_session stores generalized rule and executes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena, .{});
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = GateCtx{ .allocator = arena, .answers = &.{.allow_session} };
+    const calls = [_]provider.ToolCall{testCall("c1", "bash", "{\"command\":\"git status\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqual(@as(usize, 1), ctx.asked);
+    const snap = try registry.permissions.sessionRulesSnapshot(arena);
+    try std.testing.expectEqual(@as(usize, 1), snap.len);
+    try std.testing.expectEqualStrings("git *", snap[0].scope.?);
+
+    // A different command matching the generalized rule runs without asking.
+    var ctx2 = GateCtx{ .allocator = arena, .answers = &.{.deny} };
+    const calls2 = [_]provider.ToolCall{testCall("c2", "bash", "{\"command\":\"git log\"}")};
+    const reply2 = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls2 };
+    _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply2, ctx2.callback()));
+    try std.testing.expectEqual(@as(usize, 0), ctx2.asked);
+}
+
+test "agent permission asker allow_always emits notice when persistence is unavailable" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena, .{});
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = GateCtx{ .allocator = arena, .answers = &.{.allow_always} };
+    const calls = [_]provider.ToolCall{testCall("c1", "bash", "{\"command\":\"printf out\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(@as(usize, 1), ctx.asked);
+    var saw_notice = false;
+    for (ctx.events.items) |event| {
+        if (std.mem.startsWith(u8, event, "notice:")) saw_notice = true;
+    }
+    try std.testing.expect(saw_notice);
+    const snap = try registry.permissions.sessionRulesSnapshot(arena);
+    try std.testing.expectEqual(@as(usize, 1), snap.len);
+    try std.testing.expectEqualStrings("printf *", snap[0].scope.?);
+}
+
+test "agent permission deny produces tool error and next calls continue" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena, .{});
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = GateCtx{ .allocator = arena, .answers = &.{ .deny, .allow_once } };
+    const calls = [_]provider.ToolCall{
+        testCall("c1", "bash", "{\"command\":\"printf first\"}"),
+        testCall("c2", "bash", "{\"command\":\"printf second\"}"),
+    };
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqual(@as(usize, 2), ctx.asked);
+    try std.testing.expectEqual(@as(usize, 4), history.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, "Permission denied") != null);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, permissions.USER_REJECTED_REASON) != null);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, "Exit code: 0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[3].content, "second") != null);
+}
+
+test "agent permission unattended prompts are denied" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena, .{});
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var rec = Recorder{ .allocator = arena };
+    const calls = [_]provider.ToolCall{testCall("c1", "bash", "{\"command\":\"printf out\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, rec.callback()));
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, permissions.UNATTENDED_REASON) != null);
+    try std.testing.expectEqualStrings("error:Permission denied for `bash` `printf out`: no one can answer a permission prompt in this session, so this call needs an allow rule. Do not retry. Try a different approach or ask the user for guidance.", rec.events.items[1]);
+}
+
+test "agent permission deny rule and yolo override the prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deny_rules = [_]permissions.Rule{.{ .tool = "bash", .scope = "rm *", .effect = .deny }};
+    const registry = try testPromptRegistry(arena, .{ .rules = &deny_rules });
+    defer registry.deinit();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = GateCtx{ .allocator = arena, .answers = &.{.allow_once} };
+    const calls = [_]provider.ToolCall{testCall("c1", "bash", "{\"command\":\"rm -rf /tmp/x\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(@as(usize, 0), ctx.asked);
+    try std.testing.expect(std.mem.indexOf(u8, history.items[2].content, "deny rule `rm *`") != null);
+
+    // Yolo runs the command without asking (denies still win).
+    registry.permissions.setYolo(true);
+    var history2: std.ArrayList(provider.Message) = .empty;
+    try history2.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx2 = GateCtx{ .allocator = arena, .answers = &.{.deny} };
+    const calls2 = [_]provider.ToolCall{testCall("c2", "bash", "{\"command\":\"printf yolo\"}")};
+    const reply2 = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls2 };
+    _ = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history2, reply2, ctx2.callback()));
+    try std.testing.expectEqual(@as(usize, 0), ctx2.asked);
+    try std.testing.expect(std.mem.indexOf(u8, history2.items[2].content, "yolo") != null);
 }

@@ -9,6 +9,8 @@ const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
 const janet = @import("janet.zig");
+const permission_ui = @import("permission_ui.zig");
+const permissions = @import("permissions.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
@@ -111,6 +113,69 @@ pub const UiQueue = struct {
     }
 };
 
+/// Single-slot answer channel between the worker's permission ask and the UI.
+pub const PermissionChannel = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    answer_slot: ?permissions.Answer = null,
+    closed: bool = false,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn init(io: std.Io) PermissionChannel {
+        return .{ .io = io };
+    }
+
+    pub fn deinit(self: *PermissionChannel) void {
+        _ = self;
+    }
+
+    pub fn arm(self: *PermissionChannel) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.answer_slot = null;
+    }
+
+    pub fn answer(self: *PermissionChannel, value: permissions.Answer) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        self.answer_slot = value;
+        self.cond.signal(self.io);
+    }
+
+    pub fn wait(self: *PermissionChannel) ?permissions.Answer {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.answer_slot == null and !self.closed) {
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.answer_slot) |value| {
+            self.answer_slot = null;
+            return value;
+        }
+        return null;
+    }
+
+    /// Marks the run as cancelled before releasing a waiting worker, so the
+    /// worker cannot continue the turn after Ctrl+C.
+    pub fn cancel(self: *PermissionChannel) void {
+        self.cancelled.store(true, .release);
+        self.answer(.deny);
+    }
+
+    pub fn isCancelled(self: *const PermissionChannel) bool {
+        return self.cancelled.load(.acquire);
+    }
+
+    pub fn close(self: *PermissionChannel) void {
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+};
+
 // ============================================================================
 // Event mapping
 // ============================================================================
@@ -137,6 +202,7 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
             .is_error = e.is_error,
         } },
         .TodoList => |e| .{ .TodoList = .{ .items = e.items } },
+        .Notice => |e| .{ .Notice = .{ .text = e.text } },
         .AssistantStart => .AssistantStart,
         .CompactionStarted => |e| .{ .CompactionStarted = .{
             .before_tokens = e.before_tokens,
@@ -156,6 +222,48 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
 // ============================================================================
 
 pub fn handleEvent(s: *ui.UiState, ev: tui.Event, ch: *ChatChannel) tui.Action {
+    return handleEventWithPermission(s, ev, ch, null);
+}
+
+pub fn handleEventWithPermission(
+    s: *ui.UiState,
+    ev: tui.Event,
+    ch: *ChatChannel,
+    perm: ?*PermissionChannel,
+) tui.Action {
+    if (s.permissionPending()) {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches('c', .{ .ctrl = true })) {
+                    if (perm) |p| p.cancel();
+                    s.clearPermission();
+                    s.quit = true;
+                    return .Quit;
+                }
+                const scroll_delta: i32 = if (key.matches(vaxis.Key.up, .{}))
+                    -1
+                else if (key.matches(vaxis.Key.down, .{}))
+                    1
+                else if (key.matches(vaxis.Key.page_up, .{}))
+                    -3
+                else if (key.matches(vaxis.Key.page_down, .{}))
+                    3
+                else
+                    0;
+                if (scroll_delta != 0) {
+                    if (s.permission) |*p| _ = permission_ui.scrollBy(p, scroll_delta);
+                    return .Redraw;
+                }
+                if (permission_ui.answerForKey(key)) |answer| {
+                    s.clearPermission();
+                    if (perm) |p| p.answer(answer);
+                    return .Redraw;
+                }
+                return .None;
+            },
+            else => return .None,
+        }
+    }
     switch (ev) {
         .key_press => |key| {
             if (key.matches(vaxis.Key.page_up, .{})) {
@@ -239,6 +347,32 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
                     return .Redraw;
                 };
                 return .Redraw;
+            }
+            return .Redraw;
+        },
+        .Yolo => {
+            if (s.permissions) |manager| {
+                const on = manager.toggleYolo();
+                s.onNotice(if (on)
+                    "yolo mode on (prompts skipped; deny rules still apply)"
+                else
+                    "yolo mode off");
+            } else {
+                s.onNotice("permissions are not configured");
+            }
+            s.refreshHint();
+            return .Redraw;
+        },
+        .Permissions => {
+            if (s.permissions) |manager| {
+                if (manager.describe(s.allocator)) |policy_text| {
+                    defer s.allocator.free(policy_text);
+                    s.onNotice(policy_text);
+                } else |_| {
+                    s.onNotice("out of memory");
+                }
+            } else {
+                s.onNotice("permissions are not configured");
             }
             return .Redraw;
         },
@@ -342,21 +476,27 @@ const WorkerCtx = struct {
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
     channel: *ChatChannel,
+    permissions: *PermissionChannel,
     ui_queue: *UiQueue,
     wake: tui.Waker,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) void {
+    fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) bool {
         self.ui_queue.send(msg) catch {
             msg.deinit(self.allocator);
-            return;
+            return false;
         };
         self.wake.wake();
+        return true;
     }
 
     fn pushClonedWake(self: *WorkerCtx, msg: ui.UiMsg) void {
         const owned = msg.clone(self.allocator) catch return;
-        self.pushWake(owned);
+        _ = self.pushWake(owned);
+    }
+
+    fn cancelled(self: *const WorkerCtx) bool {
+        return self.stop.load(.acquire) or self.permissions.isCancelled();
     }
 };
 
@@ -369,23 +509,38 @@ fn isCancelled(err: agent.Error) bool {
 
 fn workerEvent(raw: ?*anyopaque, ev: agent.Event) bool {
     const ctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
-    if (ctx.stop.load(.acquire)) return false;
+    if (ctx.cancelled()) return false;
     const borrowed = eventMsg(ev);
     const msg = borrowed.clone(ctx.allocator) catch return false;
-    ctx.pushWake(msg);
+    _ = ctx.pushWake(msg);
     return true;
+}
+
+fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
+    const ctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
+    if (ctx.cancelled()) return .deny;
+    ctx.permissions.arm();
+    const borrowed = ui.UiMsg{ .PermissionRequest = .{
+        .tool = req.tool,
+        .scopes = req.scopes,
+    } };
+    const owned = borrowed.clone(ctx.allocator) catch return .deny;
+    if (!ctx.pushWake(owned)) return .deny;
+    const answer = ctx.permissions.wait() orelse return .deny;
+    if (ctx.cancelled()) return .deny;
+    return answer;
 }
 
 fn workerMain(ctx: *WorkerCtx) void {
     while (true) {
-        if (ctx.stop.load(.acquire)) break;
+        if (ctx.cancelled()) break;
         const req = ctx.channel.recvBlocking(ctx.io) orelse break;
         defer req.deinit(ctx.allocator);
-        if (ctx.stop.load(.acquire)) break;
+        if (ctx.cancelled()) break;
         var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent };
+        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk } };
         if (req.compact) {
             switch (agent.compact(
                 arena,
@@ -397,7 +552,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 cb,
             )) {
                 .ok => |outcome| {
-                    if (ctx.stop.load(.acquire)) break;
+                    if (ctx.cancelled()) break;
                     ctx.pushClonedWake(.{ .Compacted = .{
                         .messages = outcome.messages,
                         .usage = outcome.usage,
@@ -405,7 +560,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                     } });
                 },
                 .err => |err| {
-                    if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
+                    if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .CompactFailed = .{ .message = message } });
                     }
@@ -423,7 +578,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 cb,
             )) {
                 .ok => |outcome| {
-                    if (ctx.stop.load(.acquire)) break;
+                    if (ctx.cancelled()) break;
                     if (outcome.limit_reached) |limit| {
                         if (agent.limitNotice(arena, limit)) |notice| {
                             ctx.pushClonedWake(.{ .Notice = .{ .text = notice } });
@@ -436,7 +591,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                     } });
                 },
                 .err => |err| {
-                    if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
+                    if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .Failed = .{ .message = message } });
                     }
@@ -464,6 +619,8 @@ pub fn run(
     defer channel.deinit();
     var ui_queue = UiQueue.init(allocator, io);
     defer ui_queue.deinit();
+    var permission_channel = PermissionChannel.init(io);
+    defer permission_channel.deinit();
 
     var tty_live = true;
     var vx_live = true;
@@ -509,6 +666,9 @@ pub fn run(
     var wake_ctx = WakeLoopCtx{ .loop = &loop };
     const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = WakeLoopCtx.wake };
 
+    state.permissions = &registry.permissions;
+    state.refreshHint();
+
     var ctx = WorkerCtx{
         .allocator = allocator,
         .io = io,
@@ -516,6 +676,7 @@ pub fn run(
         .cfg = cfg,
         .system_prompt = system_prompt,
         .channel = &channel,
+        .permissions = &permission_channel,
         .ui_queue = &ui_queue,
         .wake = waker,
     };
@@ -533,6 +694,7 @@ pub fn run(
     errdefer if (worker_live) {
         worker_live = false;
         ctx.stop.store(true, .release);
+        permission_channel.close();
         channel.close(io);
         waker.wake();
         janet.interrupt();
@@ -564,6 +726,7 @@ pub fn run(
         if (worker_live) {
             worker_live = false;
             ctx.stop.store(true, .release);
+            permission_channel.close();
             channel.close(io);
             waker.wake();
             janet.interrupt();
@@ -592,7 +755,7 @@ pub fn run(
             },
             .paste => |text| {
                 defer allocator.free(text);
-                const act = handleEvent(&state, ev, &channel);
+                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
                 if (act == .Quit) {
                     running = false;
                     break;
@@ -600,7 +763,7 @@ pub fn run(
                 try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .key_press, .mouse => {
-                const act = handleEvent(&state, ev, &channel);
+                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
                 if (act == .Quit) {
                     running = false;
                     break;
@@ -1132,9 +1295,14 @@ test "chat ui end to end compact streams notices and rebuilds session" {
     try std.testing.expect(has_started and has_done);
 }
 
+const test_permissions_rules = [_]permissions.Rule{
+    .{ .tool = "bash", .scope = "*", .effect = .allow },
+};
+const test_permissions = permissions.Config{ .rules = &test_permissions_rules };
+
 fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
-    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = test_permissions });
     return registry;
 }
 
@@ -1251,6 +1419,8 @@ test "chat ui worker handles a request and releases all allocations" {
     try channel.send(req);
     channel.close(std.testing.io);
 
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
     var ctx = WorkerCtx{
         .allocator = a,
         .io = std.testing.io,
@@ -1258,6 +1428,7 @@ test "chat ui worker handles a request and releases all allocations" {
         .cfg = testConfig(),
         .system_prompt = "test system prompt",
         .channel = &channel,
+        .permissions = &permission_channel,
         .ui_queue = &ui_queue,
         .wake = waker,
     };
@@ -1348,6 +1519,326 @@ test "chat ui event_msg maps TodoList and clones items" {
             var owned = cloned;
             owned.deinit(a);
         },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn testPromptRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
+}
+
+fn pumpUntilPermission(
+    s: *ui.UiState,
+    queue: *UiQueue,
+    allocator: std.mem.Allocator,
+) !bool {
+    var guard: usize = 0;
+    while (guard < 5000) : (guard += 1) {
+        while (queue.tryRecv()) |msg| {
+            var owned = msg;
+            const is_perm = owned == .PermissionRequest;
+            _ = ui.onMsg(s, owned);
+            owned.deinit(allocator);
+            if (is_perm) return true;
+        }
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    return false;
+}
+
+fn drainAll(
+    s: *ui.UiState,
+    queue: *UiQueue,
+    allocator: std.mem.Allocator,
+) bool {
+    var saw_done = false;
+    while (queue.tryRecv()) |msg| {
+        var owned = msg;
+        if (owned == .Done) saw_done = true;
+        _ = ui.onMsg(s, owned);
+        owned.deinit(allocator);
+    }
+    return saw_done;
+}
+
+const PermissionWorkerFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    registry: *tool.Registry,
+    channel: ChatChannel,
+    queue: UiQueue,
+    perm: PermissionChannel,
+    state: ui.UiState,
+    ctx: WorkerCtx,
+    worker: std.Thread,
+    waker_ctx: FixtureWaker = .{},
+
+    fn start(allocator: std.mem.Allocator, cfg: config.ResolvedConfig) !*PermissionWorkerFixture {
+        const fixture = try allocator.create(PermissionWorkerFixture);
+        errdefer allocator.destroy(fixture);
+        fixture.arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer fixture.arena.deinit();
+        const arena = fixture.arena.allocator();
+        fixture.registry = try testPromptRegistry(arena);
+        fixture.channel = ChatChannel.init(allocator, std.testing.io);
+        fixture.queue = UiQueue.init(allocator, std.testing.io);
+        fixture.perm = PermissionChannel.init(std.testing.io);
+        fixture.state = ui.UiState.new(allocator, "test/test-model");
+        fixture.state.permissions = &fixture.registry.permissions;
+        fixture.state.refreshHint();
+        const waker = tui.Waker{ .ctx = @ptrCast(&fixture.waker_ctx), .func = FixtureWaker.wake };
+        fixture.ctx = .{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .registry = fixture.registry,
+            .cfg = cfg,
+            .system_prompt = "test system prompt",
+            .channel = &fixture.channel,
+            .permissions = &fixture.perm,
+            .ui_queue = &fixture.queue,
+            .wake = waker,
+        };
+        const req = fixture.state.startTurn("run");
+        try fixture.channel.send(req);
+        fixture.channel.close(std.testing.io);
+        fixture.worker = try std.Thread.spawn(.{}, workerMain, .{&fixture.ctx});
+        return fixture;
+    }
+
+    fn joinAndDrain(self: *PermissionWorkerFixture, allocator: std.mem.Allocator) void {
+        self.worker.join();
+        _ = drainAll(&self.state, &self.queue, allocator);
+    }
+
+    fn deinit(self: *PermissionWorkerFixture, allocator: std.mem.Allocator) void {
+        self.perm.deinit();
+        self.queue.deinit();
+        self.channel.deinit();
+        self.state.deinit();
+        self.registry.deinit();
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
+const FixtureWaker = struct {
+    calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    fn wake(ctx: *anyopaque) void {
+        const self: *FixtureWaker = @ptrCast(@alignCast(ctx));
+        _ = self.calls.fetchAdd(1, .monotonic);
+    }
+};
+
+const toolCallBody =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+    \\
+    \\data: [DONE]
+    \\
+;
+
+test "chat ui permission channel arm answer wait close" {
+    var channel = PermissionChannel.init(std.testing.io);
+    defer channel.deinit();
+    channel.arm();
+    channel.answer(.deny);
+    // arm clears a stale answer.
+    channel.arm();
+
+    const Waiter = struct {
+        channel: *PermissionChannel,
+        result: ?permissions.Answer = null,
+        fn run(self: *@This()) void {
+            self.result = self.channel.wait();
+        }
+    };
+    var waiter = Waiter{ .channel = &channel };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    channel.answer(.allow_session);
+    thread.join();
+    try std.testing.expectEqual(permissions.Answer.allow_session, waiter.result.?);
+
+    var closed_waiter = Waiter{ .channel = &channel };
+    const thread2 = try std.Thread.spawn(.{}, Waiter.run, .{&closed_waiter});
+    channel.close();
+    thread2.join();
+    try std.testing.expect(closed_waiter.result == null);
+    channel.answer(.allow_once);
+    try std.testing.expect(channel.wait() == null);
+}
+
+test "chat ui permission key routing blocks prompt input" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var perm = PermissionChannel.init(std.testing.io);
+    defer perm.deinit();
+    try s.prompt.input.setText("draft");
+
+    const cases = [_]struct { code: u21, expected: permissions.Answer }{
+        .{ .code = 'y', .expected = .allow_once },
+        .{ .code = 's', .expected = .allow_session },
+        .{ .code = 'a', .expected = .allow_always },
+        .{ .code = 'n', .expected = .deny },
+        .{ .code = vaxis.Key.escape, .expected = .deny },
+    };
+    for (cases) |case| {
+        _ = ui.onMsg(&s, .{ .PermissionRequest = .{ .tool = "bash", .scopes = &.{ "ls", "pwd" } } });
+        try std.testing.expect(s.permissionPending());
+        perm.arm();
+        // Unknown keys, mouse and paste are swallowed while asking.
+        try std.testing.expectEqual(tui.Action.None, handleEventWithPermission(&s, keyEvent('x', .{}), &ch, &perm));
+        try std.testing.expectEqual(tui.Action.None, handleEventWithPermission(&s, mouseEvent(.press, .left, 1), &ch, &perm));
+        try std.testing.expectEqual(tui.Action.None, handleEventWithPermission(&s, .{ .paste = "pasted" }, &ch, &perm));
+        try std.testing.expect(s.permissionPending());
+        try std.testing.expectEqualStrings("draft", s.prompt.input.text());
+
+        try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent(case.code, .{}), &ch, &perm));
+        try std.testing.expect(!s.permissionPending());
+        try std.testing.expectEqual(case.expected, perm.wait().?);
+        try std.testing.expectEqualStrings("draft", s.prompt.input.text());
+    }
+    try std.testing.expect(ch.tryRecv() == null);
+}
+
+test "chat ui permission ctrl-c denies and quits" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var perm = PermissionChannel.init(std.testing.io);
+    defer perm.deinit();
+    _ = ui.onMsg(&s, .{ .PermissionRequest = .{ .tool = "bash", .scopes = &.{"ls"} } });
+    perm.arm();
+    try std.testing.expectEqual(tui.Action.Quit, handleEventWithPermission(&s, keyEvent('c', .{ .ctrl = true }), &ch, &perm));
+    try std.testing.expect(s.quit);
+    try std.testing.expect(!s.permissionPending());
+    try std.testing.expectEqual(permissions.Answer.deny, perm.wait().?);
+}
+
+test "chat ui slash yolo and permissions use the manager" {
+    const a = std.testing.allocator;
+    var manager = try permissions.Manager.init(a, std.testing.io, .{}, "/tmp", null, false);
+    defer manager.deinit();
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    s.permissions = &manager;
+    s.refreshHint();
+
+    try s.prompt.input.setText("/yolo");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(manager.isYolo());
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "yolo · "));
+    try std.testing.expectEqualStrings(
+        "yolo mode on (prompts skipped; deny rules still apply)",
+        s.entries.items[s.entries.items.len - 1].text,
+    );
+    try std.testing.expect(ch.tryRecv() == null);
+
+    try s.prompt.input.setText("/yolo");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(!manager.isYolo());
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "yolo") == null);
+    try std.testing.expectEqualStrings("yolo mode off", s.entries.items[s.entries.items.len - 1].text);
+
+    try s.prompt.input.setText("/permissions");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    const text = s.entries.items[s.entries.items.len - 1].text;
+    try expectContains(text, "permissions: default=prompt yolo=off");
+    try expectContains(text, "built-in rules:");
+    try std.testing.expect(ch.tryRecv() == null);
+}
+
+test "chat ui permission worker parks until y allows and runs the tool" {
+    const a = std.testing.allocator;
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, toolCallBody);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    const fixture = try PermissionWorkerFixture.start(a, cfg);
+    var ch_for_events = ChatChannel.init(a, std.testing.io);
+    defer ch_for_events.deinit();
+
+    try std.testing.expect(try pumpUntilPermission(&fixture.state, &fixture.queue, a));
+    try std.testing.expect(fixture.state.permissionPending());
+    try std.testing.expectEqualStrings("bash", fixture.state.permission.?.tool);
+    try std.testing.expectEqual(@as(usize, 1), fixture.state.permission.?.scopes.len);
+    try std.testing.expectEqualStrings("printf out", fixture.state.permission.?.scopes[0]);
+    try std.testing.expect(fixture.queue.tryRecv() == null);
+
+    try std.testing.expectEqual(
+        tui.Action.Redraw,
+        handleEventWithPermission(&fixture.state, keyEvent('y', .{}), &ch_for_events, &fixture.perm),
+    );
+    try std.testing.expect(!fixture.state.permissionPending());
+    fixture.joinAndDrain(a);
+    try std.testing.expect(!fixture.state.busy);
+    try std.testing.expectEqual(@as(usize, 3), fixture.state.session.history.items.len);
+    try expectContains(fixture.state.session.history.items[2].content, "out");
+    try expectContains(fixture.state.session.history.items[2].content, "Exit code: 0");
+    fixture.deinit(a);
+}
+
+test "chat ui permission worker unblocks on esc and produces a denied tool result" {
+    const a = std.testing.allocator;
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, toolCallBody);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    const fixture = try PermissionWorkerFixture.start(a, cfg);
+    var ch_for_events = ChatChannel.init(a, std.testing.io);
+    defer ch_for_events.deinit();
+
+    try std.testing.expect(try pumpUntilPermission(&fixture.state, &fixture.queue, a));
+    try std.testing.expectEqual(
+        tui.Action.Redraw,
+        handleEventWithPermission(&fixture.state, keyEvent(vaxis.Key.escape, .{}), &ch_for_events, &fixture.perm),
+    );
+    fixture.joinAndDrain(a);
+
+    var denied = false;
+    for (fixture.state.session.history.items) |message| {
+        if (std.mem.eql(u8, message.role, "tool") and
+            std.mem.indexOf(u8, message.content, "Permission denied for `bash`") != null)
+        {
+            denied = true;
+        }
+    }
+    try std.testing.expect(denied);
+    try std.testing.expect(!fixture.state.busy);
+    fixture.deinit(a);
+}
+
+test "chat ui permission worker joins cleanly when ctrl-c cancels a pending ask" {
+    const a = std.testing.allocator;
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, toolCallBody);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    const fixture = try PermissionWorkerFixture.start(a, cfg);
+    var ch_for_events = ChatChannel.init(a, std.testing.io);
+    defer ch_for_events.deinit();
+
+    try std.testing.expect(try pumpUntilPermission(&fixture.state, &fixture.queue, a));
+    try std.testing.expectEqual(
+        tui.Action.Quit,
+        handleEventWithPermission(&fixture.state, keyEvent('c', .{ .ctrl = true }), &ch_for_events, &fixture.perm),
+    );
+    try std.testing.expect(fixture.state.quit);
+    fixture.joinAndDrain(a);
+    try std.testing.expectEqual(@as(usize, 1), fixture.state.session.history.items.len);
+    try std.testing.expect(fixture.state.busy);
+    fixture.deinit(a);
+}
+
+test "chat ui event_msg maps Notice" {
+    switch (eventMsg(.{ .Notice = .{ .text = "save failed" } })) {
+        .Notice => |m| try std.testing.expectEqualStrings("save failed", m.text),
         else => return error.TestUnexpectedResult,
     }
 }

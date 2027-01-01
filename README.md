@@ -31,7 +31,7 @@ make install    # install to ~/.local/bin/haha
 ## Usage
 
 ```text
-haha [--model SPEC] [-m SPEC] [--max-steps N] [chat]
+haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [chat]
 haha config [--model SPEC] [-m SPEC]
 haha --help | -h
 ```
@@ -41,6 +41,7 @@ haha --help | -h
 - `config` prints the resolved configuration (model spec, provider, protocol, base URL, masked API key, key source, skills preset, custom header names) and exits.
 - `--model` / `-m` selects a model for this run as `<provider>/<model>`.
 - `--max-steps N` caps the model calls in a single turn; without it the tool loop has no step limit.
+- `--yolo` starts with prompt-based permission checks skipped (deny rules still apply); toggle at runtime with `/yolo`.
 - `--help` / `-h` prints usage.
 
 ### Slash commands
@@ -48,6 +49,8 @@ haha --help | -h
 - `/clear` — discard the conversation history (in the TUI it clears the transcript and history, keeping usage totals); the session system prompt and loaded instructions are kept
 - `/usage` — show the session token usage totals (`input`, `output`, `cache read`, `total`); printed to stdout in line mode and added to the transcript in the TUI
 - `/compact` — compact the conversation history now, replacing older history with a model-written summary; works in line mode and the TUI
+- `/yolo` — toggle yolo mode: prompt-based permission checks are skipped, but deny rules still apply and `allow always` rules can still be saved
+- `/permissions` — show the active permission policy: default effect, yolo state, built-in/config/session rules, and any `permissions.toml` faults
 - `/exit`, `/quit` — leave the chat loop
 
 ### Agent tool loop
@@ -65,6 +68,8 @@ Before a request would cross that threshold, the conversation is summarized auto
 ### Line mode
 
 With piped or redirected stdin, chat uses the line-oriented reader (one message per line). Assistant text is written to stdout and tool progress to stderr, so piped stdout stays the answer. Reasoning is display-only and is never printed to stdout/stderr or added to message history.
+
+There is no one to answer permission prompts in line mode, so calls that would prompt are denied with an explanatory tool result unless a matching allow rule exists or yolo mode is active (`--yolo`, `always_yolo = true` in `permissions.toml`, or `/yolo` in the input).
 
 ### Errors and exit codes
 
@@ -104,6 +109,7 @@ User tools execute in-process with the full privileges of the user running `haha
 | `:schema` | Required JSON-Schema table describing the tool arguments. The root must be an object with `:type "object"`. A nigiri-style `:properties` array of `{:name ... :type ... :description ... :required true}` entries is also accepted and normalized into a JSON-Schema object. |
 | `:handler` | Required function `(fn [input] ...)`, called synchronously with the parsed arguments. |
 | `:header` | Optional function `(fn [input] summary-string)` that produces the call header summary used in line mode and the TUI. Returning `nil` falls back to the raw argument summary. |
+| `:scope` | Optional function `(fn [input] ...)` that reports the permission scope of a call, used to match `permissions.toml` rules and to label the approval prompt. It returns a single scope string (or keyword/symbol), an array or tuple of scope strings, or `nil` to treat the call as a whole-tool call. The embedded `bash` tool returns `(get input :command)` so shell commands are scoped and split into segments; tools without `:scope` are always whole-tool calls. A scope function that raises or returns anything else forces an approval prompt. |
 | `:kind` | Optional tool kind string; defaults to `"function"`. |
 | `:timeout` | Optional positive timeout in seconds, exposed to handlers through `haha/context`. |
 | `:examples` | Optional metadata stored with the tool. |
@@ -146,7 +152,7 @@ For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`
 
 - Tool handlers run synchronously in the agent loop; async/background execution and streaming tool progress are not supported. Leaving the chat UI interrupts a running Janet handler; `haha/run` enforces command timeouts.
 - Only the global config tools directory is loaded; project-local tools are not discovered.
-- Permission declarations/approval prompts and per-tool trust are not implemented.
+- Project-level permission rules, project trust, deny-with-guidance, a permissions picker, and per-host-API capability permissions are future work. User tools and host APIs currently share the process privileges of the user running `haha`; the permission prompt only gates whether a registered tool call runs.
 - Rich interactive tool buffers, click hooks, and persisted-session restore callbacks are not implemented; tool blocks remain text-based with a header hook and result annotation.
 - There are no runtime plugin slot hooks for skills (catalog/render/select); skill policies are replaceable in Zig, not at runtime from user tools, and no builtin skill content is bundled yet.
 
@@ -172,11 +178,18 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `PageUp`/`PageDown` | Scroll the transcript; new replies follow the tail again. |
 | `Tab`/`Shift+Tab` | Cycle focus through tool and thinking blocks (the focused block header is highlighted). |
 | `Ctrl+O` | Expand/collapse the focused block, or the latest block when none is focused. |
+| `y` | Permission panel: allow this call once. |
+| `s` | Permission panel: allow this call and matching calls for this session (generalized to `command *` for bash). |
+| `a` | Permission panel: always allow (saved to `permissions.toml`, or session-only if the config cannot be saved). |
+| `n` / `Esc` | Permission panel: deny this call. |
+| `Ctrl+C` | Permission panel: deny the pending call and quit. |
 | `Ctrl+T` | Toggle the todo panel when a todo list is active; the key falls through when the list is empty. |
 | Paste | Inserted as text with terminal control sequences sanitized. |
 | `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
 | `Ctrl+C` | Cancel and leave. |
 | Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel scrolls the transcript by three rows, including when the pointer is over a block. |
+
+While a permission request is pending, the input prompt does not receive keys; only the permission panel keys (and `Ctrl+C`) are handled. The panel wraps long scopes and shows the complete always-allow preview; `Up`/`Down` and `PageUp`/`PageDown` scroll the scopes and preview while the answer controls stay visible.
 
 ### Todo panel
 
@@ -350,7 +363,37 @@ Calling the tool with `name` loads the skill and returns its location followed b
 
 ## Security
 
-> **Warning:** haha runs model-proposed shell commands without confirmation, with the permissions of the user running `haha`. Only use it with models and providers you trust in workspaces where this is acceptable.
+haha asks for permission before running model-proposed `bash` commands and any user-defined tools. The built-in `skill` and `todo_write` tools are allowed by default (a deny rule still overrides). Rules live in a single global file, `<config-dir>/permissions.toml` (`$XDG_CONFIG_HOME/haha/permissions.toml` or `~/.config/haha/permissions.toml`; there are no project-level rules or trust subsystem in this version).
+
+- **TUI prompt:** `y` allows once, `s` allows for the session, `a` always allows (saved to `permissions.toml`), and `n`/`Esc` denies. A pending request blocks prompt input; `Ctrl+C` denies and quits.
+- **Yolo mode:** `/yolo` toggles it in-session, `--yolo` enables it for a run, and `always_yolo = true` seeds it from the config. Deny rules always win even in yolo mode, and the `force_prompt` guard on complex shell constructs is skipped in yolo mode just like other prompts.
+- **Inspection:** `/permissions` prints the default effect, yolo state, per-tool defaults, built-in/config/session rules, and any config faults.
+- **Unattended calls:** in line mode (or any run without a prompt handler) a call that would prompt is denied with an explanatory tool result unless an allow rule matches or yolo mode is active.
+- **Always-allow saving:** saving `a` reloads and validates `permissions.toml` under a lock, merges the new rule, and replaces the file atomically in canonical form. If the file changed since it was loaded, the new rule falls back to session-only. Comments and custom formatting in that file are not preserved.
+
+Bash calls are split into shell-aware segments on top-level `;`, `&&`, `||`, `|`, `&`, and newlines while respecting single/double quotes and backslash escapes. Complex constructs (command substitution and backticks inside or outside double quotes, subshells anywhere in a command, heredocs, unbalanced quotes, `((...))`, and shell keywords such as `for`/`if`) force a prompt for the whole command, though deny rules still inspect the segments inside them. "Always allow" generalizes a segment to `<command> *` only when its first token is a real command word; shell keywords and redirects stay literal.
+
+`permissions.toml` schema:
+
+```toml
+default = "prompt"          # allow | deny | prompt (global default)
+always_yolo = false         # seed yolo mode; deny rules still apply
+
+[tools.bash]
+default = "prompt"          # optional per-tool default
+allow = ["git *", "ls"]     # bool (blanket), string, or array of scope patterns
+deny = ["rm -rf *"]
+
+[tools.skill]
+allow = true                # blanket allow
+
+[tools."*"]                 # wildcard tool section
+deny = ["curl *"]
+```
+
+Tool policy tables live under `[tools.<name>]` so any registered tool name (including `default`, `always_yolo`, or names longer than 64 bytes) can round-trip without colliding with the root settings.
+
+Scope patterns support `*`/`**` (universal), `cmd *` (matches `cmd` or anything starting with `cmd `), `prefix*` (prefix match), and exact matches. Semantic faults are non-fatal warnings (`warning: permissions.toml: ...` on stderr) and put a section "in doubt": its allows and allow default are dropped while its denies are kept. Invalid TOML syntax or an unreadable file is a startup configuration error, like `providers.toml`.
 
 ## Development
 

@@ -6,6 +6,7 @@ const agent = @import("agent.zig");
 const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
+const permissions = @import("permissions.zig");
 const provider = @import("provider.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
@@ -14,6 +15,8 @@ pub const SlashCommand = enum {
     Clear,
     Usage,
     Compact,
+    Yolo,
+    Permissions,
     Exit,
     None,
 };
@@ -23,6 +26,8 @@ pub fn classify(text: []const u8) SlashCommand {
     if (std.mem.eql(u8, text, "/clear")) return .Clear;
     if (std.mem.eql(u8, text, "/usage")) return .Usage;
     if (std.mem.eql(u8, text, "/compact")) return .Compact;
+    if (std.mem.eql(u8, text, "/yolo")) return .Yolo;
+    if (std.mem.eql(u8, text, "/permissions")) return .Permissions;
     return .None;
 }
 
@@ -117,7 +122,7 @@ pub const Session = struct {
         self.gauge = gauge;
     }
 
-    pub fn handleSlash(self: *Session, cmd: SlashCommand, output: test_support.Output) anyerror!bool {
+    pub fn handleSlash(self: *Session, cmd: SlashCommand, output: test_support.Output, registry: *tool.Registry) anyerror!bool {
         switch (cmd) {
             .Clear => {
                 self.clear();
@@ -130,6 +135,20 @@ pub const Session = struct {
                 return true;
             },
             .Compact => return true,
+            .Yolo => {
+                const on = registry.permissions.toggleYolo();
+                if (on) {
+                    try output.writeOut("yolo mode on (prompts skipped; deny rules still apply)\n");
+                } else {
+                    try output.writeOut("yolo mode off\n");
+                }
+                return true;
+            },
+            .Permissions => {
+                const text = try registry.permissions.describe(self.allocator);
+                try output.writeOut(text);
+                return true;
+            },
             .Exit => return false,
             .None => return true,
         }
@@ -287,6 +306,10 @@ const SubmitCtx = struct {
                 self.at_line_start = true;
                 return true;
             },
+            .Notice => |n| {
+                self.notifyLine(n.text);
+                return true;
+            },
             .AssistantStart => return true,
             .CompactionStarted => |c| {
                 const line = std.fmt.allocPrint(
@@ -353,6 +376,10 @@ const CompactCtx = struct {
                 self.notifyLine(line);
                 return true;
             },
+            .Notice => |n| {
+                self.notifyLine(n.text);
+                return true;
+            },
             else => return true,
         }
     }
@@ -408,6 +435,8 @@ test "slash command classification and shared session state" {
     try std.testing.expectEqual(SlashCommand.Clear, classify("/clear"));
     try std.testing.expectEqual(SlashCommand.Usage, classify("/usage"));
     try std.testing.expectEqual(SlashCommand.Compact, classify("/compact"));
+    try std.testing.expectEqual(SlashCommand.Yolo, classify("/yolo"));
+    try std.testing.expectEqual(SlashCommand.Permissions, classify("/permissions"));
     try std.testing.expectEqual(SlashCommand.Exit, classify("/exit"));
     try std.testing.expectEqual(SlashCommand.Exit, classify("/quit"));
     try std.testing.expectEqual(SlashCommand.None, classify("hello"));
@@ -431,20 +460,23 @@ test "session slash handlers update history and report usage" {
     try appendOwned(&s, .{ .role = "user", .content = "hi" });
     s.usage = .{ .input = 10, .output = 5, .cache_read = 2 };
     s.gauge = .{ .measured = 42, .appended = 7 };
-    try std.testing.expect(try s.handleSlash(.Usage, out));
-    try std.testing.expect(try s.handleSlash(.Compact, out));
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    try std.testing.expect(try s.handleSlash(.Usage, out, registry));
+    try std.testing.expect(try s.handleSlash(.Compact, out, registry));
+    try std.testing.expect(try s.handleSlash(.Yolo, out, registry));
+    try std.testing.expect(try s.handleSlash(.Permissions, out, registry));
     try std.testing.expectEqual(@as(usize, 1), s.history.items.len);
     try std.testing.expect(!context.Gauge.empty(s.gauge));
-    try std.testing.expect(try s.handleSlash(.Clear, out));
+    try std.testing.expect(try s.handleSlash(.Clear, out, registry));
     try std.testing.expect(s.history.items.len == 0);
     try std.testing.expect(context.Gauge.empty(s.gauge));
     try std.testing.expect(s.usage.input == 10 and s.usage.output == 5 and s.usage.cache_read == 2);
-    try std.testing.expect(!try s.handleSlash(.Exit, out));
-    try std.testing.expect(try s.handleSlash(.None, out));
-    try std.testing.expectEqualStrings(
-        "input: 10, output: 5, cache read: 2, total: 17\n",
-        capture.stdoutText(),
-    );
+    try std.testing.expect(!try s.handleSlash(.Exit, out, registry));
+    try std.testing.expect(try s.handleSlash(.None, out, registry));
+    const expected_out = "input: 10, output: 5, cache read: 2, total: 17\nyolo mode on (prompts skipped; deny rules still apply)\npermissions: default=prompt yolo=on\n";
+    try std.testing.expect(std.mem.startsWith(u8, capture.stdoutText(), expected_out));
+    try std.testing.expect(std.mem.indexOf(u8, capture.stdoutText(), "built-in rules:") != null);
 }
 
 test "session submit writes line output and finishes turn with usage" {
@@ -777,9 +809,14 @@ test "session manual compact with empty history does nothing" {
     try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
 }
 
+const test_permissions_rules = [_]permissions.Rule{
+    .{ .tool = "bash", .scope = "*", .effect = .allow },
+};
+const test_permissions = permissions.Config{ .rules = &test_permissions_rules };
+
 fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
-    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = test_permissions });
     return registry;
 }
 
@@ -821,4 +858,83 @@ test "session owns history messages through begin finish clear and deinit" {
     s.clear();
     try std.testing.expectEqual(@as(usize, 0), s.history.items.len);
     try s.beginUser("tail");
+}
+
+fn testPromptRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
+}
+
+test "session line mode denies unattended prompt and yolo allows it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testPromptRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    var capture = test_support.Capture.init(arena);
+    defer capture.deinit();
+    const out = capture.output();
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    const system_prompt = "test system prompt";
+    var s = Session.init(arena);
+    try s.submit(std.testing.io, registry, cfg, system_prompt, "run it", out);
+    const err = capture.stderrText();
+    try expectContains(err, "Permission denied for `bash` `printf out`");
+    try expectContains(err, permissions.UNATTENDED_REASON);
+    try expectNotContains(err, "out\nExit code: 0");
+    try std.testing.expectEqual(@as(usize, 3), s.history.items.len);
+    try std.testing.expectEqualStrings("tool", s.history.items[2].role);
+    try expectContains(s.history.items[2].content, permissions.UNATTENDED_REASON);
+
+    // /yolo toggles yolo on and the same command now executes without a prompt.
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    capture.reset();
+    try std.testing.expect(try s.handleSlash(.Yolo, out, registry));
+    try s.submit(std.testing.io, registry, cfg, system_prompt, "run it", out);
+    try expectContains(capture.stderrText(), "out\nExit code: 0");
+    try expectNotContains(capture.stderrText(), "Permission denied");
+}
+
+fn testAllowRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = test_permissions });
+    return registry;
+}
+
+test "session line mode allows bash with an explicit config rule" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testAllowRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    var capture = test_support.Capture.init(arena);
+    defer capture.deinit();
+    const out = capture.output();
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf allowed\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    var s = Session.init(arena);
+    try s.submit(std.testing.io, registry, cfg, "test system prompt", "run it", out);
+    try expectContains(capture.stderrText(), "allowed\nExit code: 0");
+    try expectNotContains(capture.stderrText(), "Permission denied");
 }

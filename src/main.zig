@@ -19,10 +19,11 @@ pub const CliArgs = struct {
     command: []const u8 = "chat",
     model: ?[]const u8 = null,
     max_steps: ?u64 = null,
+    yolo: bool = false,
     help: bool = false,
 };
 
-pub const USAGE = "usage: haha [--model SPEC] [-m SPEC] [--max-steps N] [chat]\n       haha config [--model SPEC] [-m SPEC]\n       haha --help | -h";
+pub const USAGE = "usage: haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [chat]\n       haha config [--model SPEC] [-m SPEC]\n       haha --help | -h";
 
 var parse_err_buf: [512]u8 = undefined;
 
@@ -35,6 +36,7 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
     var command_set = false;
     var model: ?[]const u8 = null;
     var max_steps: ?u64 = null;
+    var yolo = false;
     var help = false;
     var i: usize = 0;
     while (i < args.len) {
@@ -50,6 +52,11 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
             }
             model = args[i + 1];
             i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--yolo")) {
+            yolo = true;
+            i += 1;
             continue;
         }
         if (std.mem.eql(u8, arg, "--max-steps")) {
@@ -82,6 +89,7 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
         .command = command,
         .model = model,
         .max_steps = max_steps,
+        .yolo = yolo,
         .help = help,
     } };
 }
@@ -179,6 +187,10 @@ pub fn main(init: std.process.Init) u8 {
         return 0;
     }
 
+    for (cfg.permissions.faults) |fault| {
+        printErr(arena, out, "warning: permissions.toml: {s}\n", .{fault});
+    }
+
     http_client.initHost(io);
 
     const cwd_owned: ?[:0]u8 = std.process.currentPathAlloc(io, arena) catch null;
@@ -201,6 +213,8 @@ pub fn main(init: std.process.Init) u8 {
         .cwd = cwd,
         .output = out,
         .skills = skill_service,
+        .permissions = cfg.permissions,
+        .yolo = cli.yolo,
     }) catch |err| {
         printErr(arena, out, "error: failed to initialize tool engine: {s}\n", .{@errorName(err)});
         return 1;
@@ -258,6 +272,7 @@ test "parse_args parses chat, config, model, max steps and help" {
     try std.testing.expect(a.model == null);
     try std.testing.expect(a.max_steps == null);
     try std.testing.expect(!a.help);
+    try std.testing.expect(!a.yolo);
 
     const b = try expectOk(parseArgs(&.{ "config", "--model", "openai/gpt" }));
     try std.testing.expectEqualStrings("config", b.command);
@@ -269,6 +284,10 @@ test "parse_args parses chat, config, model, max steps and help" {
 
     const d = try expectOk(parseArgs(&.{"--help"}));
     try std.testing.expect(d.help);
+
+    const y = try expectOk(parseArgs(&.{ "--yolo", "chat" }));
+    try std.testing.expect(y.yolo);
+    try std.testing.expectEqualStrings("chat", y.command);
 
     const f = try expectOk(parseArgs(&.{ "--max-steps", "12", "chat" }));
     try std.testing.expectEqualStrings("chat", f.command);
