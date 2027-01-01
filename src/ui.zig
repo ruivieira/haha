@@ -279,10 +279,10 @@ pub const UiState = struct {
         const base = buildPromptHint(self.allocator, self.model_spec, &self.session);
         defer self.allocator.free(base);
         if (self.todos_hidden and self.todos.items.len > 0) {
-            const hint = fmtAlloc(self.allocator, "{s} · todos {d}/{d} · Ctrl+T", .{
-                base,
+            const hint = fmtAlloc(self.allocator, "todos {d}/{d} · Ctrl+T · {s}", .{
                 self.todos.countDone(),
                 self.todos.items.len,
+                base,
             });
             defer self.allocator.free(hint);
             self.prompt.setHint(hint) catch {};
@@ -2929,7 +2929,7 @@ test "ui todo list message replaces items and owns cloned allocations" {
     owned.deinit(a);
 }
 
-test "ui todo toggle flips visibility and hidden hint suffix" {
+test "ui todo toggle flips visibility and hidden hint prefix" {
     const a = std.testing.allocator;
     const items = [_]todo.Item{
         .{ .content = "done", .status = .completed },
@@ -2944,7 +2944,7 @@ test "ui todo toggle flips visibility and hidden hint suffix" {
     try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
     try std.testing.expect(s.toggleTodos());
     try std.testing.expect(s.todos_hidden);
-    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, " · todos 1/3 · Ctrl+T") != null);
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "todos 1/3 · Ctrl+T · "));
     try std.testing.expect(s.toggleTodos());
     try std.testing.expect(!s.todos_hidden);
     try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
@@ -2953,6 +2953,25 @@ test "ui todo toggle flips visibility and hidden hint suffix" {
     _ = s.onMsg(.{ .TodoList = .{ .items = &.{} } });
     try std.testing.expect(!s.toggleTodos());
     try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+}
+
+test "ui hidden todo hint stays visible in a narrow prompt row" {
+    const a = std.testing.allocator;
+    const long_model = "opencode-go/deepseek-v4.1-flash-with-a-very-long-model-name-that-fills-the-hint-row";
+    var s = UiState.new(a, long_model);
+    defer s.deinit();
+    const items = [_]todo.Item{
+        .{ .content = "a", .status = .completed },
+        .{ .content = "b", .status = .in_progress },
+        .{ .content = "c", .status = .pending },
+    };
+    _ = s.onMsg(.{ .TodoList = .{ .items = &items } });
+    try std.testing.expect(s.toggleTodos());
+
+    var app = tui.TestApp(UiMsg).new(a, 40, 12);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(std.mem.startsWith(u8, app.row(10), "todos 1/3 · Ctrl+T"));
 }
 
 test "ui done retires finished todos while failed and open lists remain" {

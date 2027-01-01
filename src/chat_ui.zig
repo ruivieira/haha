@@ -1327,7 +1327,7 @@ test "chat ui ctrl-t toggles todos only when the list is non-empty" {
     _ = ui.onMsg(&s, .{ .TodoList = .{ .items = &items } });
     try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('t', .{ .ctrl = true }), &ch));
     try std.testing.expect(s.todos_hidden);
-    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, " · todos 1/2 · Ctrl+T") != null);
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "todos 1/2 · Ctrl+T · "));
     try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('t', .{ .ctrl = true }), &ch));
     try std.testing.expect(!s.todos_hidden);
     try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
