@@ -297,6 +297,7 @@ pub const Session = struct {
         );
         switch (result) {
             .ok => |outcome| {
+                defer provider.freeMessages(self.allocator, outcome.messages);
                 var next: std.ArrayList(provider.Message) = .empty;
                 errdefer {
                     for (next.items) |message| message.deinit(self.allocator);

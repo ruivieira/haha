@@ -424,6 +424,10 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
 }
 
 fn startImplementPlan(s: *ui.UiState, ch: *ChatChannel, clear_context: bool) tui.Action {
+    if (s.busy) {
+        s.onNotice("wait for the current turn to finish");
+        return .Redraw;
+    }
     const path = s.plan.path() orelse {
         s.onNotice("no plan to implement");
         return .Redraw;
@@ -2044,6 +2048,47 @@ test "chat ui implement plan sends prompt keeps context and resets mode" {
     const expected = try std.fmt.allocPrint(a, "Implement the plan at `{s}`.", .{plan_path});
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, sent.messages[2].content);
+}
+
+test "chat ui implement plan while busy keeps plan state and context" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = ui.UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    const plan_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(plan_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = plan_path, .data = "# Plan\n" });
+    const no_messages = [_]provider.Message{};
+    var draft = s.startTurn("draft");
+    draft.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expect(s.plan_form.isVisible());
+
+    var busy = s.startTurn("refine");
+    defer busy.deinit(a);
+    try std.testing.expect(s.busy);
+
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.down, .{}), &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(s.plan_form.isVisible());
+    try std.testing.expectEqualStrings(plan_path, s.plan.path().?);
+    try std.testing.expect(s.session.history.items.len > 0);
+    try std.testing.expect(ch.tryRecv() == null);
+    try std.testing.expectEqualStrings("wait for the current turn to finish", s.entries.items[s.entries.items.len - 1].text);
 }
 
 test "chat ui clear context and implement resets history and sends prompt" {
