@@ -42,8 +42,6 @@ pub const Entry = struct {
     status: BlockStatus = .Ok,
     pending: bool = false,
     expanded: bool = false,
-    inner_scroll: u64 = 0,
-    inner_follow_tail: bool = false,
     body_rows: u64 = 0,
 };
 
@@ -169,7 +167,6 @@ pub const UiState = struct {
             .kind = .Thinking,
             .text = "",
             .status = .Running,
-            .inner_follow_tail = true,
         }) catch @panic("out of memory");
         self.active_thinking = think_idx;
         self.active_entry = null;
@@ -237,10 +234,6 @@ pub const UiState = struct {
         if (self.active_thinking) |idx| {
             const i: usize = @intCast(idx);
             if (i < self.entries.items.len and self.entries.items[i].kind == .Thinking) {
-                if (self.entries.items[i].text.len == 0) {
-                    self.entries.items[i].inner_follow_tail = true;
-                    self.entries.items[i].inner_scroll = 0;
-                }
                 const old = self.entries.items[i].text;
                 self.entries.items[i].text = concatText(self.allocator, old, src);
                 self.entries.items[i].status = .Running;
@@ -251,7 +244,6 @@ pub const UiState = struct {
         const idx: u64 = @intCast(self.entries.items.len);
         var entry = newEntry(self.allocator, .Thinking, src);
         entry.status = .Running;
-        entry.inner_follow_tail = true;
         self.entries.append(self.allocator, entry) catch @panic("out of memory");
         self.active_thinking = idx;
         self.lines_dirty = true;
@@ -308,8 +300,6 @@ pub const UiState = struct {
             .status = .Running,
             .pending = true,
             .expanded = false,
-            .inner_scroll = 0,
-            .inner_follow_tail = false,
         }) catch @panic("out of memory");
         self.lines_dirty = true;
         self.follow_tail = true;
@@ -341,8 +331,6 @@ pub const UiState = struct {
             .summary = dupeString(self.allocator, summary),
             .status = .Running,
             .expanded = false,
-            .inner_scroll = 0,
-            .inner_follow_tail = false,
         }) catch @panic("out of memory");
         self.lines_dirty = true;
         self.follow_tail = true;
@@ -376,8 +364,6 @@ pub const UiState = struct {
             self.entries.items[fi].annotation = dupeString(self.allocator, annotation);
             self.entries.items[fi].status = status;
             self.entries.items[fi].expanded = false;
-            self.entries.items[fi].inner_scroll = 0;
-            self.entries.items[fi].inner_follow_tail = false;
         } else {
             self.entries.append(self.allocator, .{
                 .kind = .Tool,
@@ -403,7 +389,6 @@ pub const UiState = struct {
             .kind = .Thinking,
             .text = "",
             .status = .Running,
-            .inner_follow_tail = true,
         }) catch @panic("out of memory");
         self.active_thinking = idx;
         self.lines_dirty = true;
@@ -565,50 +550,10 @@ pub const UiState = struct {
         return e.body_rows > COLLAPSED_ROWS;
     }
 
-    pub fn blockScrollable(self: *const UiState, idx: u64) bool {
-        if (idx >= @as(u64, @intCast(self.entries.items.len))) return false;
-        const e = self.entries.items[@intCast(idx)];
-        if (!isBlockKind(e.kind)) return false;
-        if (e.expanded) return false;
-        return e.body_rows > COLLAPSED_ROWS;
-    }
-
     pub fn toggleBlock(self: *UiState, idx: u64) bool {
         if (!self.blockExpandable(idx)) return false;
         const e = &self.entries.items[@intCast(idx)];
         e.expanded = !e.expanded;
-        self.lines_dirty = true;
-        self.repaint = true;
-        return true;
-    }
-
-    pub fn scrollBlock(self: *UiState, idx: u64, direction: i64) bool {
-        if (!self.blockScrollable(idx)) return false;
-        const e = &self.entries.items[@intCast(idx)];
-        const total = e.body_rows;
-        if (total <= COLLAPSED_ROWS) return false;
-        const max_start = total - COLLAPSED_ROWS;
-        const follow = e.inner_follow_tail;
-        const cur: u64 = if (follow)
-            max_start
-        else if (e.inner_scroll > max_start)
-            max_start
-        else
-            e.inner_scroll;
-        const target_i: i64 = @as(i64, @intCast(cur)) + direction;
-        const target: u64 = if (target_i <= 0)
-            0
-        else if (target_i >= @as(i64, @intCast(max_start)))
-            max_start
-        else
-            @intCast(target_i);
-        if (target == cur) return false;
-        e.inner_scroll = target;
-        if (e.kind == .Thinking) {
-            e.inner_follow_tail = target >= max_start;
-        } else {
-            e.inner_follow_tail = false;
-        }
         self.lines_dirty = true;
         self.repaint = true;
         return true;
@@ -674,16 +619,6 @@ pub const UiState = struct {
             target = latestBlock(self);
         }
         if (target) |idx| return self.toggleBlock(idx);
-        return false;
-    }
-
-    pub fn scrollFocusedBlock(self: *UiState, direction: i64) bool {
-        if (self.focused_block) |idx| {
-            const i: usize = @intCast(idx);
-            if (i < self.entries.items.len and isBlockKind(self.entries.items[i].kind)) {
-                return self.scrollBlock(idx, direction);
-            }
-        }
         return false;
     }
 
@@ -844,8 +779,6 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
                     entry.text,
                     entry.status,
                     entry.expanded,
-                    entry.inner_scroll,
-                    entry.inner_follow_tail,
                     w,
                     body_w,
                     method,
@@ -863,8 +796,6 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
                     entry.expanded,
                     entry.output,
                     entry.annotation,
-                    entry.inner_scroll,
-                    entry.inner_follow_tail,
                     w,
                     body_w,
                     method,
@@ -1069,8 +1000,6 @@ fn appendBodyWindow(
     rows: []const BodyRow,
     total: u64,
     expanded: bool,
-    inner_scroll: u64,
-    inner_follow_tail: bool,
     body_kind: LineKind,
     footer_kind: LineKind,
     width: u64,
@@ -1085,16 +1014,12 @@ fn appendBodyWindow(
             footer = makeFooter(allocator, 1, total, total, "click collapses", width, method);
         }
     } else if (total > COLLAPSED_ROWS) {
-        const max_start = total - COLLAPSED_ROWS;
-        const window_start: u64 = if (inner_follow_tail)
-            max_start
-        else if (inner_scroll > max_start)
-            max_start
-        else
-            inner_scroll;
-        start = window_start;
-        end = window_start + COLLAPSED_ROWS;
-        footer = makeFooter(allocator, window_start + 1, end, total, "wheel scrolls · click expands", width, method);
+        if (footer_kind == .ThinkingFooter) {
+            start = total - COLLAPSED_ROWS;
+        } else {
+            end = COLLAPSED_ROWS;
+        }
+        footer = makeFooter(allocator, start + 1, end, total, "click expands", width, method);
     }
     var i = start;
     while (i < end and i < total) : (i += 1) {
@@ -1127,8 +1052,6 @@ fn appendToolBlock(
     expanded: bool,
     output: []const u8,
     annotation: []const u8,
-    inner_scroll: u64,
-    inner_follow_tail: bool,
     width: u64,
     body_w: u64,
     method: textlib.WidthMethod,
@@ -1160,8 +1083,6 @@ fn appendToolBlock(
         rows.items,
         total,
         expanded,
-        inner_scroll,
-        inner_follow_tail,
         .ToolBody,
         .ToolFooter,
         width,
@@ -1177,8 +1098,6 @@ fn appendThinkingBlock(
     src: []const u8,
     status: BlockStatus,
     expanded: bool,
-    inner_scroll: u64,
-    inner_follow_tail: bool,
     width: u64,
     body_w: u64,
     method: textlib.WidthMethod,
@@ -1213,8 +1132,6 @@ fn appendThinkingBlock(
         rows.items,
         total,
         expanded,
-        inner_scroll,
-        inner_follow_tail,
         .ThinkingBody,
         .ThinkingFooter,
         width,
@@ -1356,6 +1273,7 @@ fn drawMarkdownLine(
     md: markdown.Line,
     base_style: tui.Style,
     prefix_style: tui.Style,
+    fill_bg: ?tui.Color,
     th: tui.Theme,
 ) void {
     var base: tui.Style = base_style;
@@ -1371,12 +1289,14 @@ fn drawMarkdownLine(
             base = base_style;
         },
     }
-    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    const effective_prefix = if (fill_bg) |bg| tui.withBackground(prefix_style, bg) else prefix_style;
+    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = fill_bg });
     if (prefix.len != 0) {
-        v.span(prefix, prefix_style);
+        v.span(prefix, effective_prefix);
     }
     for (md.spans) |sp| {
-        const style = markdownStyleForToken(sp.style, sp.emphasis, base, false, th);
+        var style = markdownStyleForToken(sp.style, sp.emphasis, base, false, th);
+        if (fill_bg) |bg| style = tui.withBackground(style, bg);
         v.span(sp.text, style);
     }
     v.endRich();
@@ -1390,7 +1310,7 @@ fn drawLine(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: ?
             if (line.md) |md| {
                 const base = tui.Style{ .foreground = th.text.foreground };
                 const prefix_style = tui.Style{ .foreground = th.ok.foreground, .bold = true };
-                drawMarkdownLine(v, line.prefix, md, base, prefix_style, th);
+                drawMarkdownLine(v, line.prefix, md, base, prefix_style, null, th);
             } else {
                 drawRoleLine(v, line, th.ok.foreground, th.text.foreground);
             }
@@ -1414,31 +1334,31 @@ fn drawLine(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: ?
         }),
         .ToolHeader, .ThinkingHeader => drawBlockHeader(v, line, th, now, blockIsFocused(line, focused)),
         .ToolBody => {
-            const style = tui.Style{ .foreground = th.text.foreground };
-            drawStyledLine(v, line, style);
+            const style = tui.withBackground(tui.Style{ .foreground = th.text.foreground }, th.block_bg);
+            drawStyledLine(v, line, style, th.block_bg);
         },
         .ThinkingBody => {
             if (line.md) |md| {
                 const style = tui.Style{ .foreground = th.quiet.foreground };
-                drawMarkdownLine(v, line.prefix, md, style, style, th);
+                drawMarkdownLine(v, line.prefix, md, style, style, th.block_bg, th);
             } else {
-                const style = tui.Style{ .foreground = th.quiet.foreground };
-                drawStyledLine(v, line, style);
+                const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground }, th.block_bg);
+                drawStyledLine(v, line, style, th.block_bg);
             }
         },
         .ToolFooter => {
-            const style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
-            drawStyledLine(v, line, style);
+            const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
+            drawStyledLine(v, line, style, th.block_bg);
         },
         .ThinkingFooter => {
-            const style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
-            drawStyledLine(v, line, style);
+            const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
+            drawStyledLine(v, line, style, th.block_bg);
         },
     }
 }
 
-fn drawStyledLine(v: *tui.View(UiMsg), line: Line, style: tui.Style) void {
-    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+fn drawStyledLine(v: *tui.View(UiMsg), line: Line, style: tui.Style, fill_bg: ?tui.Color) void {
+    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = fill_bg });
     v.span(line.prefix, style);
     v.span(line.text, style);
     v.endRich();
@@ -1475,10 +1395,10 @@ fn drawBlockHeader(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, foc
         .Ok => th.quiet.foreground,
         .Error => th.quiet.foreground,
     };
-    const indicator_style = tui.Style{ .foreground = indicator_color, .bold = true };
-    const label_style = tui.Style{ .foreground = th.accent.foreground, .bold = true, .reverse = focused };
-    const annotation_style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
-    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    const indicator_style = tui.withBackground(tui.Style{ .foreground = indicator_color, .bold = true }, th.block_bg);
+    const label_style = tui.withBackground(tui.Style{ .foreground = th.accent.foreground, .bold = true, .reverse = focused }, th.block_bg);
+    const annotation_style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
+    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = th.block_bg });
     v.span(glyph, indicator_style);
     v.span(" ", indicator_style);
     v.span(line.text, label_style);
@@ -1613,9 +1533,8 @@ test "ui structured tool call and result render as blocks" {
     try std.testing.expect(app.contains("(Exit code: 0)"));
     try std.testing.expect(app.contains("a.txt"));
     try std.testing.expect(!app.contains("d.txt"));
-    try std.testing.expect(app.contains("1-3 of 4"));
-    try std.testing.expect(app.contains("wheel scrolls"));
-    try std.testing.expect(app.contains("click expands"));
+    try std.testing.expect(app.contains("1-3 of 4 · click expands"));
+    try std.testing.expect(!app.contains("wheel scrolls"));
     const block: u64 = 1;
     try std.testing.expect(s.toggleBlock(block));
     try app.drawWith(&s, draw);
@@ -1759,8 +1678,7 @@ test "ui tool block shows three row head window footer and expands" {
     try std.testing.expect(app.contains("(Exit code: 0)"));
     try std.testing.expect(app.contains("l1") and app.contains("l2") and app.contains("l3"));
     try std.testing.expect(!app.contains("l4"));
-    try std.testing.expect(app.contains("1-3 of 6"));
-    try std.testing.expect(app.contains("wheel scrolls · click expands"));
+    try std.testing.expect(app.contains("1-3 of 6 · click expands"));
     const tool_idx: u64 = 2;
     try std.testing.expect(entryAt(&s, tool_idx).kind == .Tool);
     try std.testing.expect(entryAt(&s, tool_idx).body_rows == 6);
@@ -1795,24 +1713,18 @@ test "ui thinking block defaults to tail and expands" {
     try std.testing.expect(app.contains("(6 lines)"));
     try std.testing.expect(app.contains("t4") and app.contains("t5") and app.contains("t6"));
     try std.testing.expect(!app.contains("t1"));
-    try std.testing.expect(app.contains("4-6 of 6"));
+    try std.testing.expect(app.contains("4-6 of 6 · click expands"));
     const think_idx: u64 = 1;
-    try std.testing.expect(s.scrollBlock(think_idx, -1));
-    try std.testing.expect(!entryAt(&s, think_idx).inner_follow_tail);
-    try app.drawWith(&s, draw);
-    try std.testing.expect(app.contains("t3") and app.contains("t4") and app.contains("t5"));
-    try std.testing.expect(!app.contains("t6"));
-    try std.testing.expect(app.contains("3-5 of 6"));
     _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "\nt7" } });
     try app.drawWith(&s, draw);
     try std.testing.expect(app.contains("(7 lines)"));
-    try std.testing.expect(!app.contains("t7"));
-    try std.testing.expect(app.contains("t3") and app.contains("t5"));
+    try std.testing.expect(app.contains("t5") and app.contains("t7"));
+    try std.testing.expect(!app.contains("t1"));
+    try std.testing.expect(app.contains("5-7 of 7 · click expands"));
     try std.testing.expect(s.toggleBlock(think_idx));
     try app.drawWith(&s, draw);
     try std.testing.expect(app.contains("t1") and app.contains("t7"));
     try std.testing.expect(app.contains("1-7 of 7 · click collapses"));
-    try std.testing.expect(s.scrollBlock(think_idx, -1) == false);
 }
 
 test "ui pending thinking placeholder is replaced by content or tool" {
@@ -1870,7 +1782,7 @@ test "ui error tool annotation and status render" {
     try std.testing.expect(app.contains("●"));
 }
 
-test "ui block inner scroll wheel keys and focus cycle" {
+test "ui block focus cycle and expansion" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1901,19 +1813,8 @@ test "ui block inner scroll wheel keys and focus cycle" {
     const idx1: u64 = 1;
     const idx2: u64 = 2;
     try std.testing.expect(entryAt(&s, idx1).kind == .Tool and entryAt(&s, idx2).kind == .Tool);
-    try std.testing.expect(s.blockScrollable(idx1) and s.blockScrollable(idx2));
-    try std.testing.expect(s.scrollBlock(idx1, 1));
-    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 1);
-    try app.drawWith(&s, draw);
-    try std.testing.expect(app.contains("2-4 of 5"));
-    try std.testing.expect(app.contains("a2") and app.contains("a4"));
-    try std.testing.expect(s.scrollBlock(idx1, 1));
-    try std.testing.expect(!s.scrollBlock(idx1, 1));
-    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 2);
-    try std.testing.expect(s.scrollBlock(idx1, -1));
-    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 1);
-
-    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("1-3 of 5 · click expands"));
+    try std.testing.expect(app.contains("a1") and app.contains("a3"));
     const header_line: u64 = 2;
     const row: u64 = if (header_line >= s.scroll) header_line - s.scroll else 0;
     const hit = s.hitBlock(row);
@@ -1929,8 +1830,6 @@ test "ui block inner scroll wheel keys and focus cycle" {
     try std.testing.expect(s.cycleFocus(-1));
     const f3 = s.focused_block;
     try std.testing.expect(f3 != null and f3.? == idx1);
-    try std.testing.expect(s.scrollFocusedBlock(1));
-    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 2);
     try std.testing.expect(s.toggleFocusedBlock());
     try std.testing.expect(entryAt(&s, idx1).expanded);
     try app.drawWith(&s, draw);
@@ -2252,6 +2151,76 @@ test "ui thinking block renders markdown with tail and expansion" {
     try std.testing.expect(s.toggleBlock(think_idx));
     try app.drawWith(&s, draw);
     try std.testing.expect(!app.contains("t1"));
+}
+
+fn testFindRow(app: anytype, needle: []const u8) !u64 {
+    const rows: u64 = @intCast(app.rows);
+    var r: u64 = 0;
+    while (r < rows) : (r += 1) {
+        if (std.mem.indexOf(u8, app.row(r), needle) != null) return r;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn testExpectBlockBg(app: anytype, row: u64, bg: tui.Color) !void {
+    const cols: u64 = @intCast(app.cols);
+    var col: u64 = 1;
+    while (col + 1 < cols) : (col += 1) {
+        try std.testing.expect(tui.Color.eql(app.styleAt(col, row).background, bg));
+    }
+}
+
+fn testExpectNoBlockBg(app: anytype, row: u64, bg: tui.Color) !void {
+    const cols: u64 = @intCast(app.cols);
+    var col: u64 = 0;
+    while (col < cols) : (col += 1) {
+        try std.testing.expect(!tui.Color.eql(app.styleAt(col, row).background, bg));
+    }
+}
+
+test "ui tool and thinking blocks paint background across rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "t1\n**t2**\nt3\n**t4**" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "l1\nl2\nl3\nl4\nExit code: 0",
+        .output = "l1\nl2\nl3\nl4",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    _ = s.onMsg(.{ .Delta = .{ .text = "Done" } });
+    var app = tui.TestApp(UiMsg).new(a, 40, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    const th = app.theme;
+    try std.testing.expect(!tui.Color.eql(th.block_bg, .default));
+
+    try testExpectNoBlockBg(&app, try testFindRow(&app, "run"), th.block_bg);
+    try testExpectNoBlockBg(&app, try testFindRow(&app, "Done"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "thinking>"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "t2"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "2-4 of 4 · click expands"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "bash> cat"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "l1"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "1-3 of 4 · click expands"), th.block_bg);
+
+    const think_idx: u64 = 1;
+    const tool_idx: u64 = 2;
+    try std.testing.expect(s.toggleBlock(think_idx));
+    try std.testing.expect(s.toggleBlock(tool_idx));
+    try app.drawWith(&s, draw);
+    try testExpectBlockBg(&app, try testFindRow(&app, "t1"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "l4"), th.block_bg);
+    try testExpectBlockBg(&app, try testFindRow(&app, "1-4 of 4 · click collapses"), th.block_bg);
+    try testExpectNoBlockBg(&app, try testFindRow(&app, "run"), th.block_bg);
+    try testExpectNoBlockBg(&app, try testFindRow(&app, "Done"), th.block_bg);
 }
 
 test "ui plain entries keep markdown syntax literal" {

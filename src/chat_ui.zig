@@ -171,18 +171,6 @@ pub fn handleEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8, ch: *Chat
         _ = s.toggleFocusedBlock();
         return .Redraw;
     }
-    if (tui.matchesChord(tui.chord(terminal.KEY_UP, terminal.MOD_CTRL), ev)) {
-        if (s.focused_block != null) {
-            _ = s.scrollFocusedBlock(-1);
-            return .Redraw;
-        }
-    }
-    if (tui.matchesChord(tui.chord(terminal.KEY_DOWN, terminal.MOD_CTRL), ev)) {
-        if (s.focused_block != null) {
-            _ = s.scrollFocusedBlock(1);
-            return .Redraw;
-        }
-    }
     switch (ev) {
         .Mouse => |m| {
             if (m.kind == terminal.MOUSE_PRESS and m.button == 0) {
@@ -194,12 +182,6 @@ pub fn handleEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8, ch: *Chat
             }
             if (m.kind == terminal.MOUSE_SCROLL_UP or m.kind == terminal.MOUSE_SCROLL_DOWN) {
                 const direction: i64 = if (m.kind == terminal.MOUSE_SCROLL_UP) -1 else 1;
-                if (s.hitBlock(m.row)) |idx| {
-                    if (s.blockScrollable(idx)) {
-                        _ = s.scrollBlock(idx, direction);
-                        return .Redraw;
-                    }
-                }
                 s.scrollBy(direction * 3);
                 return .Redraw;
             }
@@ -553,7 +535,7 @@ test "chat ui page keys scroll the transcript and ctrl-c quits" {
     try std.testing.expect(s.quit);
 }
 
-test "chat ui mouse click toggles blocks and wheel scrolls inner window" {
+test "chat ui mouse click toggles blocks and wheel over blocks scrolls transcript" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -584,18 +566,32 @@ test "chat ui mouse click toggles blocks and wheel scrolls inner window" {
     try std.testing.expect(!s.entries.items[1].expanded);
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(!app.contains("a4"));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_DOWN, 1, 3), &empty_rx, &ch));
-    try std.testing.expectEqual(@as(u64, 1), s.entries.items[1].inner_scroll);
+    for (0..20) |i| {
+        const row = try std.fmt.allocPrint(a, "row {d}", .{i});
+        _ = s.pushEntry(.System, row);
+    }
     try app.drawWith(&s, ui.draw);
-    try std.testing.expect(app.contains("2-4 of 6"));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_UP, 0, 3), &empty_rx, &ch));
-    try std.testing.expectEqual(@as(u64, 0), s.entries.items[1].inner_scroll);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_UP, 0, 3), &empty_rx, &ch));
-    try std.testing.expectEqual(@as(u64, 0), s.entries.items[1].inner_scroll);
-    try std.testing.expectEqual(@as(u64, 0), s.scroll);
+    s.scrollBy(-1000);
+    try app.drawWith(&s, ui.draw);
+    var block_row: ?u64 = null;
+    for (s.lines.items, 0..) |line, li| {
+        if (line.kind == .ToolHeader) {
+            block_row = @as(u64, @intCast(li)) - s.scroll;
+            break;
+        }
+    }
+    const over_block = block_row orelse return error.TestUnexpectedResult;
+    try std.testing.expect(over_block < @as(u64, s.view_h));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_DOWN, 1, @intCast(over_block)), &empty_rx, &ch));
+    try std.testing.expectEqual(@as(u64, 3), s.scroll);
+    try std.testing.expect(!s.entries.items[1].expanded);
+    try app.drawWith(&s, ui.draw);
+    try std.testing.expect(app.contains("1-3 of 6 · click expands"));
+    try std.testing.expect(app.contains("a1") and app.contains("a3"));
+    try std.testing.expect(!app.contains("a4"));
 }
 
-test "chat ui wheel outside blocks scrolls transcript by three rows" {
+test "chat ui wheel scrolls transcript by three rows" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -633,7 +629,7 @@ test "chat ui wheel outside blocks scrolls transcript by three rows" {
     try std.testing.expectEqual(@as(u64, 0), s.scroll);
 }
 
-test "chat ui Tab Ctrl+O and Ctrl+Up/Down drive focused blocks" {
+test "chat ui Tab and Ctrl+O drive focused blocks" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -676,10 +672,6 @@ test "chat ui Tab Ctrl+O and Ctrl+Up/Down drive focused blocks" {
     try std.testing.expect(app.contains("a5"));
     try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('o', terminal.MOD_CTRL), &empty_rx, &ch));
     try std.testing.expect(!s.entries.items[1].expanded);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_DOWN, terminal.MOD_CTRL), &empty_rx, &ch));
-    try std.testing.expectEqual(@as(u64, 1), s.entries.items[1].inner_scroll);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_UP, terminal.MOD_CTRL), &empty_rx, &ch));
-    try std.testing.expectEqual(@as(u64, 0), s.entries.items[1].inner_scroll);
     try std.testing.expectEqualStrings("draft", s.prompt.input.text());
 }
 

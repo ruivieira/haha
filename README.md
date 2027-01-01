@@ -169,17 +169,16 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `PageUp`/`PageDown` | Scroll the transcript; new replies follow the tail again. |
 | `Tab`/`Shift+Tab` | Cycle focus through tool and thinking blocks (the focused block header is highlighted). |
 | `Ctrl+O` | Expand/collapse the focused block, or the latest block when none is focused. |
-| `Ctrl+Up`/`Ctrl+Down` | Scroll the focused block's inner viewport by one row. |
 | Paste | Inserted as text with terminal control sequences sanitized. |
 | `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
 | `Ctrl+C` | Cancel and leave. |
-| Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel over a collapsed overflowing block scrolls that block's inner window by one row (stopping at either edge); wheel outside blocks or over an expanded/non-overflowing block scrolls the transcript by three rows. |
+| Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel scrolls the transcript by three rows, including when the pointer is over a block. |
 
 ### Tool and thinking blocks
 
-Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a collapsed body viewport capped at three wrapped rows. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. A tool body shows its first three rows; a thinking body defaults to the last three and keeps following the tail while reasoning streams.
+Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a subtly tinted background band across the transcript width. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. Collapsed blocks show a fixed three-row body capped at three wrapped rows: a tool body shows its first three rows, and a thinking body shows its last three rows and keeps following the tail while reasoning streams.
 
-Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · wheel scrolls · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
+Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
 
 ## Configuration
 
