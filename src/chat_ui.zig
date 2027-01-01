@@ -293,6 +293,26 @@ fn nowNanoseconds(io: std.Io) u64 {
     return @intCast(@min(ns, max));
 }
 
+const DrainResult = struct {
+    changed: bool = false,
+    quit: bool = false,
+};
+
+fn drainUiQueue(state: *ui.UiState, queue: *UiQueue, allocator: std.mem.Allocator) DrainResult {
+    var result = DrainResult{};
+    while (queue.tryRecv()) |msg| {
+        var owned = msg;
+        defer owned.deinit(allocator);
+        const act = ui.onMsg(state, owned);
+        result.changed = true;
+        if (act == .Quit) {
+            result.quit = true;
+            break;
+        }
+    }
+    return result;
+}
+
 fn renderFrame(
     state: *ui.UiState,
     vx: *vaxis.Vaxis,
@@ -504,16 +524,12 @@ pub fn run(
                 try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .wake => {
-                while (ui_queue.tryRecv()) |msg| {
-                    var owned = msg;
-                    defer owned.deinit(allocator);
-                    const act = ui.onMsg(&state, owned);
-                    if (act == .Quit) {
-                        running = false;
-                        break;
-                    }
+                const d = drainUiQueue(&state, &ui_queue, allocator);
+                if (d.quit) {
+                    running = false;
+                    break;
                 }
-                if (running) try renderFrame(&state, &vx, tty.writer(), theme, io);
+                try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .paste => |text| {
                 defer allocator.free(text);
@@ -533,7 +549,12 @@ pub fn run(
                 try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .tick => {
-                if (state.busy) try renderFrame(&state, &vx, tty.writer(), theme, io);
+                const d = drainUiQueue(&state, &ui_queue, allocator);
+                if (d.quit) {
+                    running = false;
+                    break;
+                }
+                if (d.changed or state.busy) try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
         }
     }
@@ -1196,4 +1217,34 @@ test "chat ui worker handles a request and releases all allocations" {
     try std.testing.expect(!state.busy);
     try std.testing.expectEqual(@as(usize, 2), state.session.history.items.len);
     try std.testing.expectEqualStrings("Hello", state.session.history.items[1].content);
+}
+
+test "chat ui drain processes queued done without a wake" {
+    const a = std.testing.allocator;
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    const req = state.startTurn("hi");
+    req.deinit(a);
+    try std.testing.expect(state.busy);
+    try std.testing.expect(state.prompt.locked);
+
+    var q = UiQueue.init(a, std.testing.io);
+    defer q.deinit();
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hi" }};
+    const borrowed = ui.UiMsg{ .Done = .{
+        .messages = messages[0..],
+        .usage = null,
+        .gauge = .{},
+    } };
+    try q.send(try borrowed.clone(a));
+
+    const d = drainUiQueue(&state, &q, a);
+    try std.testing.expect(d.changed);
+    try std.testing.expect(!d.quit);
+    try std.testing.expect(!state.busy);
+    try std.testing.expect(!state.prompt.locked);
+
+    const d2 = drainUiQueue(&state, &q, a);
+    try std.testing.expect(!d2.changed);
+    try std.testing.expect(!d2.quit);
 }
