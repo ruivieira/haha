@@ -6,6 +6,25 @@ pub const InputAction = enum { None, Changed, Submit, Cancel };
 
 pub const CursorCoords = struct { x: u64, row: u64 };
 
+/// Cell width of a single grapheme cluster under vaxis `method`.
+pub fn graphemeWidth(bytes: []const u8, method: vaxis.gwidth.Method) u64 {
+    if (bytes.len == 0) return 0;
+    return vaxis.gwidth.gwidth(bytes, method);
+}
+
+/// Cell width of `text[start..end]` under vaxis `method`.
+pub fn rangeWidth(text: []const u8, start: usize, end: usize, method: vaxis.gwidth.Method) u64 {
+    const clamped_end = @min(end, text.len);
+    if (start >= clamped_end) return 0;
+    const slice = text[start..clamped_end];
+    var total: u64 = 0;
+    var it = vaxis.unicode.graphemeIterator(slice);
+    while (it.next()) |g| {
+        total += graphemeWidth(g.bytes(slice), method);
+    }
+    return total;
+}
+
 pub const TextInputState = struct {
     allocator: std.mem.Allocator,
     buf: []u8,
@@ -17,7 +36,7 @@ pub const TextInputState = struct {
     scroll_y: u32 = 0,
     last_view_w: u16 = 0,
     last_view_h: u16 = 0,
-    width_method: textlib.WidthMethod = .Unicode,
+    width_method: vaxis.gwidth.Method = .unicode,
     goal_col: ?u64 = null,
 
     const Snapshot = struct {
@@ -81,7 +100,7 @@ pub const TextInputState = struct {
         self.freeSnapshots(&self.redo);
     }
 
-    pub fn setWidthMethod(self: *TextInputState, method: textlib.WidthMethod) void {
+    pub fn setWidthMethod(self: *TextInputState, method: vaxis.gwidth.Method) void {
         if (self.width_method != method) {
             self.width_method = method;
             self.goal_col = null;
@@ -136,7 +155,7 @@ pub const TextInputState = struct {
         if (row != 0) {
             if (std.mem.lastIndexOfScalar(u8, self.buf[0..p], '\n')) |idx| line_start = idx + 1;
         }
-        const x = textlib.strWidthRangeWith(self.buf, @intCast(line_start), @intCast(p), self.width_method, 0);
+        const x = rangeWidth(self.buf, line_start, p, self.width_method);
         return .{ .x = x, .row = row };
     }
 
@@ -331,13 +350,13 @@ pub const TextInputState = struct {
         return p;
     }
 
-    fn colToOffset(s: []const u8, start: usize, end: usize, target_col: u64, wm: textlib.WidthMethod) usize {
+    fn colToOffset(s: []const u8, start: usize, end: usize, target_col: u64, wm: vaxis.gwidth.Method) usize {
         var pos = start;
         var col: u64 = 0;
         while (pos < end) {
             if (col >= target_col) break;
             const nxt = @min(nextGrapheme(s, pos), end);
-            const w = textlib.strWidthRangeWith(s, @intCast(pos), @intCast(nxt), wm, 0);
+            const w = rangeWidth(s, pos, nxt, wm);
             if (col + w > target_col) break;
             col += w;
             pos = nxt;
@@ -379,7 +398,7 @@ pub const TextInputState = struct {
         const b = self.lineBoundsAt(p);
         if (up and b.start == 0) return false;
         if (!up and b.nl >= self.buf.len) return false;
-        const col = self.goal_col orelse textlib.strWidthRangeWith(self.buf, @intCast(b.start), @intCast(p), self.width_method, 0);
+        const col = self.goal_col orelse rangeWidth(self.buf, b.start, p, self.width_method);
         if (up) {
             const prev_nl = b.start - 1;
             const prev_start = self.lineStartOf(prev_nl);
@@ -591,7 +610,7 @@ pub const TextInputState = struct {
         var caret_w: u64 = 1;
         if (p < b.content_end) {
             const nxt = @min(nextGrapheme(self.buf, p), b.content_end);
-            const cw = textlib.strWidthRangeWith(self.buf, @intCast(p), @intCast(nxt), self.width_method, 0);
+            const cw = rangeWidth(self.buf, p, nxt, self.width_method);
             caret_w = @max(@as(u64, 1), @min(cw, w));
         }
         const sx: u64 = self.scroll_x;
@@ -605,7 +624,7 @@ pub const TextInputState = struct {
         const line_cols0: u64 = if (p >= b.content_end)
             x
         else
-            textlib.strWidthRangeWith(self.buf, @intCast(b.start), @intCast(b.content_end), self.width_method, 0);
+            rangeWidth(self.buf, b.start, b.content_end, self.width_method);
         const line_cols = @max(line_cols0, x);
         const max_sx: u64 = if (line_cols + 1 > w) line_cols + 1 - w else 0;
         const nx = @min(nx0, max_sx);
@@ -1056,6 +1075,15 @@ test "text input line count and clear" {
     try testing.expect(s.isEmpty());
     try testing.expectEqual(@as(u64, 0), s.caret());
     try testing.expectEqual(@as(u64, 1), s.lineCount());
+}
+
+test "text input cursor coords use vaxis grapheme widths" {
+    var s = TextInputState.multiline(testing.allocator);
+    defer s.deinit();
+    try s.setText("\u{0915}\u{094D}\u{0924}abc");
+    try testing.expectEqual(@as(u64, 4), s.cursorCoords().x);
+    s.setWidthMethod(.wcwidth);
+    try testing.expectEqual(@as(u64, 5), s.cursorCoords().x);
 }
 
 test "text input inserts key text and ctrl-j newline" {

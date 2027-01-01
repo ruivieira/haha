@@ -4,7 +4,6 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const input = @import("input.zig");
-const textlib = @import("text.zig");
 const tui = @import("tui.zig");
 
 pub const PromptMsg = enum { Noop };
@@ -88,20 +87,20 @@ pub fn panelHeight(s: *const PromptState, rows: u16) u16 {
     return boxHeight(s, rows) + 2;
 }
 
-fn skipColumns(line: []const u8, skip: u64, wm: textlib.WidthMethod) []const u8 {
+fn skipColumns(line: []const u8, skip: u64, wm: vaxis.gwidth.Method) []const u8 {
     if (skip == 0) return line;
-    var i: usize = 0;
+    var consumed: usize = 0;
     var col: u64 = 0;
-    while (i < line.len and col < skip) {
-        const glen_u = textlib.firstGraphemeLen(line[i..]);
-        const glen: usize = @intCast(@min(@max(@as(u64, 1), glen_u), @as(u64, @intCast(line.len - i))));
-        const glyph = line[i .. i + glen];
-        const gw_raw = textlib.strWidthWith(glyph, wm);
-        const gw: u64 = if (gw_raw == 0) 1 else gw_raw;
-        i += glen;
+    var it = vaxis.unicode.graphemeIterator(line);
+    while (it.next()) |g| {
+        if (col >= skip) break;
+        const bytes = g.bytes(line);
+        const raw = input.graphemeWidth(bytes, wm);
+        const gw: u64 = if (raw == 0) 1 else raw;
+        consumed += bytes.len;
         col += gw;
     }
-    return line[i..];
+    return line[consumed..];
 }
 
 pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
@@ -112,7 +111,7 @@ pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
     const view_h: u16 = if (rows > prompt_h) rows - prompt_h else 0;
     const input_w: u16 = if (cols > 4) cols - 4 else 1;
     const content_rows: u16 = if (box_h > 2) box_h - 2 else 1;
-    const wm = tui.widthMethodFor(win.screen.width_method);
+    const wm = win.screen.width_method;
     state.input.setWidthMethod(wm);
     state.input.syncScroll(input_w, content_rows);
 
