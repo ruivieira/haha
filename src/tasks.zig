@@ -2617,6 +2617,64 @@ test "task manager workspace chat id lists and resumes across restarts and isola
     }
 }
 
+test "task manager shutdown unblocks a foreground handleRun waiter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, "chat-29", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        reply: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.reply = self.manager.handleRun(self.allocator,
+                \\{"description":"fg blocked","prompt":"work"}
+            );
+        }
+    };
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+    var waited: u64 = 0;
+    while (waited < 2000 and manager.activeCount() == 0) : (waited += 5) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(manager.activeCount() > 0);
+    manager.shutdown();
+    thread.join();
+    const reply = run_ctx.reply orelse return error.TestUnexpectedResult;
+    const err_text = switch (reply) {
+        .err => |e| e,
+        .ok => return error.TestUnexpectedResult,
+    };
+    try expectContains(err_text, "shutting down");
+    const infos = try manager.listInfos(a);
+    defer freeInfos(a, infos);
+    try std.testing.expect(infos.len > 0);
+    try std.testing.expectEqual(TaskStatus.cancelled, infos[0].status);
+}
+
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
 }

@@ -1337,6 +1337,7 @@ pub fn run(
         channel.close(io);
         waker.wake();
         ctx.registry.interrupt();
+        task_manager.shutdown();
         worker.join();
     };
 
@@ -1370,6 +1371,7 @@ pub fn run(
             channel.close(io);
             waker.wake();
             ctx.registry.interrupt();
+            task_manager.shutdown();
             worker.join();
         }
     }
