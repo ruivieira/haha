@@ -493,7 +493,7 @@ pub fn resolveTier(
                         break;
                     }
                 }
-                if (!known and !std.mem.eql(u8, provider.default_model, spec)) {
+                if (!known and !std.mem.eql(u8, trim(provider.default_model), spec)) {
                     const msg = std.fmt.allocPrint(allocator, "unknown model '{s}' for provider '{s}'", .{ parts.model_id, parts.slug }) catch return .{ .err = "out of memory" };
                     return .{ .err = msg };
                 }
@@ -2079,6 +2079,29 @@ test "subagent tier resolution caps at parent and gates exact models" {
     const ignored_tier = SubagentConfig{ .allow_model_tier = false };
     const fallback = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", ignored_tier, "weak", null));
     try std.testing.expectEqualStrings("p1/med-m", fallback);
+}
+
+test "subagent exact model accepts a padded provider default_model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const providers = try unwrapOk([]const ProviderEntry, parse_providers(a,
+        \\[p1]
+        \\protocol = "openai"
+        \\base_url = "https://one.test/v1"
+        \\api_key = "k"
+        \\default_model = " p1/m "
+        \\
+        \\[[p1.models]]
+        \\id = "weak-w"
+        \\tier = "weak"
+        \\
+    ));
+    const allow = SubagentConfig{ .allow_model = true };
+    const spec = try unwrapOk([]const u8, resolveTier(a, providers, "p1/weak-w", allow, null, "p1/m"));
+    try std.testing.expectEqualStrings("p1/m", spec);
+    const selected = try unwrapOk([]const u8, select_model_spec(a, null, null, providers));
+    try std.testing.expectEqualStrings("p1/m", selected);
 }
 
 test "resolve exposes providers and subagents config" {
