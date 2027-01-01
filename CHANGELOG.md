@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
+- Shutting down the task manager (process exit or failure teardown) no longer marks running sub-agent tasks as intentional user stops: it cancels them, preserves their checkpoints for resume, and delivers a failed completion result.
 
 
 ## [0.0.3] - 2027-01-01

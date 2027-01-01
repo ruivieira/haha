@@ -324,7 +324,6 @@ pub const TaskManager = struct {
         const snap = self.allocator.dupe(*Task, self.tasks.items) catch &.{};
         for (snap) |task| {
             if (!task.completed) {
-                task.stop_requested = true;
                 task.control.cancel();
                 if (self.sink.cancel_ask) |f| f(self.sink.ctx, task.id);
             }
@@ -2082,6 +2081,123 @@ test "task manager expired checkpoints are cleaned up but active ones are kept" 
     manager.rt.subagents.keep_days = -1;
     manager.cleanupExpired();
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, path2) != null);
+}
+
+test "task manager shutdown preserves checkpoints and is not a user stop" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-shutdown", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const sleep_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, sleep_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var receipt = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"shutdown job","prompt":"work","background":true}
+    ));
+    defer receipt.deinit();
+    const id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, "chat-shutdown", id);
+    var waited: u64 = 0;
+    while (waited < 2000 and checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+    manager.shutdown();
+    const comp = sink_state.waitCompletion(2000) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(id, comp.id);
+    try std.testing.expect(!comp.user_stopped);
+    try std.testing.expect(comp.is_error);
+    try std.testing.expectEqual(TaskStatus.cancelled, comp.status);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+}
+
+test "task manager explicit stop deletes the checkpoint and marks user stop" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-stop", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const sleep_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, sleep_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var receipt = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"stop job","prompt":"work","background":true}
+    ));
+    defer receipt.deinit();
+    const id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, "chat-stop", id);
+    var waited: u64 = 0;
+    while (waited < 2000 and checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+    try std.testing.expect(manager.cancelTask(id));
+    const comp = sink_state.waitCompletion(2000) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(id, comp.id);
+    try std.testing.expect(comp.user_stopped);
+    try std.testing.expectEqual(TaskStatus.cancelled, comp.status);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
