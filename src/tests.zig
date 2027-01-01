@@ -12,6 +12,9 @@ test {
     _ = @import("instructions.zig");
     _ = @import("main.zig");
     _ = @import("markdown.zig");
+    _ = @import("permissions.zig");
+    _ = @import("permissions_config.zig");
+    _ = @import("permission_ui.zig");
     _ = @import("prompt.zig");
     _ = @import("provider.zig");
     _ = @import("session.zig");

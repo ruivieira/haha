@@ -12,6 +12,8 @@ const context = @import("context.zig");
 const prompt = @import("prompt.zig");
 const todo = @import("todo.zig");
 const todo_ui = @import("todo_ui.zig");
+const permissions = @import("permissions.zig");
+const permission_ui = @import("permission_ui.zig");
 
 // ============================================================================
 // Public types
@@ -96,6 +98,7 @@ pub const UiMsg = union(enum) {
         is_error: bool,
     },
     TodoList: struct { items: []const todo.Item },
+    PermissionRequest: struct { tool: []const u8, scopes: []const []const u8 },
     AssistantStart,
     Notice: struct { text: []const u8 },
     Done: struct {
@@ -159,6 +162,12 @@ pub const UiMsg = union(enum) {
                 const items = try todo.cloneItems(allocator, m.items);
                 break :blk .{ .TodoList = .{ .items = items } };
             },
+            .PermissionRequest => |m| blk: {
+                const tool_copy = try allocator.dupe(u8, m.tool);
+                errdefer allocator.free(tool_copy);
+                const scopes = try permission_ui.cloneScopes(allocator, m.scopes);
+                break :blk .{ .PermissionRequest = .{ .tool = tool_copy, .scopes = scopes } };
+            },
             .AssistantStart => .AssistantStart,
             .Notice => |m| .{ .Notice = .{ .text = try allocator.dupe(u8, m.text) } },
             .Done => |m| .{ .Done = .{
@@ -210,6 +219,10 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.annotation);
             },
             .TodoList => |m| todo.freeItems(allocator, m.items),
+            .PermissionRequest => |m| {
+                allocator.free(m.tool);
+                permission_ui.freeScopes(allocator, m.scopes);
+            },
             .AssistantStart => {},
             .Notice => |m| allocator.free(m.text),
             .Done => |m| provider.freeMessages(allocator, m.messages),
@@ -242,6 +255,8 @@ pub const UiState = struct {
     model_spec: []const u8,
     todos: todo.List,
     todos_hidden: bool = false,
+    permission: ?permission_ui.PermissionPrompt = null,
+    permissions: ?*permissions.Manager = null,
     line_arena: std.heap.ArenaAllocator,
     quit: bool = false,
     repaint: bool = false,
@@ -268,6 +283,8 @@ pub const UiState = struct {
         self.prompt.deinit();
         self.session.deinit();
         self.todos.deinit();
+        if (self.permission) |*perm| perm.deinit();
+        self.permission = null;
         self.allocator.free(self.model_spec);
         self.model_spec = "";
         self.line_arena.deinit();
@@ -278,17 +295,47 @@ pub const UiState = struct {
     pub fn refreshHint(self: *UiState) void {
         const base = buildPromptHint(self.allocator, self.model_spec, &self.session);
         defer self.allocator.free(base);
-        if (self.todos_hidden and self.todos.items.len > 0) {
-            const hint = fmtAlloc(self.allocator, "todos {d}/{d} · Ctrl+T · {s}", .{
+        const yolo = if (self.permissions) |mgr| mgr.isYolo() else false;
+        const todos_part = if (self.todos_hidden and self.todos.items.len > 0)
+            fmtAlloc(self.allocator, "todos {d}/{d} · Ctrl+T · ", .{
                 self.todos.countDone(),
                 self.todos.items.len,
-                base,
-            });
-            defer self.allocator.free(hint);
-            self.prompt.setHint(hint) catch {};
-            return;
+            })
+        else
+            dupeString(self.allocator, "");
+        defer self.allocator.free(todos_part);
+        const hint = if (yolo)
+            fmtAlloc(self.allocator, "yolo · {s}{s}", .{ todos_part, base })
+        else
+            fmtAlloc(self.allocator, "{s}{s}", .{ todos_part, base });
+        defer self.allocator.free(hint);
+        self.prompt.setHint(hint) catch {};
+    }
+
+    pub fn onPermissionRequest(self: *UiState, tool: []const u8, scopes: []const []const u8) void {
+        self.clearPermission();
+        const perm_prompt = permission_ui.PermissionPrompt.init(self.allocator, tool, scopes) catch @panic("out of memory");
+        self.permission = perm_prompt;
+        self.repaint = true;
+    }
+
+    pub fn takePermission(self: *UiState) ?permission_ui.PermissionPrompt {
+        const perm_prompt = self.permission;
+        self.permission = null;
+        if (perm_prompt != null) self.repaint = true;
+        return perm_prompt;
+    }
+
+    pub fn clearPermission(self: *UiState) void {
+        if (self.permission) |*perm| {
+            perm.deinit();
+            self.permission = null;
+            self.repaint = true;
         }
-        self.prompt.setHint(base) catch {};
+    }
+
+    pub fn permissionPending(self: *const UiState) bool {
+        return self.permission != null;
     }
 
     pub fn onTodoList(self: *UiState, items: []const todo.Item) void {
@@ -837,6 +884,7 @@ pub const UiState = struct {
             .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
             .TodoList => |m| self.onTodoList(m.items),
+            .PermissionRequest => |m| self.onPermissionRequest(m.tool, m.scopes),
             .AssistantStart => self.onAssistantStart(),
             .Notice => |m| self.onNotice(m.text),
             .Done => |m| self.onDone(m.messages, m.usage, m.gauge),
@@ -1460,8 +1508,9 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
     const cols = win.width;
     const rows = win.height;
     const prompt_h = prompt.panelHeight(&s.prompt, rows);
-    const todo_h = todo_ui.panelHeight(s.todos.items, s.todos_hidden, rows, prompt_h);
-    const view_h: u16 = rows -| prompt_h -| todo_h;
+    const perm_h: u16 = if (s.permission) |*perm| permission_ui.panelHeight(perm, cols, rows) else 0;
+    const todo_h = todo_ui.panelHeight(s.todos.items, s.todos_hidden, rows, prompt_h +| perm_h);
+    const view_h: u16 = rows -| prompt_h -| todo_h -| perm_h;
     const wrap_w: u16 = if (cols > 2) cols - 2 else 1;
     ensureLines(s, wrap_w, tui.widthMethodFor(win.screen.width_method));
     updateScroll(s, view_h);
@@ -1489,7 +1538,8 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
         drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
     }
     if (todo_h > 0) todo_ui.draw(s.todos.items, win, th, view_h, todo_h);
-    prompt.drawAt(&s.prompt, win, th, view_h + todo_h);
+    if (s.permission) |*perm| permission_ui.draw(perm, win, th, view_h + todo_h, perm_h);
+    prompt.drawAt(&s.prompt, win, th, view_h + todo_h + perm_h);
 }
 
 fn blockIsFocused(line: Line, focused: ?u64) bool {
@@ -3007,4 +3057,113 @@ test "ui done retires finished todos while failed and open lists remain" {
     s.clearConversation();
     try std.testing.expectEqual(@as(usize, 0), s.todos.items.len);
     try std.testing.expect(!s.todos_hidden);
+}
+
+test "ui permission request message clones and frees strings" {
+    const a = std.testing.allocator;
+    const msg = UiMsg{ .PermissionRequest = .{ .tool = "bash", .scopes = &.{ "git status", "ls" } } };
+    const cloned = try msg.clone(a);
+    var owned = cloned;
+    try std.testing.expectEqualStrings("bash", owned.PermissionRequest.tool);
+    try std.testing.expectEqual(@as(usize, 2), owned.PermissionRequest.scopes.len);
+    try std.testing.expectEqualStrings("git status", owned.PermissionRequest.scopes[0]);
+    try std.testing.expectEqualStrings("ls", owned.PermissionRequest.scopes[1]);
+    owned.deinit(a);
+}
+
+test "ui permission prompt state is owned replaced and cleared" {
+    const a = std.testing.allocator;
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    try std.testing.expect(!s.permissionPending());
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "bash", .scopes = &.{ "ls -la", "pwd" } } });
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqualStrings("bash", s.permission.?.tool);
+    try std.testing.expectEqual(@as(usize, 2), s.permission.?.always_scopes.len);
+    try std.testing.expectEqualStrings("ls *", s.permission.?.always_scopes[0]);
+
+    s.onPermissionRequest("custom", &.{});
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqualStrings("custom", s.permission.?.tool);
+    try std.testing.expectEqual(@as(usize, 0), s.permission.?.always_scopes.len);
+
+    const taken = s.takePermission();
+    try std.testing.expect(taken != null);
+    var taken_prompt = taken.?;
+    taken_prompt.deinit();
+    try std.testing.expect(!s.permissionPending());
+
+    s.onPermissionRequest("bash", &.{"pwd"});
+    s.clearPermission();
+    try std.testing.expect(!s.permissionPending());
+}
+
+test "ui yolo mode prefixes hint and keeps hidden todo segment" {
+    const a = std.testing.allocator;
+    var manager = try permissions.Manager.init(a, std.testing.io, .{}, "/tmp", null, false);
+    defer manager.deinit();
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "yolo") == null);
+    s.permissions = &manager;
+    s.refreshHint();
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "yolo") == null);
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "test/test-model"));
+
+    _ = manager.toggleYolo();
+    s.refreshHint();
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "yolo · test/test-model"));
+
+    const items = [_]todo.Item{
+        .{ .content = "done", .status = .completed },
+        .{ .content = "todo", .status = .pending },
+    };
+    _ = s.onMsg(.{ .TodoList = .{ .items = &items } });
+    try std.testing.expect(s.toggleTodos());
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "yolo · todos 1/2 · Ctrl+T · "));
+
+    manager.setYolo(false);
+    s.refreshHint();
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "todos 1/2 · Ctrl+T · "));
+}
+
+test "ui permission panel sits between todos and prompt and handles tiny screens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "run");
+    const items = [_]todo.Item{
+        .{ .content = "todo one", .status = .pending },
+        .{ .content = "todo two", .status = .completed },
+    };
+    _ = s.onMsg(.{ .TodoList = .{ .items = &items } });
+    s.onPermissionRequest("bash", &.{ "rm -rf /tmp/x", "git status" });
+
+    var app = tui.TestApp(UiMsg).new(a, 60, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    const todo_row = try testFindRow(&app, "todo one");
+    const perm_row = try testFindRow(&app, "Permission");
+    const hint_row = try testFindRow(&app, "y allow");
+    const always_row = try testFindRow(&app, "a: rm *");
+    const prompt_row = try testFindRow(&app, "Message haha...");
+    try std.testing.expect(todo_row < perm_row);
+    try std.testing.expect(perm_row < hint_row);
+    try std.testing.expect(hint_row == always_row);
+    try std.testing.expect(hint_row < prompt_row);
+
+    // Narrow and short terminals do not underflow or overlap the prompt.
+    const sizes = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 40, .rows = 14 },
+        .{ .cols = 30, .rows = 10 },
+        .{ .cols = 20, .rows = 6 },
+        .{ .cols = 8, .rows = 3 },
+        .{ .cols = 2, .rows = 2 },
+    };
+    for (sizes) |size| {
+        app.resize(size.cols, size.rows);
+        try app.drawWith(&s, draw);
+    }
 }

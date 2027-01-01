@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embedded `todo_write` tool, prompt hint, and `haha/todo/update` host function for structured multi-step todo lists (replace-all semantics, status aliases, sanitized item content, summary output, and `N todos` call headers).
 - TUI todo panel docked above the prompt with status-styled markers, a `Ctrl+T` hide/show toggle, a compact leading `todos done/total · Ctrl+T` segment in the prompt hint while hidden, automatic hiding for empty lists, and retirement of finished lists only after a normally completed turn; `/clear` also clears the list.
 - Compaction prompts now preserve the todo list: the summary repeats it with each item's status and the continuation restores it with `todo_write`.
+- Permission system for tool calls: a global `<config-dir>/permissions.toml` with `default`, `always_yolo`, per-tool defaults, and `allow`/`deny` rules over whole-tool or scoped patterns; shell-aware bash command segmentation with forced prompts for complex constructs; default prompt for `bash` and user tools with built-in allows for `skill` and `todo_write`; and fail-closed handling of config faults.
+- TUI permission panel with `y` (allow once), `s` (session), `a` (always, persisted), `n`/`Esc` (deny), and `Ctrl+C` (deny and quit), blocking prompt input while a request is pending.
+- `/yolo` slash command, `--yolo` CLI flag, `always_yolo` config seed, `/permissions` policy view, and unattended calls denied with an explanatory result in line mode.
+- Embedded `bash` tool registers a `:scope` hook (`(get input :command)`) and user tools can declare an optional `:scope` function for permission matching.
 
 ## [0.0.2] - 2027-01-01
 

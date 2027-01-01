@@ -48,6 +48,10 @@
 (defn header [input]
   (valid-command input))
 
+(defn scope [input]
+  (when (or (table? input) (struct? input))
+    (get input :command)))
+
 (haha/register-tool
   {:name "bash"
    :description description
@@ -57,4 +61,5 @@
             :required ["command"]}
    :timeout 120
    :handler handler
-   :header header})
+   :header header
+   :scope scope})

@@ -5,6 +5,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const http_client = @import("http_client.zig");
+const permissions = @import("permissions.zig");
 const session = @import("session.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
@@ -32,7 +33,7 @@ pub fn run(
             .None => try s.submit(io, registry, cfg, system_prompt, text, output),
             .Compact => try s.compact(registry, cfg, system_prompt, output),
             else => |cmd| {
-                if (!try s.handleSlash(cmd, output)) break;
+                if (!try s.handleSlash(cmd, output, registry)) break;
             },
         }
     }
@@ -209,8 +210,71 @@ test "chat line-mode /compact summarizes history and updates /usage" {
     try std.testing.expectEqual(@as(usize, 0), http_client.stubOpenBodyCount());
 }
 
+const test_permissions_rules = [_]permissions.Rule{
+    .{ .tool = "bash", .scope = "*", .effect = .allow },
+};
+const test_permissions = permissions.Config{ .rules = &test_permissions_rules };
+
 fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
-    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{ .permissions = test_permissions });
     return registry;
+}
+
+test "chat line mode slash yolo, permissions and unattended denial" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try a.create(tool.Registry);
+    registry.* = try tool.Registry.init(a, std.testing.io, .{});
+    defer registry.deinit();
+    http_client.stubReset(4);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    try run(a, std.testing.io, registry, cfg, "test system prompt", "run\n/permissions\n/exit\n", false, cap.output());
+    try expectContains(cap.stderrText(), "Permission denied for `bash` `printf out`");
+    try expectContains(cap.stderrText(), permissions.UNATTENDED_REASON);
+    try expectContains(cap.stdoutText(), "permissions: default=prompt yolo=off");
+    try expectContains(cap.stdoutText(), "built-in rules:");
+
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    cap.reset();
+    try run(a, std.testing.io, registry, cfg, "test system prompt", "/yolo\nrun\n/exit\n", false, cap.output());
+    try expectContains(cap.stdoutText(), "yolo mode on (prompts skipped; deny rules still apply)");
+    try expectContains(cap.stderrText(), "out\nExit code: 0");
+}
+
+test "chat line mode yolo seed runs bash without prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try a.create(tool.Registry);
+    registry.* = try tool.Registry.init(a, std.testing.io, .{ .yolo = true });
+    defer registry.deinit();
+    http_client.stubReset(4);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    try run(a, std.testing.io, registry, cfg, "test system prompt", "run\n/exit\n", false, cap.output());
+    try expectContains(cap.stderrText(), "out\nExit code: 0");
 }

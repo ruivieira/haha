@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const janet = @import("janet.zig");
+const permissions = @import("permissions.zig");
 const provider = @import("provider.zig");
 const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
@@ -37,6 +38,8 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     output: ?test_support.Output = null,
     skills: ?*skills.Service = null,
+    permissions: permissions.Config = .{},
+    yolo: bool = false,
 };
 
 const EmbeddedTool = struct {
@@ -70,6 +73,7 @@ const RegisteredTool = struct {
     schema_json: []const u8,
     handler: janet.Value,
     header: ?janet.Value,
+    scope: ?janet.Value,
     timeout_seconds: ?f64,
     examples_json: ?[]const u8,
     source: []const u8,
@@ -151,6 +155,7 @@ pub const Registry = struct {
     env: ?test_support.Env = null,
     output: ?test_support.Output = null,
     skills: ?*skills.Service = null,
+    permissions: permissions.Manager,
     active: ?*ActiveContext = null,
     loading_builtin: bool = false,
     current_source: []const u8 = "",
@@ -163,6 +168,8 @@ pub const Registry = struct {
             .io = io,
             .runtime = runtime,
             .cwd = undefined,
+            // A valid empty manager so `deinit` stays safe on early init errors.
+            .permissions = .{ .allocator = allocator, .io = io },
         };
         errdefer registry.deinit();
 
@@ -177,6 +184,14 @@ pub const Registry = struct {
         registry.env = options.env;
         registry.output = options.output;
         registry.skills = options.skills;
+        registry.permissions = try permissions.Manager.init(
+            allocator,
+            io,
+            options.permissions,
+            registry.cwd,
+            registry.config_dir,
+            options.yolo,
+        );
         registry.installHostFunctions();
         registry.loadEmbedded() catch return error.EmbeddedToolLoadFailed;
         registry.loadUserTools();
@@ -187,11 +202,13 @@ pub const Registry = struct {
         self.clearPendingTodo();
         while (self.tools.pop()) |tool| {
             if (tool.header) |header| self.runtime.unroot(header);
+            if (tool.scope) |scope| self.runtime.unroot(scope);
             self.runtime.unroot(tool.handler);
         }
         self.tool_defs.clearRetainingCapacity();
         self.tools.clearRetainingCapacity();
         self.hints.clearRetainingCapacity();
+        self.permissions.deinit();
         self.runtime.deinit();
     }
 
@@ -315,6 +332,7 @@ pub const Registry = struct {
         while (self.tools.items.len > tool_count) {
             const tool = self.tools.pop().?;
             if (tool.header) |header| self.runtime.unroot(header);
+            if (tool.scope) |scope| self.runtime.unroot(scope);
             self.runtime.unroot(tool.handler);
             _ = self.tool_defs.pop();
         }
@@ -405,6 +423,70 @@ pub const Registry = struct {
                     return allocator.dupe(u8, janet.bytes(value)) catch null;
                 }
                 return null;
+            },
+        }
+    }
+
+    /// Resolve the permission scopes for a tool call. Returns `null` when the
+    /// tool is unknown or its arguments are not valid JSON, in which case the
+    /// permission gate is skipped because `execute` reports those errors.
+    pub fn callScopes(
+        self: *Registry,
+        allocator: std.mem.Allocator,
+        call: provider.ToolCall,
+    ) !?permissions.CallScopes {
+        const tool = self.findTool(call.function.name) orelse return null;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, call.function.arguments, .{}) catch return null;
+        const scope_fn = tool.scope orelse {
+            // No scope hook: the call is a whole-tool call.
+            return try permissions.normalizeCallScopes(allocator, tool.name, &.{});
+        };
+        const input = try janet.jsonToJanet(allocator, parsed.value);
+
+        const previous_active = self.active;
+        var active = ActiveContext{
+            .allocator = allocator,
+            .io = self.io,
+            .tool_name = tool.name,
+            .cwd = self.cwd,
+            .timeout_seconds = tool.timeout_seconds,
+        };
+        self.active = &active;
+        defer self.active = previous_active;
+        self.bindHost();
+
+        const args = [_]janet.Value{input};
+        const result = self.runtime.call(scope_fn, &args);
+        switch (result) {
+            .err => return .{ .force_prompt = true },
+            .ok => |value| {
+                shim.jshim_gcroot(value);
+                defer shim.jshim_gcunroot(value);
+
+                // Raw scopes are copied out of Janet-managed memory so they stay
+                // valid after the result is unrooted; `normalizeCallScopes` may
+                // adopt these slices, so they live in `allocator` like the result.
+                var raw_scopes: std.ArrayList([]const u8) = .empty;
+
+                const t = janet.typeOf(value);
+                if (t == janet.T_NIL) {
+                    return try permissions.normalizeCallScopes(allocator, tool.name, &.{});
+                } else if (isScopeText(t)) {
+                    try raw_scopes.append(allocator, try allocator.dupe(u8, janet.bytes(value)));
+                } else if (t == janet.T_ARRAY or t == janet.T_TUPLE) {
+                    const len_i = shim.jshim_len(value);
+                    const len: usize = if (len_i > 0) @intCast(len_i) else 0;
+                    for (0..len) |i| {
+                        const item = shim.jshim_getindex(value, @intCast(i));
+                        const item_type = janet.typeOf(item);
+                        if (!isScopeText(item_type)) return .{ .force_prompt = true };
+                        try raw_scopes.append(allocator, try allocator.dupe(u8, janet.bytes(item)));
+                    }
+                } else {
+                    return .{ .force_prompt = true };
+                }
+
+                return try permissions.normalizeCallScopes(allocator, tool.name, raw_scopes.items);
             },
         }
     }
@@ -547,6 +629,15 @@ pub const Registry = struct {
             header_val = hv;
         }
 
+        var scope_val: ?janet.Value = null;
+        if (getField(spec, "scope")) |sv| {
+            if (janet.typeOf(sv) != janet.T_FUNCTION) {
+                setErr(errbuf, "tool '{s}' :scope must be a function", .{name});
+                return null;
+            }
+            scope_val = sv;
+        }
+
         var kind: []const u8 = "function";
         if (getField(spec, "kind")) |kv| {
             if (janet.typeOf(kv) != janet.T_STRING or janet.bytes(kv).len == 0) {
@@ -667,6 +758,7 @@ pub const Registry = struct {
 
         self.runtime.root(handler_val);
         if (header_val) |hv| self.runtime.root(hv);
+        if (scope_val) |sv| self.runtime.root(sv);
         self.tools.appendAssumeCapacity(.{
             .name = name_copy,
             .kind = kind_copy,
@@ -674,6 +766,7 @@ pub const Registry = struct {
             .schema_json = schema_json,
             .handler = handler_val,
             .header = header_val,
+            .scope = scope_val,
             .timeout_seconds = timeout_seconds,
             .examples_json = examples_json,
             .source = source_copy,
@@ -1606,6 +1699,13 @@ fn fieldBytes(value: janet.Value) ?[]const u8 {
         return janet.bytes(value);
     }
     return null;
+}
+
+/// Janet value types that stringify into a permission scope: strings, buffers,
+/// keywords and symbols.
+fn isScopeText(value_type: c_int) bool {
+    return value_type == janet.T_STRING or value_type == janet.T_BUFFER or
+        value_type == janet.T_KEYWORD or value_type == janet.T_SYMBOL;
 }
 
 fn outcomeFromJanet(registry: *Registry, allocator: std.mem.Allocator, value: janet.Value) !ToolOutcome {
@@ -2694,4 +2794,265 @@ test "todo_write execute clears the list and malformed calls leave no pending up
     const broken = try reg.execute(arena, io, testCall("bash", "{broken"));
     try std.testing.expect(broken.is_error);
     try std.testing.expect(reg.takeTodoUpdate() == null);
+}
+
+test "tool scope registration validates functions and rolls back with the file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const bad =
+        \\(haha/register-tool
+        \\  {:name "bad_scope"
+        \\   :description "Scope is not a function"
+        \\   :schema {:type "object"}
+        \\   :scope "command"
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, bad)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "tool 'bad_scope' :scope must be a function"),
+    }
+    try std.testing.expect(reg.findTool("bad_scope") == null);
+
+    // A file that registers a scoped tool and then fails is rolled back whole.
+    const partial =
+        \\(haha/register-tool
+        \\  {:name "scoped_partial"
+        \\   :description "Has a scope hook"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] (get input :command))
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scoped_partial"
+        \\   :description "Duplicate name"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, partial)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "duplicate tool 'scoped_partial'"),
+    }
+    try std.testing.expect(reg.findTool("scoped_partial") == null);
+
+    // The same name registers cleanly after the rollback and keeps its scope.
+    const good =
+        \\(haha/register-tool
+        \\  {:name "scoped_partial"
+        \\   :description "Has a scope hook"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] (get input :command))
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, good)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("scoped tool registration error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tool = reg.findTool("scoped_partial") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(tool.scope != null);
+
+    // The embedded bash tool registers a scope hook.
+    const bash_tool = reg.findTool(BASH_TOOL_NAME) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bash_tool.scope != null);
+}
+
+test "registry deinit releases scope roots and permission state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rules = [_]permissions.Rule{
+        .{ .tool = "bash", .scope = "ls *", .effect = .allow },
+    };
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .permissions = .{ .default = .allow, .rules = &rules },
+        .yolo = true,
+    });
+    try std.testing.expect(reg.permissions.isYolo());
+    try std.testing.expectEqual(@as(usize, 1), reg.permissions.config_rules.items.len);
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "scoped_deinit"
+        \\   :description "Has a scope hook"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] (get input :mode))
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("scoped tool registration error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const scopes = try reg.callScopes(arena, testCall("scoped_deinit", "{\"mode\":\"write\"}"));
+    try std.testing.expect(scopes != null);
+    try std.testing.expectEqual(@as(usize, 1), scopes.?.scopes.len);
+    try std.testing.expectEqualStrings("write", scopes.?.scopes[0]);
+
+    reg.deinit();
+    try std.testing.expectEqual(@as(usize, 0), reg.tools.items.len);
+    try std.testing.expectEqual(@as(usize, 0), reg.hints.items.len);
+    try std.testing.expectEqual(@as(usize, 0), reg.permissions.config_rules.items.len);
+    try std.testing.expectEqual(@as(usize, 0), reg.permissions.session_rules.items.len);
+}
+
+test "callScopes reports bash command scopes and forces prompts for complex shells" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const simple = (try reg.callScopes(arena, testCall("bash", "{\"command\":\"ls -la\"}"))).?;
+    try std.testing.expect(!simple.force_prompt);
+    try std.testing.expectEqual(@as(usize, 1), simple.scopes.len);
+    try std.testing.expectEqualStrings("ls -la", simple.scopes[0]);
+    try std.testing.expectEqual(@as(usize, 0), simple.deny_scopes.len);
+
+    const compound = (try reg.callScopes(arena, testCall("bash", "{\"command\":\"ls && rm -rf /tmp/x\"}"))).?;
+    try std.testing.expect(!compound.force_prompt);
+    try std.testing.expectEqual(@as(usize, 2), compound.scopes.len);
+    try std.testing.expectEqualStrings("ls", compound.scopes[0]);
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", compound.scopes[1]);
+
+    const complex = (try reg.callScopes(arena, testCall("bash", "{\"command\":\"echo $(x)\"}"))).?;
+    try std.testing.expect(complex.force_prompt);
+    try std.testing.expectEqual(@as(usize, 1), complex.scopes.len);
+    try std.testing.expectEqualStrings("echo $(x)", complex.scopes[0]);
+    try std.testing.expect(complex.deny_scopes.len >= 1);
+
+    // Missing argument JSON and unknown tools skip the permission gate.
+    try std.testing.expect(try reg.callScopes(arena, testCall("bash", "{broken")) == null);
+    try std.testing.expect(try reg.callScopes(arena, testCall("missing_tool", "{}")) == null);
+}
+
+test "callScopes treats scope-less tools as whole-tool calls" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const skill_scopes = (try reg.callScopes(arena, testCall("skill", "{\"name\":\"anything\"}"))).?;
+    try std.testing.expect(!skill_scopes.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), skill_scopes.scopes.len);
+
+    const todo_scopes = (try reg.callScopes(arena, testCall("todo_write", "{}"))).?;
+    try std.testing.expect(!todo_scopes.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), todo_scopes.scopes.len);
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "no_scope"
+        \\   :description "No scope hook"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("tool registration error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const no_scope = (try reg.callScopes(arena, testCall("no_scope", "{\"a\":1}"))).?;
+    try std.testing.expect(!no_scope.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), no_scope.scopes.len);
+}
+
+test "callScopes handles custom scope return types and failures" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "scope_string"
+        \\   :description "Returns a string scope"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] (get input :mode))
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_tuple"
+        \\   :description "Returns a tuple of scopes"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] [(get input :a) (get input :b)])
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_array"
+        \\   :description "Returns an array of scopes"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] @[(get input :a)])
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_nil"
+        \\   :description "Returns nil"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] nil)
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_error"
+        \\   :description "Raises"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] (error "boom"))
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_number"
+        \\   :description "Returns a number"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] 7)
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "scope_mixed"
+        \\   :description "Returns a tuple with a non-string"
+        \\   :schema {:type "object"}
+        \\   :scope (fn [input] ["ok" 3])
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("scope tool registration error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const single = (try reg.callScopes(arena, testCall("scope_string", "{\"mode\":\"read\"}"))).?;
+    try std.testing.expect(!single.force_prompt);
+    try std.testing.expectEqual(@as(usize, 1), single.scopes.len);
+    try std.testing.expectEqualStrings("read", single.scopes[0]);
+
+    const tuple = (try reg.callScopes(arena, testCall("scope_tuple", "{\"a\":\"one\",\"b\":\"two\"}"))).?;
+    try std.testing.expect(!tuple.force_prompt);
+    try std.testing.expectEqual(@as(usize, 2), tuple.scopes.len);
+    try std.testing.expectEqualStrings("one", tuple.scopes[0]);
+    try std.testing.expectEqualStrings("two", tuple.scopes[1]);
+
+    const array = (try reg.callScopes(arena, testCall("scope_array", "{\"a\":\"only\"}"))).?;
+    try std.testing.expect(!array.force_prompt);
+    try std.testing.expectEqual(@as(usize, 1), array.scopes.len);
+    try std.testing.expectEqualStrings("only", array.scopes[0]);
+
+    const nil_scope = (try reg.callScopes(arena, testCall("scope_nil", "{}"))).?;
+    try std.testing.expect(!nil_scope.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), nil_scope.scopes.len);
+
+    const errored = (try reg.callScopes(arena, testCall("scope_error", "{}"))).?;
+    try std.testing.expect(errored.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), errored.scopes.len);
+
+    const numbered = (try reg.callScopes(arena, testCall("scope_number", "{}"))).?;
+    try std.testing.expect(numbered.force_prompt);
+
+    const mixed = (try reg.callScopes(arena, testCall("scope_mixed", "{}"))).?;
+    try std.testing.expect(mixed.force_prompt);
+    try std.testing.expectEqual(@as(usize, 0), mixed.scopes.len);
 }
