@@ -320,14 +320,18 @@ fn workerEvent(raw: ?*anyopaque, ev: agent.Event) bool {
 }
 
 fn workerMain(ctx: *WorkerCtx) void {
+    var turn_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer turn_arena.deinit();
     while (true) {
         if (ctx.stop.load(.acquire)) break;
         const req = ctx.channel.recvBlocking(ctx.io) orelse break;
         if (ctx.stop.load(.acquire)) break;
+        _ = turn_arena.reset(.free_all);
+        const allocator = turn_arena.allocator();
         const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent };
         if (req.compact) {
             switch (agent.compact(
-                ctx.allocator,
+                allocator,
                 ctx.registry,
                 ctx.cfg,
                 ctx.system_prompt,
@@ -345,14 +349,14 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
                 .err => |err| {
                     if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
-                        const message = agent.describe(ctx.allocator, err) catch "unknown error";
+                        const message = agent.describe(allocator, err) catch "unknown error";
                         ctx.pushWake(.{ .CompactFailed = .{ .message = message } });
                     }
                 },
             }
         } else {
             switch (agent.runTurn(
-                ctx.allocator,
+                allocator,
                 ctx.io,
                 ctx.registry,
                 ctx.cfg,
@@ -364,7 +368,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 .ok => |outcome| {
                     if (ctx.stop.load(.acquire)) break;
                     if (outcome.limit_reached) |limit| {
-                        if (agent.limitNotice(ctx.allocator, limit)) |notice| {
+                        if (agent.limitNotice(allocator, limit)) |notice| {
                             ctx.pushWake(.{ .Notice = .{ .text = notice } });
                         } else |_| {}
                     }
@@ -376,7 +380,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
                 .err => |err| {
                     if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
-                        const message = agent.describe(ctx.allocator, err) catch "unknown error";
+                        const message = agent.describe(allocator, err) catch "unknown error";
                         ctx.pushWake(.{ .Failed = .{ .message = message } });
                     }
                 },
@@ -386,8 +390,9 @@ fn workerMain(ctx: *WorkerCtx) void {
 }
 
 /// Run the full-screen chat UI with a background worker. `allocator` is used
-/// for the UI state, queues, and worker allocations, so it must be
-/// thread-safe when called from a real terminal.
+/// for the queues and worker allocations, so it must be thread-safe when
+/// called from a real terminal. UI state lives in a main-thread arena that is
+/// released when the UI exits.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -396,7 +401,9 @@ pub fn run(
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
 ) !void {
-    var state = ui.UiState.new(allocator, cfg.model_spec);
+    var state_arena = std.heap.ArenaAllocator.init(allocator);
+    defer state_arena.deinit();
+    var state = ui.UiState.new(state_arena.allocator(), cfg.model_spec);
     const caps = terminal.capsFromEnv(env);
     zellij_mode = caps.mux == .Zellij;
 
