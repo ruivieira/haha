@@ -16,6 +16,7 @@ const permissions = @import("permissions.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
+const tasks = @import("tasks.zig");
 const tool = @import("tool.zig");
 const todo = @import("todo.zig");
 const tui = @import("tui.zig");
@@ -115,21 +116,38 @@ pub const UiQueue = struct {
     }
 };
 
-/// Single-slot answer channel between the worker's permission ask and the UI.
+/// Multi-request answer broker between worker/task permission asks and the UI.
+/// The legacy arm/answer/wait methods remain a single-slot view used by the
+/// foreground chat worker; task asks register their own request ids.
 pub const PermissionChannel = struct {
+    allocator: std.mem.Allocator = std.heap.page_allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     answer_slot: ?permissions.Answer = null,
     closed: bool = false,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_id: u64 = 1,
+    pending: std.ArrayList(PendingRequest) = .empty,
+
+    pub const PendingRequest = struct {
+        id: u64,
+        task_id: []u8,
+        label: []u8,
+        answer: ?permissions.Answer = null,
+    };
 
     pub fn init(io: std.Io) PermissionChannel {
         return .{ .io = io };
     }
 
     pub fn deinit(self: *PermissionChannel) void {
-        _ = self;
+        for (self.pending.items) |req| {
+            self.allocator.free(req.task_id);
+            self.allocator.free(req.label);
+        }
+        self.pending.deinit(self.allocator);
+        self.pending = .empty;
     }
 
     pub fn arm(self: *PermissionChannel) void {
@@ -159,24 +177,311 @@ pub const PermissionChannel = struct {
         return null;
     }
 
+    pub fn register(self: *PermissionChannel, task_id: []const u8, label: []const u8) !u64 {
+        const id_copy = try self.allocator.dupe(u8, task_id);
+        errdefer self.allocator.free(id_copy);
+        const label_copy = try self.allocator.dupe(u8, label);
+        errdefer self.allocator.free(label_copy);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return error.ChannelClosed;
+        const id = self.next_id;
+        self.next_id += 1;
+        try self.pending.append(self.allocator, .{
+            .id = id,
+            .task_id = id_copy,
+            .label = label_copy,
+        });
+        return id;
+    }
+
+    pub fn waitId(self: *PermissionChannel, id: u64) ?permissions.Answer {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (true) {
+            for (self.pending.items, 0..) |req, idx| {
+                if (req.id != id) continue;
+                if (req.answer) |value| {
+                    const removed = self.pending.orderedRemove(idx);
+                    self.allocator.free(removed.task_id);
+                    self.allocator.free(removed.label);
+                    return value;
+                }
+                if (self.closed) return null;
+                self.cond.waitUncancelable(self.io, &self.mutex);
+                break;
+            } else {
+                return null;
+            }
+        }
+    }
+
+    pub fn answerId(self: *PermissionChannel, id: u64, value: permissions.Answer) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        for (self.pending.items) |*req| {
+            if (req.id == id) {
+                req.answer = value;
+                self.cond.broadcast(self.io);
+                return;
+            }
+        }
+    }
+
+    pub fn cancelTask(self: *PermissionChannel, task_id: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items) |*req| {
+            if (std.mem.eql(u8, req.task_id, task_id) and req.answer == null) req.answer = .deny;
+        }
+        self.cond.broadcast(self.io);
+    }
+
     /// Marks the run as cancelled before releasing a waiting worker, so the
     /// worker cannot continue the turn after Ctrl+C.
     pub fn cancel(self: *PermissionChannel) void {
         self.cancelled.store(true, .release);
-        self.answer(.deny);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.closed) self.answer_slot = .deny;
+        for (self.pending.items) |*req| {
+            if (req.answer == null) req.answer = .deny;
+        }
+        self.cond.broadcast(self.io);
     }
 
     pub fn isCancelled(self: *const PermissionChannel) bool {
         return self.cancelled.load(.acquire);
     }
 
+    pub fn hasPending(self: *PermissionChannel) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending.items.len > 0;
+    }
+
     pub fn close(self: *PermissionChannel) void {
         self.mutex.lockUncancelable(self.io);
         self.closed = true;
+        for (self.pending.items) |*req| {
+            if (req.answer == null) req.answer = .deny;
+        }
         self.cond.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
 };
+
+/// Shared slot exposing the worker's active turn control so UI/task threads
+/// can inject background results into a running turn.
+pub const ActiveTurnSlot = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    control: ?*agent.TurnControl = null,
+
+    pub fn init(io: std.Io) ActiveTurnSlot {
+        return .{ .io = io };
+    }
+
+    pub fn set(self: *ActiveTurnSlot, control: ?*agent.TurnControl) void {
+        self.mutex.lockUncancelable(self.io);
+        self.control = control;
+        self.mutex.unlock(self.io);
+    }
+
+    pub fn inject(self: *ActiveTurnSlot, text: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const control = self.control orelse return false;
+        control.pushMessage(text, false) catch return false;
+        return true;
+    }
+
+    pub fn cancel(self: *ActiveTurnSlot) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.control) |control| control.cancel();
+    }
+
+    fn injectCb(ctx: ?*anyopaque, text: []const u8) bool {
+        const self: *ActiveTurnSlot = @ptrCast(@alignCast(ctx.?));
+        return self.inject(text);
+    }
+};
+
+/// Bridge from the TaskManager callbacks to the TUI UI queue and permission
+/// broker. Methods run on task threads.
+pub const TuiSink = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    queue: *UiQueue,
+    permission_channel: *PermissionChannel,
+    wake: tui.Waker,
+
+    fn push(self: *TuiSink, msg: ui.UiMsg) void {
+        self.queue.send(msg) catch {
+            var owned = msg;
+            owned.deinit(self.allocator);
+            return;
+        };
+        self.wake.wake();
+    }
+
+    fn dup(self: *TuiSink, s: []const u8) []const u8 {
+        return self.allocator.dupe(u8, s) catch "";
+    }
+
+    fn sink(self: *TuiSink) tasks.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .on_event = onEvent,
+            .on_status = onStatus,
+            .on_result = onResult,
+            .ask = ask,
+            .cancel_ask = cancelAsk,
+        };
+    }
+
+    fn onEvent(ctx: ?*anyopaque, id: []const u8, ev: agent.Event) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        switch (ev) {
+            .TodoList => return,
+            .ThinkingDelta => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .thinking,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .Delta => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .delta,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolPending => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_pending,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = "",
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolCall => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_call,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = self.dup(e.summary),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolResult => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_result,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = self.dup(e.text),
+                .output = self.dup(e.output),
+                .annotation = self.dup(e.annotation),
+                .is_error = e.is_error,
+            } }),
+            .Notice => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .notice,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .AssistantStart => self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .assistant_start,
+                .id = "",
+                .name = "",
+                .text = "",
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            else => {},
+        }
+    }
+
+    fn onStatus(ctx: ?*anyopaque, update: tasks.StatusUpdate) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        self.push(.{ .TaskStatus = .{
+            .id = self.dup(update.id),
+            .description = self.dup(update.description),
+            .subagent_type = self.dup(update.subagent_type),
+            .model_spec = self.dup(update.model_spec),
+            .status = update.status,
+            .background = update.background,
+            .movable = false,
+            .started_at = update.started_at,
+            .finished_at = update.finished_at,
+            .duration_ns = update.duration_ns,
+            .stats = update.stats,
+            .is_error = update.is_error,
+        } });
+    }
+
+    fn onResult(ctx: ?*anyopaque, completion: tasks.Completion) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        const message = tasks.formatCompletionMessage(self.allocator, completion) catch return;
+        self.push(.{ .BackgroundTaskResult = .{
+            .id = self.dup(completion.id),
+            .description = self.dup(completion.description),
+            .message = message,
+            .is_error = completion.is_error,
+            .cancelled = completion.status == .cancelled,
+            .user_stopped = completion.user_stopped,
+            .deliver = !completion.user_stopped,
+        } });
+    }
+
+    fn ask(ctx: ?*anyopaque, id: []const u8, description: []const u8, req: permissions.Prompt) permissions.Answer {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        const label = std.fmt.allocPrint(self.allocator, "task {s}: {s}", .{ id, description }) catch "task";
+        defer self.allocator.free(label);
+        const req_id = self.permission_channel.register(id, label) catch return .deny;
+        self.push(.{ .PermissionRequest = .{
+            .tool = self.dup(req.tool),
+            .scopes = cloneScopesForSink(self.allocator, req.scopes) catch return .deny,
+            .id = req_id,
+            .label = self.dup(label),
+        } });
+        return self.permission_channel.waitId(req_id) orelse .deny;
+    }
+
+    fn cancelAsk(ctx: ?*anyopaque, id: []const u8) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        self.permission_channel.cancelTask(id);
+    }
+};
+
+fn cloneScopesForSink(allocator: std.mem.Allocator, scopes: []const []const u8) ![]const []const u8 {
+    return permission_ui.cloneScopes(allocator, scopes);
+}
 
 // ============================================================================
 // Event mapping
@@ -266,6 +571,98 @@ pub fn handleEventWithPermission(
             else => return .None,
         }
     }
+    if (s.task_ui.picker_open) {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches(vaxis.Key.escape, .{}) or key.matches('x', .{ .ctrl = true })) {
+                    s.task_ui.closePicker();
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.up, .{})) {
+                    s.task_ui.pickerMove(-1);
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.down, .{})) {
+                    s.task_ui.pickerMove(1);
+                    return .Redraw;
+                }
+                if (key.matches('r', .{ .ctrl = true })) {
+                    s.task_ui.running_only = !s.task_ui.running_only;
+                    s.task_ui.selected = 0;
+                    return .Redraw;
+                }
+                if (key.matches('s', .{ .ctrl = true })) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        if (s.task_manager) |manager| {
+                            if (manager.cancelTask(info.id)) {
+                                s.onNotice("Stop requested for task.");
+                            } else {
+                                s.onNotice("task is not running");
+                            }
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches('d', .{ .ctrl = true })) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        if (info.status == .running or info.status == .queued) {
+                            s.onNotice("stop the task before deleting it");
+                        } else if (s.task_manager) |manager| {
+                            _ = manager.deleteTask(info.id);
+                            s.task_ui.refresh();
+                            if (s.task_ui.snapshot.len == 0) s.task_ui.closePicker();
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.enter, .{})) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        s.task_ui.openTask(info.id);
+                    }
+                    return .Redraw;
+                }
+                return .None;
+            },
+            else => return .None,
+        }
+    }
+    if (s.task_ui.tab_id) |tab_id| {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches(vaxis.Key.escape, .{})) {
+                    s.task_ui.closeTab();
+                    return .Redraw;
+                }
+                if (key.matches('s', .{ .ctrl = true })) {
+                    if (s.task_manager) |manager| {
+                        if (manager.cancelTask(tab_id)) {
+                            s.onNotice("Stop requested for task.");
+                        } else {
+                            s.onNotice("task is not running");
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches('d', .{ .ctrl = true })) {
+                    if (s.task_manager) |manager| {
+                        if (manager.deleteTask(tab_id)) {
+                            s.task_ui.closeTab();
+                            s.task_ui.refresh();
+                        } else {
+                            s.onNotice("stop the task before deleting it");
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches('x', .{ .ctrl = true })) {
+                    s.task_ui.closeTab();
+                    s.task_ui.openPicker();
+                    return .Redraw;
+                }
+            },
+            else => {},
+        }
+    }
     if (s.plan_form.isVisible()) {
         switch (ev) {
             .key_press => |key| {
@@ -319,6 +716,28 @@ pub fn handleEventWithPermission(
             if (key.matches('t', .{ .ctrl = true })) {
                 if (s.toggleTodos()) return .Redraw;
             }
+            if (key.matches('x', .{ .ctrl = true })) {
+                if (s.task_manager == null) {
+                    s.onNotice("tasks are not available");
+                } else {
+                    s.task_ui.togglePicker();
+                    if (s.task_ui.picker_open and s.task_ui.snapshot.len == 0) {
+                        s.task_ui.closePicker();
+                        s.onNotice("No tasks.");
+                    }
+                }
+                return .Redraw;
+            }
+            if (key.matches('b', .{ .ctrl = true })) {
+                if (s.task_manager) |manager| {
+                    if (manager.detachLastMovable() != null) {
+                        s.onNotice("Moved the running task to the background.");
+                    } else {
+                        s.onNotice("no running sub-agent to move to the background");
+                    }
+                }
+                return .Redraw;
+            }
         },
         .mouse => |m| {
             if (m.type == .press and m.button == .left) {
@@ -355,6 +774,28 @@ pub fn handleEventWithPermission(
 }
 
 pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Action {
+    if (s.task_ui.tab_id) |tab_id| {
+        if (text.len > 0 and text[0] != '/') {
+            if (s.task_manager) |manager| {
+                const reply = manager.sendMessage(s.allocator, tab_id, text, false);
+                switch (reply) {
+                    .ok => |json| {
+                        s.allocator.free(json);
+                        const msg = std.fmt.allocPrint(s.allocator, "Message queued for {s}.", .{tab_id}) catch "Message queued.";
+                        defer s.allocator.free(msg);
+                        s.onNotice(msg);
+                    },
+                    .err => |msg| {
+                        defer s.allocator.free(msg);
+                        const line = std.fmt.allocPrint(s.allocator, "task_message: {s}", .{msg}) catch "task_message error";
+                        defer s.allocator.free(line);
+                        s.onNotice(line);
+                    },
+                }
+            }
+            return .Redraw;
+        }
+    }
     switch (session.classify(text)) {
         .Exit => {
             s.quit = true;
@@ -366,6 +807,18 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
         },
         .Usage => {
             s.showUsage();
+            return .Redraw;
+        },
+        .Tasks => {
+            if (s.task_manager == null) {
+                s.onNotice("tasks are not available");
+            } else {
+                s.task_ui.openPicker();
+                if (s.task_ui.snapshot.len == 0) {
+                    s.task_ui.closePicker();
+                    s.onNotice("No tasks.");
+                }
+            }
             return .Redraw;
         },
         .Compact => {
@@ -501,6 +954,26 @@ const DrainResult = struct {
     quit: bool = false,
 };
 
+fn sendChatRequestCb(ctx: ?*anyopaque, req: ui.ChatRequest) bool {
+    const ch: *ChatChannel = @ptrCast(@alignCast(ctx.?));
+    ch.send(req) catch return false;
+    return true;
+}
+
+pub fn gateQuit(s: *ui.UiState, act: tui.Action) tui.Action {
+    if (act != .Quit) {
+        s.quit_armed = false;
+        return act;
+    }
+    if (s.hasRunningTasks() and !s.quit_armed) {
+        s.quit = false;
+        s.quit_armed = true;
+        s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
+        return .Redraw;
+    }
+    return .Quit;
+}
+
 fn drainUiQueue(state: *ui.UiState, queue: *UiQueue, allocator: std.mem.Allocator) DrainResult {
     var result = DrainResult{};
     while (queue.tryRecv()) |msg| {
@@ -543,6 +1016,7 @@ const WorkerCtx = struct {
     permissions: *PermissionChannel,
     ui_queue: *UiQueue,
     wake: tui.Waker,
+    turn_slot: ?*ActiveTurnSlot = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) bool {
@@ -604,7 +1078,11 @@ fn workerMain(ctx: *WorkerCtx) void {
         var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk } };
+        var control = agent.TurnControl.init(ctx.allocator, ctx.io);
+        defer control.deinit();
+        if (ctx.turn_slot) |slot| slot.set(&control);
+        defer if (ctx.turn_slot) |slot| slot.set(null);
+        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk }, .control = &control };
         if (req.compact) {
             ctx.registry.setPlanPath(null);
             switch (agent.compact(
@@ -686,6 +1164,7 @@ pub fn run(
     system_prompt: []const u8,
     state_dir: []const u8,
     initial_mode: plan.Mode,
+    task_runtime: tasks.Runtime,
 ) !void {
     var state = ui.UiState.newWithPlan(allocator, cfg.model_spec, .{
         .io = io,
@@ -699,8 +1178,10 @@ pub fn run(
     var ui_queue = UiQueue.init(allocator, io);
     defer ui_queue.deinit();
     var permission_channel = PermissionChannel.init(io);
+    permission_channel.allocator = allocator;
     defer permission_channel.deinit();
 
+    var turn_slot = ActiveTurnSlot.init(io);
     var tty_live = true;
     var vx_live = true;
     var loop_live = true;
@@ -745,8 +1226,28 @@ pub fn run(
     var wake_ctx = WakeLoopCtx{ .loop = &loop };
     const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = WakeLoopCtx.wake };
 
-    state.permissions = &registry.permissions;
+    state.permissions = registry.permissions;
+    var tui_sink = TuiSink{
+        .allocator = allocator,
+        .io = io,
+        .queue = &ui_queue,
+        .permission_channel = &permission_channel,
+        .wake = waker,
+    };
+    const task_manager = tasks.TaskManager.init(allocator, io, task_runtime, "default", tui_sink.sink()) catch |err| return err;
+    defer task_manager.deinit();
+    defer {
+        registry.setSubagentBridge(null);
+        state.setTaskManager(null);
+    }
+    registry.setSubagentBridge(task_manager.bridge());
+    registry.setSubagentOptions(cfg.subagents);
+    state.setTaskManager(task_manager);
     state.refreshHint();
+    state.background_inject_ctx = @ptrCast(&turn_slot);
+    state.background_inject_fn = ActiveTurnSlot.injectCb;
+    state.send_request_ctx = @ptrCast(&channel);
+    state.send_request_fn = sendChatRequestCb;
 
     var ctx = WorkerCtx{
         .allocator = allocator,
@@ -758,6 +1259,7 @@ pub fn run(
         .permissions = &permission_channel,
         .ui_queue = &ui_queue,
         .wake = waker,
+        .turn_slot = &turn_slot,
     };
 
     var tick_stop = std.atomic.Value(bool).init(false);
@@ -776,7 +1278,7 @@ pub fn run(
         permission_channel.close();
         channel.close(io);
         waker.wake();
-        janet.interrupt();
+        ctx.registry.interrupt();
         worker.join();
     };
 
@@ -805,10 +1307,11 @@ pub fn run(
         if (worker_live) {
             worker_live = false;
             ctx.stop.store(true, .release);
+            turn_slot.cancel();
             permission_channel.close();
             channel.close(io);
             waker.wake();
-            janet.interrupt();
+            ctx.registry.interrupt();
             worker.join();
         }
     }
@@ -834,16 +1337,18 @@ pub fn run(
             },
             .paste => |text| {
                 defer allocator.free(text);
-                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
+                const act = gateQuit(&state, handleEventWithPermission(&state, ev, &channel, &permission_channel));
                 if (act == .Quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
                 try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .key_press, .mouse => {
-                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
+                const act = gateQuit(&state, handleEventWithPermission(&state, ev, &channel, &permission_channel));
                 if (act == .Quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
@@ -852,10 +1357,11 @@ pub fn run(
             .tick => {
                 const d = drainUiQueue(&state, &ui_queue, allocator);
                 if (d.quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
-                if (d.changed or state.busy) try renderFrame(&state, &vx, tty.writer(), theme, io);
+                if (d.changed or state.busy or state.hasRunningTasks()) try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
         }
     }
@@ -1664,7 +2170,7 @@ const PermissionWorkerFixture = struct {
         fixture.queue = UiQueue.init(allocator, std.testing.io);
         fixture.perm = PermissionChannel.init(std.testing.io);
         fixture.state = ui.UiState.new(allocator, "test/test-model");
-        fixture.state.permissions = &fixture.registry.permissions;
+        fixture.state.permissions = fixture.registry.permissions;
         fixture.state.refreshHint();
         const waker = tui.Waker{ .ctx = @ptrCast(&fixture.waker_ctx), .func = FixtureWaker.wake };
         fixture.ctx = .{
@@ -2293,4 +2799,32 @@ test "chat ui worker injects plan prompt and clears plan path for compaction" {
         var owned = msg;
         owned.deinit(a);
     }
+}
+
+test "permission broker routes concurrent task requests by id and cancels per task" {
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = std.testing.allocator;
+    defer channel.deinit();
+    const id_a = try channel.register("t-a", "task t-a: alpha");
+    const id_b = try channel.register("t-b", "task t-b: beta");
+    try std.testing.expect(id_a != id_b);
+    channel.answerId(id_b, .allow_once);
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(id_b).?);
+    channel.cancelTask("t-a");
+    try std.testing.expectEqual(permissions.Answer.deny, channel.waitId(id_a).?);
+    // Legacy single-slot API still works for the foreground worker.
+    channel.arm();
+    channel.answer(.allow_session);
+    try std.testing.expectEqual(permissions.Answer.allow_session, channel.wait().?);
+}
+
+test "quit gate asks twice while tasks are running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.quit_armed = false;
+    // Without a manager there are no running tasks.
+    try std.testing.expectEqual(tui.Action.Quit, gateQuit(&s, .Quit));
 }

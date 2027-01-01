@@ -15,6 +15,12 @@ extern "C" {
 int jshim_init(void);
 void jshim_deinit(void);
 void jshim_interrupt(void);
+void *jshim_current_vm(void);
+void jshim_interrupt_vm(void *vm);
+void *jshim_vm_snapshot_new(void);
+void jshim_vm_snapshot_free(void *snapshot);
+void jshim_vm_store(void *snapshot);
+void jshim_vm_load(const void *snapshot);
 
 jshim_val jshim_core_env(void);
 void jshim_env_set(jshim_val env, const char *name, jshim_val value);

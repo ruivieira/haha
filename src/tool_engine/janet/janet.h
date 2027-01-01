@@ -253,7 +253,9 @@ extern "C" {
 /* Define how global janet state is declared */
 /* Also enable the thread library only if not single-threaded */
 #ifdef JANET_SINGLE_THREADED
-#define JANET_THREAD_LOCAL
+#ifndef JANET_THREAD_LOCAL
+#define JANET_THREAD_LOCAL __thread
+#endif
 #elif !(defined(JANET_THREAD_LOCAL)) && defined(__GNUC__)
 #define JANET_THREAD_LOCAL __thread
 #elif !(defined(JANET_THREAD_LOCAL)) && defined(_MSC_BUILD)

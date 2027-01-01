@@ -36,6 +36,12 @@ pub const shim = struct {
     pub extern fn jshim_init() c_int;
     pub extern fn jshim_deinit() void;
     pub extern fn jshim_interrupt() void;
+    pub extern fn jshim_current_vm() ?*anyopaque;
+    pub extern fn jshim_interrupt_vm(vm: ?*anyopaque) void;
+    pub extern fn jshim_vm_snapshot_new() ?*anyopaque;
+    pub extern fn jshim_vm_snapshot_free(snapshot: ?*anyopaque) void;
+    pub extern fn jshim_vm_store(snapshot: ?*anyopaque) void;
+    pub extern fn jshim_vm_load(snapshot: ?*const anyopaque) void;
     pub extern fn jshim_core_env() Value;
     pub extern fn jshim_env_set(env: Value, name: [*:0]const u8, value: Value) void;
     pub extern fn jshim_env_set_host(env: Value, name: [*:0]const u8, index: i32) void;
@@ -88,6 +94,10 @@ pub fn interrupt() void {
     shim.jshim_interrupt();
 }
 
+pub fn interruptVm(handle: ?*anyopaque) void {
+    shim.jshim_interrupt_vm(handle);
+}
+
 pub fn isType(value: Value, t: c_int) bool {
     return typeOf(value) == t;
 }
@@ -134,7 +144,14 @@ pub const EvalResult = union(enum) {
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     env: Value,
+    snapshot: ?*anyopaque = null,
     active: bool = false,
+    lock_held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    state_held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    owner_thread: ?std.Thread.Id = null,
+    depth: usize = 0,
+    active_handle: usize = 0,
+    pending_interrupt: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Runtime {
         if (shim.jshim_init() != 0) return error.JanetInitFailed;
@@ -143,13 +160,19 @@ pub const Runtime = struct {
             .env = 0,
             .active = false,
         };
+        const snapshot = shim.jshim_vm_snapshot_new() orelse {
+            shim.jshim_deinit();
+            return error.OutOfMemory;
+        };
+        runtime.snapshot = snapshot;
+        errdefer {
+            shim.jshim_deinit();
+            shim.jshim_vm_snapshot_free(snapshot);
+        }
         const env = shim.jshim_core_env();
         shim.jshim_gcroot(env);
         runtime.env = env;
-        errdefer {
-            shim.jshim_gcunroot(env);
-            shim.jshim_deinit();
-        }
+        shim.jshim_vm_store(snapshot);
         runtime.active = true;
         runtime.sanitize() catch return error.JanetSanitizeFailed;
         return runtime;
@@ -157,10 +180,88 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         if (!self.active) return;
+        self.enter();
         shim.jshim_gcunroot(self.env);
         shim.jshim_deinit();
+        self.setActiveHandle(0);
+        self.depth = 0;
+        self.owner_thread = null;
+        if (self.snapshot) |snapshot| shim.jshim_vm_snapshot_free(snapshot);
+        self.snapshot = null;
         self.active = false;
         self.env = 0;
+        self.lock_held.store(false, .release);
+    }
+
+    fn lockSpin(self: *Runtime) void {
+        var spins: usize = 0;
+        while (self.lock_held.swap(true, .acquire)) {
+            spins += 1;
+            if (spins > 512) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn unlockSpin(self: *Runtime) void {
+        self.lock_held.store(false, .release);
+    }
+
+    fn lockState(self: *Runtime) void {
+        while (self.state_held.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn unlockState(self: *Runtime) void {
+        self.state_held.store(false, .release);
+    }
+
+    fn setActiveHandle(self: *Runtime, handle: usize) void {
+        self.lockState();
+        self.active_handle = handle;
+        self.unlockState();
+    }
+
+    /// Make this runtime's VM available on the current thread. Reentrant for
+    /// the owning thread; serializes use from different threads while allowing
+    /// distinct runtimes to execute concurrently on separate threads.
+    pub fn enter(self: *Runtime) void {
+        const tid = std.Thread.getCurrentId();
+        if (self.depth > 0) {
+            if (self.owner_thread) |owner| {
+                if (owner == tid) {
+                    self.depth += 1;
+                    return;
+                }
+            }
+        }
+        self.lockSpin();
+        self.owner_thread = tid;
+        self.depth = 1;
+        shim.jshim_vm_load(self.snapshot);
+        const handle_ptr = shim.jshim_current_vm();
+        const handle: usize = if (handle_ptr) |p| @intFromPtr(p) else 0;
+        var deliver_interrupt = false;
+        self.lockState();
+        self.active_handle = handle;
+        if (self.pending_interrupt) {
+            self.pending_interrupt = false;
+            deliver_interrupt = true;
+        }
+        self.unlockState();
+        if (deliver_interrupt and handle != 0) shim.jshim_interrupt_vm(handle_ptr);
+    }
+
+    pub fn exit(self: *Runtime) void {
+        if (self.depth == 0) return;
+        self.depth -= 1;
+        if (self.depth > 0) return;
+        self.owner_thread = null;
+        if (self.active) shim.jshim_vm_store(self.snapshot);
+        self.setActiveHandle(0);
+        self.unlockSpin();
     }
 
     fn sanitize(self: *Runtime) !void {
@@ -178,16 +279,33 @@ pub const Runtime = struct {
     }
 
     pub fn root(self: *Runtime, value: Value) void {
-        _ = self;
+        self.enter();
+        defer self.exit();
         shim.jshim_gcroot(value);
     }
 
     pub fn unroot(self: *Runtime, value: Value) void {
-        _ = self;
+        self.enter();
+        defer self.exit();
         shim.jshim_gcunroot(value);
     }
 
+    /// Interrupt this runtime's interpreter loop from any thread. If the
+    /// runtime is idle the interrupt is delivered at the next entry.
+    pub fn interrupt(self: *Runtime) void {
+        self.lockState();
+        defer self.unlockState();
+        if (self.active_handle != 0) {
+            const ptr: *anyopaque = @ptrFromInt(self.active_handle);
+            shim.jshim_interrupt_vm(ptr);
+        } else {
+            self.pending_interrupt = true;
+        }
+    }
+
     pub fn valueToOwnedString(self: *Runtime, value: Value) ![]u8 {
+        self.enter();
+        defer self.exit();
         const str_value = shim.jshim_to_string(value);
         const slice = bytes(str_value);
         return self.allocator.dupe(u8, slice);
@@ -195,6 +313,8 @@ pub const Runtime = struct {
 
     pub fn eval(self: *Runtime, source: []const u8, source_name: []const u8) EvalResult {
         const name_z = self.allocator.dupeSentinel(u8, source_name, 0) catch return .{ .err = "out of memory" };
+        self.enter();
+        defer self.exit();
         const ptr: ?[*]const u8 = if (source.len == 0) null else source.ptr;
         var out: Value = shim.jshim_nil();
         const status = shim.jshim_eval(self.env, ptr, @intCast(source.len), name_z.ptr, &out);
@@ -206,6 +326,8 @@ pub const Runtime = struct {
     }
 
     pub fn call(self: *Runtime, function: Value, args: []const Value) EvalResult {
+        self.enter();
+        defer self.exit();
         var out: Value = shim.jshim_nil();
         const argv: ?[*]const Value = if (args.len == 0) null else args.ptr;
         const status = shim.jshim_call(function, @intCast(args.len), argv, &out);
@@ -658,7 +780,7 @@ test "janet interrupt stops a running handler" {
     };
     var result: EvalResult = .{ .err = "" };
     const thread = try std.Thread.spawn(.{}, Worker.run, .{ &rt, loop_fn, &result });
-    interrupt();
+    rt.interrupt();
     thread.join();
 
     switch (result) {

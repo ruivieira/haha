@@ -64,6 +64,8 @@ const builtin_rules = [_]Rule{
     .{ .tool = "skill", .scope = null, .effect = .allow },
     .{ .tool = "todo_write", .scope = null, .effect = .allow },
     .{ .tool = "plan_write", .scope = null, .effect = .allow },
+    .{ .tool = "task_message", .scope = null, .effect = .allow },
+    .{ .tool = "task_stop", .scope = null, .effect = .allow },
 };
 
 const shell_keywords = [_][]const u8{
@@ -722,6 +724,10 @@ pub const Manager = struct {
     pub fn addSessionRule(self: *Manager, rule: Rule) void {
         self.session_mutex.lockUncancelable(self.io);
         defer self.session_mutex.unlock(self.io);
+        self.addSessionRuleLocked(rule);
+    }
+
+    fn addSessionRuleLocked(self: *Manager, rule: Rule) void {
         if (ruleExists(self.session_rules.items, rule)) return;
         const stored = Rule{
             .tool = self.allocator.dupe(u8, rule.tool) catch return,
@@ -734,6 +740,10 @@ pub const Manager = struct {
     pub fn sessionRulesSnapshot(self: *Manager, allocator: std.mem.Allocator) ![]Rule {
         self.session_mutex.lockUncancelable(self.io);
         defer self.session_mutex.unlock(self.io);
+        return self.sessionRulesSnapshotLocked(allocator);
+    }
+
+    fn sessionRulesSnapshotLocked(self: *Manager, allocator: std.mem.Allocator) ![]Rule {
         const out = try allocator.alloc(Rule, self.session_rules.items.len);
         for (self.session_rules.items, 0..) |rule, i| {
             out[i] = .{
@@ -777,6 +787,8 @@ pub const Manager = struct {
         tool: []const u8,
         scopes: []const []const u8,
     ) !SaveOutcome {
+        self.session_mutex.lockUncancelable(self.io);
+        defer self.session_mutex.unlock(self.io);
         const generalized = try generalizeScopes(allocator, tool, scopes);
         var new_rules: std.ArrayList(Rule) = .empty;
         defer new_rules.deinit(allocator);
@@ -820,11 +832,13 @@ pub const Manager = struct {
             reason = "no config directory is available, so the allow rule lasts for this session only";
         }
 
-        for (new_rules.items) |rule| self.addSessionRule(rule);
+        for (new_rules.items) |rule| self.addSessionRuleLocked(rule);
         return .{ .session_only = reason };
     }
 
     pub fn describe(self: *Manager, allocator: std.mem.Allocator) ![]const u8 {
+        self.session_mutex.lockUncancelable(self.io);
+        defer self.session_mutex.unlock(self.io);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         const header = try std.fmt.allocPrint(allocator, "permissions: default={s} yolo={s}\n", .{
@@ -845,7 +859,7 @@ pub const Manager = struct {
         try out.appendSlice(allocator, "config rules:\n");
         if (self.config_rules.items.len == 0) try out.appendSlice(allocator, "  (none)\n");
         for (self.config_rules.items) |rule| try appendRuleLine(allocator, &out, rule);
-        const session = try self.sessionRulesSnapshot(allocator);
+        const session = try self.sessionRulesSnapshotLocked(allocator);
         defer freeRules(allocator, session);
         try out.appendSlice(allocator, "session rules:\n");
         if (session.len == 0) try out.appendSlice(allocator, "  (none)\n");

@@ -11,6 +11,7 @@ const http_client = @import("http_client.zig");
 const instructions = @import("instructions.zig");
 const plan = @import("plan.zig");
 const skills = @import("skills.zig");
+const tasks = @import("tasks.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
 
@@ -233,6 +234,8 @@ pub fn main(init: std.process.Init) u8 {
         .skills = skill_service,
         .permissions = cfg.permissions,
         .yolo = cli.yolo,
+        .audience = tool.Audience.main,
+        .subagent_options = cfg.subagents,
     }) catch |err| {
         printErr(arena, out, "error: failed to initialize tool engine: {s}\n", .{@errorName(err)});
         return 1;
@@ -251,9 +254,23 @@ pub fn main(init: std.process.Init) u8 {
         return 1;
     };
 
+    const task_runtime: tasks.Runtime = .{
+        .parent_cfg = cfg,
+        .subagents = cfg.subagents,
+        .providers = cfg.providers,
+        .env = env,
+        .fs = fs,
+        .clock = clock,
+        .cwd = cwd,
+        .config_dir = global_dir,
+        .state_dir = paths.state_dir,
+        .skills = skill_service,
+        .permissions = registry.permissions,
+    };
+
     const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
-        chat_ui.run(init.gpa, io, init.environ_map, &registry, cfg, system_prompt, paths.state_dir, initial_mode) catch |err| {
+        chat_ui.run(init.gpa, io, init.environ_map, &registry, cfg, system_prompt, paths.state_dir, initial_mode, task_runtime) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -265,6 +282,8 @@ pub fn main(init: std.process.Init) u8 {
         chat.runWithOptions(arena, io, &registry, cfg, system_prompt, input, false, out, .{
             .state_dir = paths.state_dir,
             .initial_mode = initial_mode,
+            .task_runtime = task_runtime,
+            .thread_allocator = init.gpa,
         }) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;

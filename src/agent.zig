@@ -61,10 +61,96 @@ pub const Asker = struct {
     ask: ?*const fn (ctx: ?*anyopaque, req: permissions.Prompt) permissions.Answer = null,
 };
 
+/// Thread-safe controller for one agent turn: cancellation, interruption and
+/// steering messages injected into the conversation between rounds.
+pub const TurnControl = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    inbox: std.ArrayList([]u8) = .empty,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) TurnControl {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn deinit(self: *TurnControl) void {
+        for (self.inbox.items) |msg| self.allocator.free(msg);
+        self.inbox.deinit(self.allocator);
+        self.inbox = .empty;
+    }
+
+    pub fn cancel(self: *TurnControl) void {
+        self.cancelled.store(true, .release);
+        self.interrupt.store(true, .release);
+    }
+
+    fn tokenCancelled(ctx: ?*anyopaque) bool {
+        const self: *TurnControl = @ptrCast(@alignCast(ctx.?));
+        return self.isCancelled() or self.interruptRequested();
+    }
+
+    pub fn cancelToken(self: *TurnControl) tool.CancelToken {
+        return .{ .ctx = @ptrCast(self), .is_cancelled = tokenCancelled };
+    }
+
+    pub fn isCancelled(self: *const TurnControl) bool {
+        return self.cancelled.load(.acquire);
+    }
+
+    pub fn interruptRequested(self: *const TurnControl) bool {
+        return self.interrupt.load(.acquire);
+    }
+
+    pub fn takeInterrupt(self: *TurnControl) bool {
+        return self.interrupt.swap(false, .acquire);
+    }
+
+    pub fn clearInterrupt(self: *TurnControl) void {
+        self.interrupt.store(false, .release);
+    }
+
+    pub fn pushMessage(self: *TurnControl, text: []const u8, interrupt: bool) !void {
+        const copy = try self.allocator.dupe(u8, text);
+        self.mutex.lockUncancelable(self.io);
+        self.inbox.append(self.allocator, copy) catch |err| {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return err;
+        };
+        self.mutex.unlock(self.io);
+        if (interrupt) self.interrupt.store(true, .release);
+    }
+
+    pub fn hasMessages(self: *TurnControl) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inbox.items.len > 0;
+    }
+
+    /// Pop the oldest steering message, duplicating its text into `allocator`.
+    pub fn popMessage(self: *TurnControl, allocator: std.mem.Allocator) ?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len == 0) return null;
+        const owned = self.inbox.orderedRemove(0);
+        defer self.allocator.free(owned);
+        return allocator.dupe(u8, owned) catch null;
+    }
+};
+
+pub const RoundCallback = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (ctx: ?*anyopaque, messages: []const provider.Message) bool,
+};
+
 pub const EventCallback = struct {
     ctx: ?*anyopaque = null,
     call: *const fn (ctx: ?*anyopaque, ev: Event) bool,
     permission: Asker = .{},
+    control: ?*TurnControl = null,
+    round: ?RoundCallback = null,
 };
 
 pub fn describe(allocator: std.mem.Allocator, err: Error) ![]u8 {
@@ -91,7 +177,7 @@ fn wireMessages(
 ) ![]provider.Message {
     var wire: std.ArrayList(provider.Message) = .empty;
     try wire.append(allocator, .{
-        .role = "system",
+        .role = try allocator.dupe(u8, "system"),
         .content = try allocator.dupe(u8, system_prompt),
     });
     for (history) |message| {
@@ -195,6 +281,57 @@ fn compactPrefix(
     } };
 }
 
+fn drainControl(
+    allocator: std.mem.Allocator,
+    control: ?*TurnControl,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+) Result(bool) {
+    const ctl = control orelse return .{ .ok = false };
+    if (ctl.isCancelled()) return .{ .err = .Cancelled };
+    _ = ctl.takeInterrupt();
+    var changed = false;
+    while (ctl.popMessage(allocator)) |msg| {
+        const user_role = allocator.dupe(u8, "user") catch {
+            allocator.free(msg);
+            return .{ .err = oomError() };
+        };
+        history.append(allocator, .{ .role = user_role, .content = msg }) catch {
+            allocator.free(user_role);
+            allocator.free(msg);
+            return .{ .err = oomError() };
+        };
+        const added = [_]provider.Message{.{ .role = "user", .content = msg }};
+        gauge.append(&added);
+        changed = true;
+    }
+    return .{ .ok = changed };
+}
+
+fn appendSyntheticToolResult(
+    allocator: std.mem.Allocator,
+    history: *std.ArrayList(provider.Message),
+    call: provider.ToolCall,
+    text: []const u8,
+) Result(void) {
+    const tool_role = allocator.dupe(u8, "tool") catch return .{ .err = oomError() };
+    const tool_content = allocator.dupe(u8, text) catch {
+        allocator.free(tool_role);
+        return .{ .err = oomError() };
+    };
+    const tool_id = allocator.dupe(u8, call.id) catch {
+        allocator.free(tool_role);
+        allocator.free(tool_content);
+        return .{ .err = oomError() };
+    };
+    history.append(allocator, .{
+        .role = tool_role,
+        .content = tool_content,
+        .tool_call_id = tool_id,
+    }) catch return .{ .err = oomError() };
+    return .{ .ok = {} };
+}
+
 fn applyReply(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -205,8 +342,12 @@ fn applyReply(
 ) Result(StepOutcome) {
     if (reply.tool_calls.len == 0) {
         const content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+        const assistant_role = allocator.dupe(u8, "assistant") catch {
+            allocator.free(content);
+            return .{ .err = oomError() };
+        };
         history.append(allocator, .{
-            .role = "assistant",
+            .role = assistant_role,
             .content = content,
         }) catch return .{ .err = oomError() };
         return .{ .ok = .Done };
@@ -217,13 +358,27 @@ fn applyReply(
         calls[idx] = call.clone(allocator) catch return .{ .err = oomError() };
     }
     const assistant_content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+    const assistant_role = allocator.dupe(u8, "assistant") catch return .{ .err = oomError() };
     history.append(allocator, .{
-        .role = "assistant",
+        .role = assistant_role,
         .content = assistant_content,
         .tool_calls = calls,
     }) catch return .{ .err = oomError() };
 
+    var interrupted_tools = false;
     for (reply.tool_calls) |call| {
+        if (on_event.control) |ctl| {
+            if (ctl.isCancelled()) return .{ .err = .Cancelled };
+            if (interrupted_tools or ctl.interruptRequested()) {
+                interrupted_tools = true;
+                const synthetic = "Interrupted by a new message before this tool ran.";
+                switch (appendSyntheticToolResult(allocator, history, call, synthetic)) {
+                    .ok => {},
+                    .err => |e| return .{ .err = e },
+                }
+                continue;
+            }
+        }
         const info = registry.callInfo(allocator, call) catch return .{ .err = oomError() };
         const call_event = Event{ .ToolCall = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
@@ -311,6 +466,9 @@ fn applyReply(
         } else {
             outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
         }
+        if (on_event.control) |ctl| {
+            if (ctl.interruptRequested()) interrupted_tools = true;
+        }
         var pending_todo = registry.takeTodoUpdate();
         defer if (pending_todo) |*list| list.deinit();
         if (!outcome.is_error) {
@@ -331,8 +489,9 @@ fn applyReply(
 
         const tool_content = allocator.dupe(u8, outcome.text) catch return .{ .err = oomError() };
         const tool_id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() };
+        const tool_role = allocator.dupe(u8, "tool") catch return .{ .err = oomError() };
         history.append(allocator, .{
-            .role = "tool",
+            .role = tool_role,
             .content = tool_content,
             .tool_call_id = tool_id,
         }) catch return .{ .err = oomError() };
@@ -343,11 +502,18 @@ fn applyReply(
 const StreamCtx = struct {
     allocator: std.mem.Allocator,
     on_event: EventCallback,
+    control: ?*TurnControl = null,
     oom: bool = false,
     streamed: bool = false,
 
+    fn stopped(self: *const StreamCtx) bool {
+        if (self.control) |ctl| return ctl.isCancelled() or ctl.interruptRequested();
+        return false;
+    }
+
     fn call(raw: ?*anyopaque, kind: provider.StreamDelta, text: []const u8) bool {
         const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
+        if (self.stopped()) return false;
         const copy = self.allocator.dupe(u8, text) catch {
             self.oom = true;
             return false;
@@ -362,6 +528,7 @@ const StreamCtx = struct {
 
     fn onToolStart(raw: ?*anyopaque, id: []const u8, name: []const u8) bool {
         const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
+        if (self.stopped()) return false;
         const id_copy = self.allocator.dupe(u8, id) catch {
             self.oom = true;
             return false;
@@ -416,8 +583,15 @@ pub fn runTurn(
     var overflow_recoveries: u64 = 0;
     var step: u64 = 0;
     const max_steps = cfg.max_steps;
+    const previous_token = registry.cancel_token;
+    if (on_event.control) |ctl| registry.setCancelToken(ctl.cancelToken());
+    defer registry.setCancelToken(previous_token);
 
-    while (true) {
+    outer: while (true) {
+        switch (drainControl(allocator, on_event.control, &history, &local_gauge)) {
+            .ok => {},
+            .err => |e| return .{ .err = e },
+        }
         if (max_steps) |limit| {
             if (step >= limit) {
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
@@ -463,7 +637,7 @@ pub fn runTurn(
         var retries_used: u32 = 0;
         while (reply_slot == null) {
             const wire = wireMessages(allocator, history.items, system_prompt) catch return .{ .err = oomError() };
-            var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event };
+            var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event, .control = on_event.control };
             const attempt = provider.streamChatWithToolsPartsHooks(
                 allocator,
                 cfg,
@@ -476,7 +650,15 @@ pub fn runTurn(
                 .ok => |reply| reply_slot = reply,
                 .err => |err| {
                     if (stream_ctx.oom) return .{ .err = oomError() };
-                    if (isStreamStopped(err)) return .{ .err = .Cancelled };
+                    if (isStreamStopped(err)) {
+                        if (on_event.control) |ctl| {
+                            if (ctl.isCancelled()) return .{ .err = .Cancelled };
+                            if (ctl.interruptRequested() or ctl.hasMessages()) {
+                                continue :outer;
+                            }
+                        }
+                        return .{ .err = .Cancelled };
+                    }
                     if (provider.isContextOverflow(err) and overflow_recoveries < 1) {
                         const cut = compactionCut(history.items.len, carry_len);
                         if (cut > 0 and context.hasProgress(cut)) {
@@ -533,6 +715,9 @@ pub fn runTurn(
             .err => |e| return .{ .err = e },
         };
         local_gauge.append(history.items[before_len..]);
+        if (on_event.round) |round| {
+            if (!round.call(round.ctx, history.items)) return .{ .err = .Cancelled };
+        }
         switch (outcome) {
             .Done => {
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };

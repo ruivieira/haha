@@ -16,6 +16,9 @@ const permissions = @import("permissions.zig");
 const permission_ui = @import("permission_ui.zig");
 const plan = @import("plan.zig");
 const plan_ui = @import("plan_ui.zig");
+const subagent = @import("subagent.zig");
+const tasks = @import("tasks.zig");
+const task_ui = @import("task_ui.zig");
 
 // ============================================================================
 // Public types
@@ -104,7 +107,46 @@ pub const UiMsg = union(enum) {
         is_error: bool,
     },
     TodoList: struct { items: []const todo.Item },
-    PermissionRequest: struct { tool: []const u8, scopes: []const []const u8 },
+    PermissionRequest: struct {
+        tool: []const u8,
+        scopes: []const []const u8,
+        id: u64 = 0,
+        label: []const u8 = "",
+    },
+    TaskStatus: struct {
+        id: []const u8,
+        description: []const u8,
+        subagent_type: []const u8,
+        model_spec: []const u8,
+        status: tasks.TaskStatus,
+        background: bool,
+        movable: bool,
+        started_at: ?i64,
+        finished_at: ?i64,
+        duration_ns: u64,
+        stats: subagent.Stats,
+        is_error: bool,
+    },
+    TaskAgentEvent: struct {
+        task_id: []const u8,
+        description: []const u8,
+        kind: task_ui.AgentKind,
+        id: []const u8,
+        name: []const u8,
+        text: []const u8,
+        output: []const u8,
+        annotation: []const u8,
+        is_error: bool,
+    },
+    BackgroundTaskResult: struct {
+        id: []const u8,
+        description: []const u8,
+        message: []const u8,
+        is_error: bool,
+        cancelled: bool,
+        user_stopped: bool,
+        deliver: bool,
+    },
     AssistantStart,
     Notice: struct { text: []const u8 },
     Done: struct {
@@ -172,8 +214,44 @@ pub const UiMsg = union(enum) {
                 const tool_copy = try allocator.dupe(u8, m.tool);
                 errdefer allocator.free(tool_copy);
                 const scopes = try permission_ui.cloneScopes(allocator, m.scopes);
-                break :blk .{ .PermissionRequest = .{ .tool = tool_copy, .scopes = scopes } };
+                errdefer permission_ui.freeScopes(allocator, scopes);
+                const label = try allocator.dupe(u8, m.label);
+                break :blk .{ .PermissionRequest = .{ .tool = tool_copy, .scopes = scopes, .id = m.id, .label = label } };
             },
+            .TaskStatus => |m| .{ .TaskStatus = .{
+                .id = try allocator.dupe(u8, m.id),
+                .description = try allocator.dupe(u8, m.description),
+                .subagent_type = try allocator.dupe(u8, m.subagent_type),
+                .model_spec = try allocator.dupe(u8, m.model_spec),
+                .status = m.status,
+                .background = m.background,
+                .movable = m.movable,
+                .started_at = m.started_at,
+                .finished_at = m.finished_at,
+                .duration_ns = m.duration_ns,
+                .stats = m.stats,
+                .is_error = m.is_error,
+            } },
+            .TaskAgentEvent => |m| .{ .TaskAgentEvent = .{
+                .task_id = try allocator.dupe(u8, m.task_id),
+                .description = try allocator.dupe(u8, m.description),
+                .kind = m.kind,
+                .id = try allocator.dupe(u8, m.id),
+                .name = try allocator.dupe(u8, m.name),
+                .text = try allocator.dupe(u8, m.text),
+                .output = try allocator.dupe(u8, m.output),
+                .annotation = try allocator.dupe(u8, m.annotation),
+                .is_error = m.is_error,
+            } },
+            .BackgroundTaskResult => |m| .{ .BackgroundTaskResult = .{
+                .id = try allocator.dupe(u8, m.id),
+                .description = try allocator.dupe(u8, m.description),
+                .message = try allocator.dupe(u8, m.message),
+                .is_error = m.is_error,
+                .cancelled = m.cancelled,
+                .user_stopped = m.user_stopped,
+                .deliver = m.deliver,
+            } },
             .AssistantStart => .AssistantStart,
             .Notice => |m| .{ .Notice = .{ .text = try allocator.dupe(u8, m.text) } },
             .Done => |m| .{ .Done = .{
@@ -228,6 +306,27 @@ pub const UiMsg = union(enum) {
             .PermissionRequest => |m| {
                 allocator.free(m.tool);
                 permission_ui.freeScopes(allocator, m.scopes);
+                allocator.free(m.label);
+            },
+            .TaskStatus => |m| {
+                allocator.free(m.id);
+                allocator.free(m.description);
+                allocator.free(m.subagent_type);
+                allocator.free(m.model_spec);
+            },
+            .TaskAgentEvent => |m| {
+                allocator.free(m.task_id);
+                allocator.free(m.description);
+                allocator.free(m.id);
+                allocator.free(m.name);
+                allocator.free(m.text);
+                allocator.free(m.output);
+                allocator.free(m.annotation);
+            },
+            .BackgroundTaskResult => |m| {
+                allocator.free(m.id);
+                allocator.free(m.description);
+                allocator.free(m.message);
             },
             .AssistantStart => {},
             .Notice => |m| allocator.free(m.text),
@@ -238,6 +337,19 @@ pub const UiMsg = union(enum) {
             .CompactionStarted => {},
             .CompactionDone => |m| allocator.free(m.summary),
         }
+    }
+};
+
+const PendingPermission = struct {
+    id: u64,
+    tool: []const u8,
+    scopes: []const []const u8,
+    label: []const u8,
+
+    fn deinit(self: *PendingPermission, allocator: std.mem.Allocator) void {
+        allocator.free(self.tool);
+        permission_ui.freeScopes(allocator, self.scopes);
+        allocator.free(self.label);
     }
 };
 
@@ -270,7 +382,17 @@ pub const UiState = struct {
     state_dir: ?[]const u8 = null,
     line_arena: std.heap.ArenaAllocator,
     quit: bool = false,
+    quit_armed: bool = false,
     repaint: bool = false,
+    task_manager: ?*tasks.TaskManager = null,
+    task_ui: task_ui.State,
+    permission_id: u64 = 0,
+    pending_permissions: std.ArrayList(PendingPermission) = .empty,
+    pending_background: std.ArrayList([]const u8) = .empty,
+    background_inject_ctx: ?*anyopaque = null,
+    background_inject_fn: ?*const fn (ctx: ?*anyopaque, text: []const u8) bool = null,
+    send_request_ctx: ?*anyopaque = null,
+    send_request_fn: ?*const fn (ctx: ?*anyopaque, req: ChatRequest) bool = null,
 
     pub const PlanConfig = struct {
         io: ?std.Io = null,
@@ -299,6 +421,7 @@ pub const UiState = struct {
             .plan_io = cfg.io,
             .state_dir = state_dir_copy,
             .line_arena = std.heap.ArenaAllocator.init(allocator),
+            .task_ui = task_ui.State.init(allocator),
         };
         if (state.mode == .plan) {
             state.plan.allocatePath(state.plan_io, state.state_dir);
@@ -319,6 +442,14 @@ pub const UiState = struct {
         self.state_dir = null;
         if (self.permission) |*perm| perm.deinit();
         self.permission = null;
+        self.permission_id = 0;
+        for (self.pending_permissions.items) |*p| p.deinit(self.allocator);
+        self.pending_permissions.deinit(self.allocator);
+        self.pending_permissions = .empty;
+        for (self.pending_background.items) |m| self.allocator.free(m);
+        self.pending_background.deinit(self.allocator);
+        self.pending_background = .empty;
+        self.task_ui.deinit();
         self.allocator.free(self.model_spec);
         self.model_spec = "";
         self.line_arena.deinit();
@@ -341,10 +472,17 @@ pub const UiState = struct {
         defer self.allocator.free(todos_part);
         const yolo_part: []const u8 = if (yolo) "yolo · " else "";
         const plan_part: []const u8 = if (plan_mode) "plan · " else "";
-        const hint = fmtAlloc(self.allocator, "{s}{s}{s}{s}", .{
+        const task_count: u32 = if (self.task_manager) |m| m.activeCount() else 0;
+        const tasks_part = if (task_count > 0)
+            fmtAlloc(self.allocator, "{d} tasks · Ctrl+X · ", .{task_count})
+        else
+            dupeString(self.allocator, "");
+        defer self.allocator.free(tasks_part);
+        const hint = fmtAlloc(self.allocator, "{s}{s}{s}{s}{s}", .{
             yolo_part,
             plan_part,
             todos_part,
+            tasks_part,
             base,
         });
         defer self.allocator.free(hint);
@@ -358,15 +496,44 @@ pub const UiState = struct {
     }
 
     pub fn onPermissionRequest(self: *UiState, tool: []const u8, scopes: []const []const u8) void {
-        self.clearPermission();
-        const perm_prompt = permission_ui.PermissionPrompt.init(self.allocator, tool, scopes) catch @panic("out of memory");
+        self.onPermissionRequestLabelled(tool, scopes, "", 0);
+    }
+
+    pub fn onPermissionRequestLabelled(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64) void {
+        if (id == 0) {
+            // Legacy single-slot request (foreground worker): replace any
+            // current prompt instead of queueing it.
+            if (self.permission) |*perm| {
+                perm.deinit();
+                self.permission = null;
+            }
+            self.installPermission(tool, scopes, label, id);
+            return;
+        }
+        if (self.permission != null) {
+            const pending = PendingPermission{
+                .id = id,
+                .tool = dupeString(self.allocator, tool),
+                .scopes = permission_ui.cloneScopes(self.allocator, scopes) catch @panic("out of memory"),
+                .label = dupeString(self.allocator, label),
+            };
+            self.pending_permissions.append(self.allocator, pending) catch @panic("out of memory");
+            return;
+        }
+        self.installPermission(tool, scopes, label, id);
+    }
+
+    fn installPermission(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64) void {
+        const perm_prompt = permission_ui.PermissionPrompt.initWithLabel(self.allocator, tool, scopes, label) catch @panic("out of memory");
         self.permission = perm_prompt;
+        self.permission_id = id;
         self.repaint = true;
     }
 
     pub fn takePermission(self: *UiState) ?permission_ui.PermissionPrompt {
         const perm_prompt = self.permission;
         self.permission = null;
+        self.permission_id = 0;
         if (perm_prompt != null) self.repaint = true;
         return perm_prompt;
     }
@@ -375,8 +542,23 @@ pub const UiState = struct {
         if (self.permission) |*perm| {
             perm.deinit();
             self.permission = null;
+            self.permission_id = 0;
             self.repaint = true;
         }
+        if (self.pending_permissions.items.len > 0) {
+            const next = self.pending_permissions.orderedRemove(0);
+            self.installPermission(next.tool, next.scopes, next.label, next.id);
+        }
+    }
+
+    pub fn setTaskManager(self: *UiState, manager: ?*tasks.TaskManager) void {
+        self.task_manager = manager;
+        self.task_ui.setManager(manager);
+    }
+
+    pub fn hasRunningTasks(self: *const UiState) bool {
+        if (self.task_manager) |manager| return manager.activeCount() > 0;
+        return false;
     }
 
     pub fn permissionPending(self: *const UiState) bool {
@@ -998,6 +1180,46 @@ pub const UiState = struct {
         return false;
     }
 
+    fn onBackgroundTaskResult(self: *UiState, m: anytype) void {
+        if (!m.deliver) {
+            self.onNotice(m.message);
+            return;
+        }
+        if (self.background_inject_fn) |f| {
+            if (f(self.background_inject_ctx, m.message)) {
+                self.onNotice(m.message);
+                return;
+            }
+        }
+        if (!self.busy and self.send_request_fn != null) {
+            if (self.startBackgroundTurn(m.message)) return;
+        }
+        if (self.busy) {
+            const copy = dupeString(self.allocator, m.message);
+            self.pending_background.append(self.allocator, copy) catch self.allocator.free(copy);
+            return;
+        }
+        self.onNotice(m.message);
+    }
+
+    fn startBackgroundTurn(self: *UiState, text: []const u8) bool {
+        const req = self.startTurn(text);
+        if (self.send_request_fn) |f| {
+            if (f(self.send_request_ctx, req)) return true;
+        }
+        req.deinit(self.allocator);
+        self.onFailed("chat worker is not running");
+        return false;
+    }
+
+    fn promotePendingBackground(self: *UiState) void {
+        if (self.busy or self.pending_background.items.len == 0) return;
+        if (self.send_request_fn == null) return;
+        const msg = self.pending_background.orderedRemove(0);
+        defer self.allocator.free(msg);
+        _ = self.startBackgroundTurn(msg);
+    }
+
     pub fn onMsg(self: *UiState, msg: UiMsg) tui.Action {
         switch (msg) {
             .ThinkingDelta => |m| self.onThinkingDelta(m.text),
@@ -1006,7 +1228,34 @@ pub const UiState = struct {
             .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
             .TodoList => |m| self.onTodoList(m.items),
-            .PermissionRequest => |m| self.onPermissionRequest(m.tool, m.scopes),
+            .PermissionRequest => |m| self.onPermissionRequestLabelled(m.tool, m.scopes, m.label, m.id),
+            .TaskStatus => |m| {
+                const info = tasks.TaskInfo{
+                    .id = m.id,
+                    .description = m.description,
+                    .subagent_type = m.subagent_type,
+                    .model_spec = m.model_spec,
+                    .status = m.status,
+                    .background = m.background,
+                    .movable = m.movable,
+                    .stats = m.stats,
+                    .created_at = 0,
+                    .started_at = m.started_at,
+                    .finished_at = m.finished_at,
+                    .duration_ns = m.duration_ns,
+                    .result_text = null,
+                    .is_error = m.is_error,
+                    .saved = false,
+                };
+                self.task_ui.updateStatus(info);
+                self.refreshHint();
+                self.repaint = true;
+            },
+            .TaskAgentEvent => |m| {
+                self.task_ui.onAgentEvent(m.task_id, m.description, m.kind, m.id, m.name, m.text, m.output, m.annotation, m.is_error);
+                self.repaint = true;
+            },
+            .BackgroundTaskResult => |m| self.onBackgroundTaskResult(m),
             .AssistantStart => self.onAssistantStart(),
             .Notice => |m| self.onNotice(m.text),
             .Done => |m| self.onDone(m.messages, m.usage, m.gauge),
@@ -1016,6 +1265,7 @@ pub const UiState = struct {
             .CompactionStarted => |m| self.onCompactionStarted(m.before_tokens, m.context_window),
             .CompactionDone => |m| self.onCompactionDone(m.before_tokens, m.after_tokens, m.context_window, m.summary),
         }
+        if (!self.busy) self.promotePendingBackground();
         return .Redraw;
     }
 };
@@ -1670,11 +1920,17 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
         start + @as(u64, view_h)
     else
         total;
-    var i = start;
-    while (i < end) : (i += 1) {
-        segs.clearRetainingCapacity();
-        const row: u16 = @intCast(i - start);
-        drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
+    if (s.task_ui.tab_id) |task_id| {
+        task_ui.drawTaskTab(&s.task_ui, transcript, th, task_id);
+    } else if (s.task_ui.picker_open) {
+        task_ui.drawPicker(&s.task_ui, transcript, th, @intCast(now / 1_000_000_000));
+    } else {
+        var i = start;
+        while (i < end) : (i += 1) {
+            segs.clearRetainingCapacity();
+            const row: u16 = @intCast(i - start);
+            drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
+        }
     }
     if (form_h > 0) plan_ui.draw(&s.plan_form, win, th, view_h, form_h);
     if (todo_h > 0) todo_ui.draw(s.todos.items, win, th, view_h + form_h, todo_h);
@@ -3531,4 +3787,63 @@ test "ui plan entry renders with plan label and plan form layout sits above todo
         app.resize(size.cols, size.rows);
         try app.drawWith(&s, draw);
     }
+}
+
+test "ui background task result starts a turn when idle and injects when busy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    const Sender = struct {
+        fn send(ctx: ?*anyopaque, req: ChatRequest) bool {
+            const allocator: *const std.mem.Allocator = @ptrCast(@alignCast(ctx.?));
+            req.deinit(allocator.*);
+            return true;
+        }
+    };
+    var alloc_holder = a;
+    s.send_request_ctx = @ptrCast(&alloc_holder);
+    s.send_request_fn = Sender.send;
+    _ = s.onMsg(.{ .BackgroundTaskResult = .{
+        .id = "t-1",
+        .description = "bg",
+        .message = "Background task t-1 (bg) finished:\nanswer",
+        .is_error = false,
+        .cancelled = false,
+        .user_stopped = false,
+        .deliver = true,
+    } });
+    try std.testing.expect(s.busy);
+    try std.testing.expect(s.entries.items.len >= 2);
+    try std.testing.expectEqualStrings("Background task t-1 (bg) finished:\nanswer", s.entries.items[0].text);
+    // While busy, a second result is queued for the next turn.
+    _ = s.onMsg(.{ .BackgroundTaskResult = .{
+        .id = "t-2",
+        .description = "bg2",
+        .message = "Background task t-2 (bg2) finished:\nsecond",
+        .is_error = false,
+        .cancelled = false,
+        .user_stopped = false,
+        .deliver = true,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), s.pending_background.items.len);
+    // An inject callback delivers into the active turn instead of queueing.
+    const Inject = struct {
+        fn inject(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    s.background_inject_ctx = null;
+    s.background_inject_fn = Inject.inject;
+    _ = s.onMsg(.{ .BackgroundTaskResult = .{
+        .id = "t-3",
+        .description = "bg3",
+        .message = "Background task t-3 (bg3) finished:\ninjected",
+        .is_error = false,
+        .cancelled = false,
+        .user_stopped = false,
+        .deliver = true,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), s.pending_background.items.len);
 }

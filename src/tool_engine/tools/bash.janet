@@ -21,15 +21,18 @@
         (let [msg (string (get res :spawn-error))]
           {:text msg :output msg :annotation "" :is-error true})
         (let [timed-out (get res :timed-out)
+              cancelled (get res :cancelled)
               signal (get res :signal)
               status (get res :status)
               raw (or (get res :output) "")
               annotation (cond
+                           cancelled "Cancelled"
                            timed-out "Timed out"
                            (not (nil? signal)) (string "Terminated by signal " signal)
                            (not (nil? status)) (string "Exit code: " status)
                            "Unknown exit status")
-              is-error (not (and (not timed-out)
+              is-error (not (and (not cancelled)
+                                 (not timed-out)
                                  (nil? signal)
                                  (not (nil? status))
                                  (= status 0)))

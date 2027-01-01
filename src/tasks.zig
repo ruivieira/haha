@@ -1,0 +1,2025 @@
+//! Per-chat sub-agent task manager: task lifecycle, concurrency semaphore,
+//! checkpoints/resume, permission broker hooks, and background result sinks.
+
+const std = @import("std");
+const agent = @import("agent.zig");
+const checkpoint = @import("checkpoint.zig");
+const config = @import("config.zig");
+const http_client = @import("http_client.zig");
+const permissions = @import("permissions.zig");
+const provider = @import("provider.zig");
+const schema = @import("schema.zig");
+const skills = @import("skills.zig");
+const subagent = @import("subagent.zig");
+const test_support = @import("test_support.zig");
+const tool = @import("tool.zig");
+
+pub const OWNER: []const u8 = "main";
+
+pub const TaskStatus = enum { queued, running, done, @"error", cancelled, saved };
+
+pub fn statusIcon(status: TaskStatus) []const u8 {
+    return switch (status) {
+        .queued => "…",
+        .running => "⠋",
+        .done => "●",
+        .@"error" => "✗",
+        .cancelled => "■",
+        .saved => "□",
+    };
+}
+
+pub const Runtime = struct {
+    parent_cfg: config.ResolvedConfig,
+    subagents: config.SubagentConfig,
+    providers: []const config.ProviderEntry,
+    env: test_support.Env,
+    fs: test_support.Fs,
+    clock: test_support.Clock,
+    cwd: []const u8,
+    config_dir: ?[]const u8,
+    state_dir: []const u8,
+    skills: ?*skills.Service,
+    permissions: *permissions.Manager,
+};
+
+pub const StatusUpdate = struct {
+    id: []const u8,
+    description: []const u8,
+    subagent_type: []const u8,
+    model_spec: []const u8,
+    status: TaskStatus,
+    background: bool,
+    started_at: ?i64,
+    finished_at: ?i64,
+    duration_ns: u64,
+    stats: subagent.Stats,
+    is_error: bool,
+};
+
+pub const Completion = struct {
+    id: []const u8,
+    description: []const u8,
+    kind: subagent.Kind,
+    model_spec: []const u8,
+    status: TaskStatus,
+    background: bool,
+    user_stopped: bool,
+    is_error: bool,
+    text: []const u8,
+    output: []const u8,
+    annotation: []const u8,
+    stats: subagent.Stats,
+};
+
+pub const Sink = struct {
+    ctx: ?*anyopaque = null,
+    on_event: ?*const fn (ctx: ?*anyopaque, id: []const u8, ev: agent.Event) void = null,
+    on_status: ?*const fn (ctx: ?*anyopaque, update: StatusUpdate) void = null,
+    on_result: ?*const fn (ctx: ?*anyopaque, completion: Completion) void = null,
+    ask: ?*const fn (ctx: ?*anyopaque, id: []const u8, description: []const u8, req: permissions.Prompt) permissions.Answer = null,
+    cancel_ask: ?*const fn (ctx: ?*anyopaque, id: []const u8) void = null,
+};
+
+pub const TaskInfo = struct {
+    id: []const u8,
+    description: []const u8,
+    subagent_type: []const u8,
+    model_spec: []const u8,
+    status: TaskStatus,
+    background: bool,
+    movable: bool,
+    stats: subagent.Stats,
+    created_at: i64,
+    started_at: ?i64,
+    finished_at: ?i64,
+    duration_ns: u64,
+    result_text: ?[]const u8,
+    is_error: bool,
+    saved: bool,
+
+    pub fn clone(self: TaskInfo, allocator: std.mem.Allocator) !TaskInfo {
+        return .{
+            .id = try allocator.dupe(u8, self.id),
+            .description = try allocator.dupe(u8, self.description),
+            .subagent_type = try allocator.dupe(u8, self.subagent_type),
+            .model_spec = try allocator.dupe(u8, self.model_spec),
+            .status = self.status,
+            .background = self.background,
+            .movable = self.movable,
+            .stats = self.stats,
+            .created_at = self.created_at,
+            .started_at = self.started_at,
+            .finished_at = self.finished_at,
+            .duration_ns = self.duration_ns,
+            .result_text = if (self.result_text) |t| try allocator.dupe(u8, t) else null,
+            .is_error = self.is_error,
+            .saved = self.saved,
+        };
+    }
+};
+
+pub fn freeInfos(allocator: std.mem.Allocator, infos: []const TaskInfo) void {
+    for (infos) |info| {
+        allocator.free(info.id);
+        allocator.free(info.description);
+        allocator.free(info.subagent_type);
+        allocator.free(info.model_spec);
+        if (info.result_text) |t| allocator.free(t);
+    }
+    allocator.free(infos);
+}
+
+const Task = struct {
+    manager: *TaskManager,
+    input_arena: std.heap.ArenaAllocator,
+    id: []const u8,
+    description: []const u8,
+    prompt: []const u8,
+    kind: subagent.Kind,
+    model_spec: []const u8,
+    model_cfg: config.ResolvedConfig,
+    output_schema_json: ?[]const u8 = null,
+    checkpoint_path: ?[]const u8 = null,
+    background: bool = false,
+    detached: bool = false,
+    is_resume: bool = false,
+    initial_history: []provider.Message = &.{},
+    initial_capture_json: ?[]const u8 = null,
+    initial_stats: subagent.Stats = .{},
+    created_at: i64 = 0,
+    started_at: ?i64 = null,
+    finished_at: ?i64 = null,
+    duration_ns: u64 = 0,
+    status: TaskStatus = .queued,
+    completed: bool = false,
+    slot_held: bool = false,
+    stop_requested: bool = false,
+    cancelled: bool = false,
+    is_error: bool = false,
+    stats: subagent.Stats = .{},
+    result_text: ?[]const u8 = null,
+    result_output: ?[]const u8 = null,
+    annotation: ?[]const u8 = null,
+    control: agent.TurnControl,
+    thread: ?std.Thread = null,
+};
+
+pub const TaskManager = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    rt: Runtime,
+    chat_id: []const u8,
+    sink: Sink,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    tasks: std.ArrayList(*Task) = .empty,
+    resume_claims: std.StringHashMap(void),
+    next_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    running_count: u32 = 0,
+    shutdown_flag: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, rt: Runtime, chat_id: []const u8, sink: Sink) !*TaskManager {
+        const self = try allocator.create(TaskManager);
+        errdefer allocator.destroy(self);
+        const chat_copy = try allocator.dupe(u8, chat_id);
+        errdefer allocator.free(chat_copy);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .rt = rt,
+            .chat_id = chat_copy,
+            .sink = sink,
+            .resume_claims = std.StringHashMap(void).init(allocator),
+        };
+        self.cleanupExpired();
+        return self;
+    }
+
+    pub fn deinit(self: *TaskManager) void {
+        self.shutdown();
+        self.mutex.lockUncancelable(self.io);
+        const tasks = self.tasks.toOwnedSlice(self.allocator) catch &.{};
+        self.mutex.unlock(self.io);
+        for (tasks) |task| self.destroyTask(task);
+        self.allocator.free(tasks);
+        self.tasks.deinit(self.allocator);
+        var it = self.resume_claims.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.resume_claims.deinit();
+        self.allocator.free(self.chat_id);
+        self.allocator.destroy(self);
+    }
+
+    pub fn bridge(self: *TaskManager) tool.SubagentBridge {
+        return .{
+            .ctx = @ptrCast(self),
+            .run_fn = runBridge,
+            .message_fn = messageBridge,
+            .stop_fn = stopBridge,
+        };
+    }
+
+    fn runBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+        const self: *TaskManager = @ptrCast(@alignCast(ctx.?));
+        return self.handleRun(allocator, request_json);
+    }
+
+    fn messageBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+        const self: *TaskManager = @ptrCast(@alignCast(ctx.?));
+        return self.handleMessage(allocator, request_json);
+    }
+
+    fn stopBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, task_id: []const u8) tool.SubagentReply {
+        const self: *TaskManager = @ptrCast(@alignCast(ctx.?));
+        return self.handleStop(allocator, task_id);
+    }
+
+    fn now(self: *TaskManager) i64 {
+        return self.rt.clock.nowSeconds();
+    }
+
+    fn subagentContext(self: *TaskManager) subagent.Context {
+        return .{
+            .io = self.io,
+            .parent_cfg = self.rt.parent_cfg,
+            .subagents = self.rt.subagents,
+            .providers = self.rt.providers,
+            .env = self.rt.env,
+            .fs = self.rt.fs,
+            .clock = self.rt.clock,
+            .cwd = self.rt.cwd,
+            .config_dir = self.rt.config_dir,
+            .state_dir = self.rt.state_dir,
+            .skills = self.rt.skills,
+            .permissions = self.rt.permissions,
+        };
+    }
+
+    fn completeTask(self: *TaskManager, task: *Task, outcome: ?*const subagent.Outcome, slot_acquired: bool) void {
+        completeTaskImpl(self, task, outcome, slot_acquired);
+    }
+
+    fn emitStatus(self: *TaskManager, update: StatusUpdate) void {
+        if (self.sink.on_status) |f| f(self.sink.ctx, update);
+    }
+
+    fn emitEvent(self: *TaskManager, task: *Task, ev: agent.Event) void {
+        if (self.sink.on_event) |f| f(self.sink.ctx, task.id, ev);
+    }
+
+    fn acquireSlot(self: *TaskManager, control: *agent.TurnControl) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.running_count >= self.rt.subagents.max_concurrent) {
+            if (self.shutdown_flag or control.isCancelled()) return false;
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.shutdown_flag or control.isCancelled()) return false;
+        self.running_count += 1;
+        return true;
+    }
+
+    fn releaseSlotLocked(self: *TaskManager) void {
+        if (self.running_count > 0) self.running_count -= 1;
+        self.cond.broadcast(self.io);
+    }
+
+    fn emitCurrentStatus(self: *TaskManager, task: *Task) void {
+        self.mutex.lockUncancelable(self.io);
+        const update = StatusUpdate{
+            .id = task.id,
+            .description = task.description,
+            .subagent_type = @tagName(task.kind),
+            .model_spec = task.model_spec,
+            .status = task.status,
+            .background = task.background,
+            .started_at = task.started_at,
+            .finished_at = task.finished_at,
+            .duration_ns = task.duration_ns,
+            .stats = task.stats,
+            .is_error = task.is_error,
+        };
+        self.mutex.unlock(self.io);
+        self.emitStatus(update);
+    }
+
+    fn destroyTask(self: *TaskManager, task: *Task) void {
+        if (task.thread) |t| t.join();
+        if (task.result_text) |v| self.allocator.free(v);
+        if (task.result_output) |v| self.allocator.free(v);
+        if (task.annotation) |v| self.allocator.free(v);
+        task.control.deinit();
+        task.input_arena.deinit();
+        self.allocator.destroy(task);
+    }
+
+    pub fn shutdown(self: *TaskManager) void {
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown_flag and self.tasks.items.len == 0) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        self.shutdown_flag = true;
+        const snap = self.allocator.dupe(*Task, self.tasks.items) catch &.{};
+        for (snap) |task| {
+            if (!task.completed) {
+                task.stop_requested = true;
+                task.control.cancel();
+                if (self.sink.cancel_ask) |f| f(self.sink.ctx, task.id);
+            }
+        }
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        self.allocator.free(snap);
+        self.mutex.lockUncancelable(self.io);
+        var threads: ?[]?std.Thread = null;
+        if (self.tasks.items.len > 0) {
+            threads = self.allocator.alloc(?std.Thread, self.tasks.items.len) catch null;
+            if (threads) |ts| {
+                for (self.tasks.items, 0..) |task, i| ts[i] = task.thread;
+            }
+        }
+        self.mutex.unlock(self.io);
+        if (threads) |ts| {
+            for (ts) |maybe_thread| {
+                if (maybe_thread) |t| t.join();
+            }
+            self.allocator.free(ts);
+        }
+        self.mutex.lockUncancelable(self.io);
+        for (self.tasks.items) |task| task.thread = null;
+        self.mutex.unlock(self.io);
+    }
+
+    // ------------------------------------------------------------------
+    // Host API: run / message / stop
+    // ------------------------------------------------------------------
+
+    pub fn handleRun(self: *TaskManager, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_json, .{}) catch |err| {
+            return replyErr(allocator, "invalid subagent request: {s}", .{@errorName(err)});
+        };
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return replyErr(allocator, "invalid subagent request: expected an object", .{}),
+        };
+        const resume_value = fieldString(root, "resume");
+        if (resume_value) |rid| {
+            return self.handleResume(allocator, root, rid);
+        }
+        return self.spawnNew(allocator, root);
+    }
+
+    fn destroyUnstarted(self: *TaskManager, task: *Task) void {
+        task.control.deinit();
+        task.input_arena.deinit();
+        self.allocator.destroy(task);
+    }
+
+    fn spawnNew(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap) tool.SubagentReply {
+        const description_raw = fieldString(root, "description") orelse "";
+        const prompt_raw = fieldString(root, "prompt") orelse "";
+        if (std.mem.trim(u8, description_raw, " \t\r\n").len == 0) return replyErr(allocator, "invalid arguments for task: 'description' is required for a new task", .{});
+        if (std.mem.trim(u8, prompt_raw, " \t\r\n").len == 0) return replyErr(allocator, "invalid arguments for task: 'prompt' is required for a new task", .{});
+        const background = fieldBool(root, "background") orelse false;
+        if (background and !self.rt.subagents.allow_background) {
+            return replyErr(allocator, "invalid arguments for task: background tasks are disabled by the subagents configuration", .{});
+        }
+        const kind_raw = fieldString(root, "subagent_type") orelse "research";
+        const kind = subagent.Kind.parse(kind_raw) orelse return replyErr(allocator, "invalid arguments for task: subagent_type must be 'research' or 'general'", .{});
+        const requested_model = fieldString(root, "model");
+        const requested_tier = fieldString(root, "model_tier");
+        if (requested_model != null and !self.rt.subagents.allow_model) {
+            return replyErr(allocator, "invalid arguments for task: exact model selection is disabled by the subagents configuration", .{});
+        }
+        if (requested_tier != null and !self.rt.subagents.allow_model_tier) {
+            return replyErr(allocator, "invalid arguments for task: model_tier selection is disabled by the subagents configuration", .{});
+        }
+
+        const task = self.allocator.create(Task) catch return replyErr(allocator, "out of memory", .{});
+        task.* = .{
+            .manager = self,
+            .input_arena = std.heap.ArenaAllocator.init(self.allocator),
+            .id = "",
+            .description = "",
+            .prompt = "",
+            .kind = kind,
+            .model_spec = "",
+            .model_cfg = undefined,
+            .control = agent.TurnControl.init(self.allocator, self.io),
+            .background = background,
+            .created_at = self.now(),
+        };
+        var owned = true;
+        defer if (owned) self.destroyUnstarted(task);
+        const input = task.input_arena.allocator();
+
+        const spec = switch (config.resolveTier(input, self.rt.providers, self.rt.parent_cfg.model_spec, self.rt.subagents, requested_tier, requested_model)) {
+            .ok => |v| v,
+            .err => |e| return replyErr(allocator, "{s}", .{e}),
+        };
+        const model_cfg = switch (config.resolveModel(input, self.rt.providers, self.rt.env, self.rt.fs, self.rt.state_dir, spec)) {
+            .ok => |v| v,
+            .err => |e| return replyErr(allocator, "{s}", .{e}),
+        };
+
+        var output_schema_json: ?[]const u8 = null;
+        if (root.get("output_schema")) |schema_val| {
+            if (schema_val == .null) {} else if (schema_val != .object) {
+                return replyErr(allocator, "invalid arguments for task: output_schema must be a JSON Schema object", .{});
+            } else {
+                const root_type = schema_val.object.get("type");
+                if (root_type == null or root_type.? != .string or !std.mem.eql(u8, root_type.?.string, "object")) {
+                    return replyErr(allocator, "invalid arguments for task: output_schema root must have type \"object\"", .{});
+                }
+                const schema_text = std.json.Stringify.valueAlloc(input, schema_val, .{}) catch return replyErr(allocator, "out of memory", .{});
+                switch (schema.compile(input, schema_text)) {
+                    .ok => {},
+                    .schema => |reason| return replyErr(allocator, "invalid output_schema: {s}", .{reason}),
+                    .invalid => return replyErr(allocator, "invalid output_schema", .{}),
+                }
+                output_schema_json = schema_text;
+            }
+        }
+
+        task.description = input.dupe(u8, description_raw) catch return replyErr(allocator, "out of memory", .{});
+        task.prompt = input.dupe(u8, prompt_raw) catch return replyErr(allocator, "out of memory", .{});
+        task.model_cfg = model_cfg;
+        task.model_cfg.model_spec = input.dupe(u8, model_cfg.model_spec) catch return replyErr(allocator, "out of memory", .{});
+        task.model_spec = task.model_cfg.model_spec;
+        task.output_schema_json = output_schema_json;
+        task.id = self.generateId(input) catch return replyErr(allocator, "out of memory", .{});
+        task.checkpoint_path = checkpoint.recordPath(input, self.rt.state_dir, self.chat_id, task.id) catch return replyErr(allocator, "out of memory", .{});
+
+        owned = false;
+        return self.startTask(allocator, task, false);
+    }
+
+    fn handleResume(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap, raw_id: []const u8) tool.SubagentReply {
+        if (std.mem.trim(u8, raw_id, " \t\r\n").len == 0) {
+            return replyErr(allocator, "invalid arguments for task: 'resume' must be a non-empty task id", .{});
+        }
+        if (fieldString(root, "model") != null or fieldString(root, "model_tier") != null or fieldString(root, "subagent_type") != null or root.get("output_schema") != null) {
+            return replyErr(allocator, "invalid arguments for task: with 'resume', only resume, prompt, description and background are allowed", .{});
+        }
+        const background = fieldBool(root, "background") orelse false;
+        if (background and !self.rt.subagents.allow_background) {
+            return replyErr(allocator, "invalid arguments for task: background tasks are disabled by the subagents configuration", .{});
+        }
+        const task = self.allocator.create(Task) catch return replyErr(allocator, "out of memory", .{});
+        task.* = .{
+            .manager = self,
+            .input_arena = std.heap.ArenaAllocator.init(self.allocator),
+            .id = "",
+            .description = "",
+            .prompt = "",
+            .kind = .research,
+            .model_spec = "",
+            .model_cfg = undefined,
+            .control = agent.TurnControl.init(self.allocator, self.io),
+            .background = background,
+            .is_resume = true,
+        };
+        var owned = true;
+        defer if (owned) self.destroyUnstarted(task);
+        const in = task.input_arena.allocator();
+        const id_trim = std.mem.trim(u8, raw_id, " \t\r\n");
+        const path = checkpoint.recordPath(in, self.rt.state_dir, self.chat_id, id_trim) catch return replyErr(allocator, "out of memory", .{});
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.isRunningLocked(id_trim)) return replyErr(allocator, "task '{s}' is still running", .{id_trim});
+            if (self.resume_claims.contains(id_trim)) return replyErr(allocator, "task '{s}' is already being resumed", .{id_trim});
+        }
+        const record = (checkpoint.load(in, self.io, path) catch |err| {
+            return replyErr(allocator, "failed to load checkpoint for task '{s}': {s}", .{ id_trim, @errorName(err) });
+        }) orelse return replyErr(allocator, "unknown task '{s}' (no saved checkpoint)", .{id_trim});
+        if (!std.mem.eql(u8, record.owner, OWNER)) {
+            return replyErr(allocator, "task '{s}' belongs to another owner", .{id_trim});
+        }
+        const model_cfg = switch (config.resolveModel(in, self.rt.providers, self.rt.env, self.rt.fs, self.rt.state_dir, record.model_spec)) {
+            .ok => |c| c,
+            .err => |e| return replyErr(allocator, "{s}", .{e}),
+        };
+        task.id = in.dupe(u8, id_trim) catch return replyErr(allocator, "out of memory", .{});
+        task.description = if (fieldString(root, "description")) |d| (if (std.mem.trim(u8, d, " \t\r\n").len > 0) in.dupe(u8, d) catch return replyErr(allocator, "out of memory", .{}) else record.description) else record.description;
+        task.prompt = if (fieldString(root, "prompt")) |p| in.dupe(u8, p) catch return replyErr(allocator, "out of memory", .{}) else "";
+        task.kind = subagent.Kind.parse(record.subagent_type) orelse .research;
+        task.model_cfg = model_cfg;
+        task.model_spec = record.model_spec;
+        task.output_schema_json = record.output_schema_json;
+        task.initial_capture_json = record.structured_value_json;
+        task.initial_history = record.history;
+        task.initial_stats = .{ .turns = record.turns, .tool_calls = record.tool_calls, .failed_tool_calls = record.failed_tool_calls };
+        task.checkpoint_path = path;
+        task.created_at = record.created_at;
+
+        var old_task: ?*Task = null;
+        {
+            self.mutex.lockUncancelable(self.io);
+            var i: usize = 0;
+            while (i < self.tasks.items.len) {
+                if (std.mem.eql(u8, self.tasks.items[i].id, id_trim)) {
+                    if (!self.tasks.items[i].completed) {
+                        self.mutex.unlock(self.io);
+                        return replyErr(allocator, "task '{s}' is still running", .{id_trim});
+                    }
+                    old_task = self.tasks.orderedRemove(i);
+                    continue;
+                }
+                i += 1;
+            }
+            self.mutex.unlock(self.io);
+        }
+        if (old_task) |old| self.destroyTask(old);
+        owned = false;
+        return self.startTask(allocator, task, true);
+    }
+
+    fn isRunningLocked(self: *TaskManager, id: []const u8) bool {
+        for (self.tasks.items) |t| {
+            if (std.mem.eql(u8, t.id, id) and !t.completed) return true;
+        }
+        return false;
+    }
+
+    fn generateId(self: *TaskManager, allocator: std.mem.Allocator) ![]const u8 {
+        while (true) {
+            const n = self.next_id.fetchAdd(1, .monotonic) + 1;
+            const ts: u64 = @intCast(@max(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, 1_000_000), 0));
+            const id = try std.fmt.allocPrint(allocator, "t-{x}{x}", .{ ts, n });
+            var exists = false;
+            self.mutex.lockUncancelable(self.io);
+            for (self.tasks.items) |t| {
+                if (std.mem.eql(u8, t.id, id)) {
+                    exists = true;
+                    break;
+                }
+            }
+            self.mutex.unlock(self.io);
+            if (!exists) return id;
+        }
+    }
+
+    fn startTask(self: *TaskManager, allocator: std.mem.Allocator, task: *Task, resuming: bool) tool.SubagentReply {
+        // Insert under the lock and check claims.
+        var old_removed: ?*Task = null;
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown_flag) {
+            self.mutex.unlock(self.io);
+            self.destroyUnstarted(task);
+            return replyErr(allocator, "subagent manager is shutting down", .{});
+        }
+        if (resuming) {
+            if (self.resume_claims.contains(task.id)) {
+                self.mutex.unlock(self.io);
+                self.destroyUnstarted(task);
+                return replyErr(allocator, "task '{s}' is already being resumed", .{task.id});
+            }
+            const claim_key = self.allocator.dupe(u8, task.id) catch {
+                self.mutex.unlock(self.io);
+                self.destroyUnstarted(task);
+                return replyErr(allocator, "out of memory", .{});
+            };
+            self.resume_claims.put(claim_key, {}) catch {
+                self.allocator.free(claim_key);
+                self.mutex.unlock(self.io);
+                self.destroyUnstarted(task);
+                return replyErr(allocator, "out of memory", .{});
+            };
+        }
+        _ = &old_removed;
+        self.tasks.append(self.allocator, task) catch {
+            self.mutex.unlock(self.io);
+            self.destroyUnstarted(task);
+            return replyErr(allocator, "out of memory", .{});
+        };
+        self.mutex.unlock(self.io);
+
+        self.emitStatus(.{
+            .id = task.id,
+            .description = task.description,
+            .subagent_type = @tagName(task.kind),
+            .model_spec = task.model_spec,
+            .status = .queued,
+            .background = task.background,
+            .started_at = null,
+            .finished_at = null,
+            .duration_ns = 0,
+            .stats = task.initial_stats,
+            .is_error = false,
+        });
+
+        if (task.background) {
+            self.mutex.lockUncancelable(self.io);
+            const spawn_res = std.Thread.spawn(.{}, taskThreadMain, .{task});
+            if (spawn_res) |thread| {
+                task.thread = thread;
+                self.mutex.unlock(self.io);
+            } else |_| {
+                task.completed = true;
+                task.status = .@"error";
+                task.is_error = true;
+                task.finished_at = self.now();
+                task.result_text = self.allocator.dupe(u8, "failed to spawn task thread") catch null;
+                task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
+                if (resuming) self.releaseClaimLocked(task.id);
+                self.cond.broadcast(self.io);
+                self.mutex.unlock(self.io);
+                self.emitCurrentStatus(task);
+                return replyErr(allocator, "failed to spawn task thread", .{});
+            }
+            const receipt = self.receiptReply(allocator, task, "Started background task");
+            return receipt;
+        }
+
+        // Foreground: acquire a slot before the task is movable.
+        if (!self.acquireSlot(&task.control)) {
+            self.finishBeforeStart(task, resuming);
+            return replyErr(allocator, "subagent was cancelled before start", .{});
+        }
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown_flag or task.control.isCancelled()) {
+            self.releaseSlotLocked();
+            self.mutex.unlock(self.io);
+            self.finishBeforeStart(task, resuming);
+            return replyErr(allocator, "subagent was cancelled before start", .{});
+        }
+        task.slot_held = true;
+        task.status = .running;
+        task.started_at = self.now();
+        const spawn_res = std.Thread.spawn(.{}, taskThreadMain, .{task});
+        if (spawn_res) |thread| {
+            task.thread = thread;
+            self.mutex.unlock(self.io);
+        } else |_| {
+            task.completed = true;
+            task.status = .@"error";
+            task.is_error = true;
+            task.finished_at = self.now();
+            task.result_text = self.allocator.dupe(u8, "failed to spawn task thread") catch null;
+            task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
+            self.releaseSlotLocked();
+            if (resuming) self.releaseClaimLocked(task.id);
+            self.cond.broadcast(self.io);
+            self.mutex.unlock(self.io);
+            self.emitCurrentStatus(task);
+            return replyErr(allocator, "failed to spawn task thread", .{});
+        }
+        self.emitStatus(.{
+            .id = task.id,
+            .description = task.description,
+            .subagent_type = @tagName(task.kind),
+            .model_spec = task.model_spec,
+            .status = .running,
+            .background = task.background,
+            .started_at = task.started_at,
+            .finished_at = null,
+            .duration_ns = 0,
+            .stats = task.initial_stats,
+            .is_error = false,
+        });
+
+        self.mutex.lockUncancelable(self.io);
+        while (!task.completed and !task.detached and !self.shutdown_flag) {
+            self.cond.waitUncancelable(self.io, &self.mutex);
+        }
+        if (task.detached) {
+            self.mutex.unlock(self.io);
+            return self.receiptReply(allocator, task, "Moved task to background");
+        }
+        if (task.completed) {
+            const text = task.result_text orelse "";
+            const output = task.result_output orelse text;
+            const annotation = task.annotation orelse "";
+            const is_error = task.is_error;
+            const id_copy = allocator.dupe(u8, task.id) catch "";
+            const text_copy = allocator.dupe(u8, text) catch "";
+            const output_copy = allocator.dupe(u8, output) catch "";
+            const annotation_copy = allocator.dupe(u8, annotation) catch "";
+            self.mutex.unlock(self.io);
+            return replyOk(allocator, &.{
+                .{ .key = "text", .value = .{ .string = text_copy } },
+                .{ .key = "output", .value = .{ .string = output_copy } },
+                .{ .key = "annotation", .value = .{ .string = annotation_copy } },
+                .{ .key = "is-error", .value = .{ .bool = is_error } },
+                .{ .key = "task-id", .value = .{ .string = id_copy } },
+                .{ .key = "background", .value = .{ .bool = false } },
+            });
+        }
+        // Shutdown while waiting.
+        self.mutex.unlock(self.io);
+        return replyErr(allocator, "subagent manager is shutting down", .{});
+    }
+
+    fn releaseClaimLocked(self: *TaskManager, id: []const u8) void {
+        if (self.resume_claims.fetchRemove(id)) |kv| self.allocator.free(kv.key);
+    }
+
+    fn finishBeforeStart(self: *TaskManager, task: *Task, resuming: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        task.completed = true;
+        task.status = .cancelled;
+        task.cancelled = true;
+        task.is_error = true;
+        task.finished_at = self.now();
+        task.result_text = self.allocator.dupe(u8, "subagent cancelled before start") catch null;
+        task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
+        task.annotation = self.allocator.dupe(u8, "0 turns · 0 tool calls") catch null;
+        if (resuming) self.releaseClaimLocked(task.id);
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        self.emitCurrentStatus(task);
+    }
+
+    fn receiptReply(self: *TaskManager, allocator: std.mem.Allocator, task: *Task, verb: []const u8) tool.SubagentReply {
+        _ = self;
+        const text = std.fmt.allocPrint(
+            allocator,
+            "{s} {s} ({s}). Message it with task_message while it runs.",
+            .{ verb, task.id, task.description },
+        ) catch return replyErr(allocator, "out of memory", .{});
+        const id_copy = allocator.dupe(u8, task.id) catch "";
+        return replyOk(allocator, &.{
+            .{ .key = "text", .value = .{ .string = text } },
+            .{ .key = "output", .value = .{ .string = text } },
+            .{ .key = "annotation", .value = .{ .string = "background" } },
+            .{ .key = "is-error", .value = .{ .bool = false } },
+            .{ .key = "task-id", .value = .{ .string = id_copy } },
+            .{ .key = "background", .value = .{ .bool = true } },
+        });
+    }
+
+    pub fn handleMessage(self: *TaskManager, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_json, .{}) catch |err| {
+            return replyErr(allocator, "invalid subagent message request: {s}", .{@errorName(err)});
+        };
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return replyErr(allocator, "invalid subagent message request: expected an object", .{}),
+        };
+        const id = fieldString(root, "id") orelse return replyErr(allocator, "invalid arguments for task_message: 'id' is required", .{});
+        const message = fieldString(root, "message") orelse return replyErr(allocator, "invalid arguments for task_message: 'message' is required", .{});
+        const interrupt = fieldBool(root, "interrupt") orelse false;
+        if (std.mem.trim(u8, id, " \t\r\n").len == 0) return replyErr(allocator, "invalid arguments for task_message: 'id' must be a non-empty task id", .{});
+        if (std.mem.trim(u8, message, " \t\r\n").len == 0) return replyErr(allocator, "invalid arguments for task_message: 'message' must be a non-empty string", .{});
+        const id_trim = std.mem.trim(u8, id, " \t\r\n");
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const task = self.findLiveLocked(id_trim) orelse return replyErr(allocator, "unknown task '{s}'", .{id_trim});
+        if (task.completed) return replyErr(allocator, "task '{s}' is not running", .{id_trim});
+        task.control.pushMessage(message, interrupt) catch return replyErr(allocator, "out of memory", .{});
+        return replyOk(allocator, &.{
+            .{ .key = "ok", .value = .{ .bool = true } },
+            .{ .key = "interrupted", .value = .{ .bool = interrupt } },
+        });
+    }
+
+    pub fn sendMessage(self: *TaskManager, allocator: std.mem.Allocator, id: []const u8, message: []const u8, interrupt: bool) tool.SubagentReply {
+        const id_trim = std.mem.trim(u8, id, " \t\r\n");
+        if (id_trim.len == 0) return replyErr(allocator, "task_message: 'id' must be a non-empty task id", .{});
+        if (std.mem.trim(u8, message, " \t\r\n").len == 0) return replyErr(allocator, "task_message: 'message' must be a non-empty string", .{});
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const task = self.findLiveLocked(id_trim) orelse return replyErr(allocator, "unknown task '{s}'", .{id_trim});
+        if (task.completed) return replyErr(allocator, "task '{s}' is not running", .{id_trim});
+        task.control.pushMessage(message, interrupt) catch return replyErr(allocator, "out of memory", .{});
+        return replyOk(allocator, &.{
+            .{ .key = "ok", .value = .{ .bool = true } },
+            .{ .key = "interrupted", .value = .{ .bool = interrupt } },
+        });
+    }
+
+    pub fn detachLastMovable(self: *TaskManager) ?[]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var i = self.tasks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const task = self.tasks.items[i];
+            if (!task.completed and !task.background and task.status == .running) {
+                task.background = true;
+                task.detached = true;
+                self.cond.broadcast(self.io);
+                return task.id;
+            }
+        }
+        return null;
+    }
+
+    pub fn handleStop(self: *TaskManager, allocator: std.mem.Allocator, raw_id: []const u8) tool.SubagentReply {
+        const id = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (id.len == 0) return replyErr(allocator, "task_stop: task id is required", .{});
+        self.mutex.lockUncancelable(self.io);
+        const task = self.findLiveLocked(id) orelse {
+            self.mutex.unlock(self.io);
+            return replyErr(allocator, "unknown task '{s}'", .{id});
+        };
+        if (task.completed) {
+            self.mutex.unlock(self.io);
+            const text = std.fmt.allocPrint(allocator, "Task {s} is not running.", .{id}) catch return replyErr(allocator, "out of memory", .{});
+            return replyOk(allocator, &.{
+                .{ .key = "text", .value = .{ .string = text } },
+                .{ .key = "output", .value = .{ .string = text } },
+                .{ .key = "annotation", .value = .{ .string = "" } },
+            });
+        }
+        task.stop_requested = true;
+        task.control.cancel();
+        if (self.sink.cancel_ask) |f| f(self.sink.ctx, task.id);
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        // Wait briefly for completion so immediate stop states are observable.
+        self.mutex.lockUncancelable(self.io);
+        var done = false;
+        var waits: usize = 0;
+        while (!task.completed and waits < 20) : (waits += 1) {
+            const timeout: std.Io.Timeout = .{ .duration = .{
+                .raw = .fromNanoseconds(10_000_000),
+                .clock = .awake,
+            } };
+            self.cond.waitTimeout(self.io, &self.mutex, timeout) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => break,
+            };
+        }
+        done = task.completed;
+        self.mutex.unlock(self.io);
+        const text = std.fmt.allocPrint(allocator, "Stop requested for {s}.{s}", .{ id, if (done) "" else " Still running." }) catch return replyErr(allocator, "out of memory", .{});
+        return replyOk(allocator, &.{
+            .{ .key = "text", .value = .{ .string = text } },
+            .{ .key = "output", .value = .{ .string = text } },
+            .{ .key = "annotation", .value = .{ .string = "" } },
+        });
+    }
+
+    fn findLiveLocked(self: *TaskManager, id: []const u8) ?*Task {
+        var i = self.tasks.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.tasks.items[i].id, id)) return self.tasks.items[i];
+        }
+        return null;
+    }
+
+    /// Move an active foreground task to the background. Returns true when the
+    /// task was movable and moved.
+    pub fn detachTask(self: *TaskManager, id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const task = self.findLiveLocked(id) orelse return false;
+        if (task.completed or task.background or task.status != .running) return false;
+        task.background = true;
+        task.detached = true;
+        self.cond.broadcast(self.io);
+        return true;
+    }
+
+    pub fn cancelTask(self: *TaskManager, id: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        const task = self.findLiveLocked(id) orelse {
+            self.mutex.unlock(self.io);
+            return false;
+        };
+        if (task.completed) {
+            self.mutex.unlock(self.io);
+            return false;
+        }
+        task.stop_requested = true;
+        task.control.cancel();
+        if (self.sink.cancel_ask) |f| f(self.sink.ctx, task.id);
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        return true;
+    }
+
+    /// Delete a finished live task or a saved checkpoint (Ctrl+D in TUI).
+    pub fn deleteTask(self: *TaskManager, id: []const u8) bool {
+        var old: ?*Task = null;
+        self.mutex.lockUncancelable(self.io);
+        var i: usize = self.tasks.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.tasks.items[i].id, id)) {
+                if (!self.tasks.items[i].completed) {
+                    self.mutex.unlock(self.io);
+                    return false;
+                }
+                old = self.tasks.orderedRemove(i);
+                break;
+            }
+        }
+        if (old) |task| self.releaseClaimLocked(task.id);
+        self.mutex.unlock(self.io);
+        var changed = false;
+        if (old) |task| {
+            if (task.checkpoint_path) |p| {
+                checkpoint.delete(self.io, p);
+            }
+            self.destroyTask(task);
+            changed = true;
+        }
+        const allocator = self.allocator;
+        const path = checkpoint.recordPath(allocator, self.rt.state_dir, self.chat_id, id) catch return changed;
+        defer allocator.free(path);
+        if (checkpoint.fileMtimeSeconds(self.io, path) != null) {
+            checkpoint.delete(self.io, path);
+            changed = true;
+        }
+        return changed;
+    }
+
+    pub fn listInfos(self: *TaskManager, allocator: std.mem.Allocator) ![]TaskInfo {
+        var out: std.ArrayList(TaskInfo) = .empty;
+        errdefer {
+            for (out.items) |info| {
+                allocator.free(info.id);
+                allocator.free(info.description);
+                allocator.free(info.subagent_type);
+                allocator.free(info.model_spec);
+                if (info.result_text) |t| allocator.free(t);
+            }
+            out.deinit(allocator);
+        }
+        var live_ids = std.StringHashMap(void).init(self.allocator);
+        defer {
+            var it = live_ids.keyIterator();
+            while (it.next()) |k| self.allocator.free(k.*);
+            live_ids.deinit();
+        }
+        self.mutex.lockUncancelable(self.io);
+        for (self.tasks.items) |task| {
+            const info = TaskInfo{
+                .id = try allocator.dupe(u8, task.id),
+                .description = try allocator.dupe(u8, task.description),
+                .subagent_type = try allocator.dupe(u8, @tagName(task.kind)),
+                .model_spec = try allocator.dupe(u8, task.model_spec),
+                .status = task.status,
+                .background = task.background,
+                .movable = !task.completed and !task.background and task.status == .running,
+                .stats = task.stats,
+                .created_at = task.created_at,
+                .started_at = task.started_at,
+                .finished_at = task.finished_at,
+                .duration_ns = task.duration_ns,
+                .result_text = if (task.result_text) |t| try allocator.dupe(u8, t) else null,
+                .is_error = task.is_error,
+                .saved = false,
+            };
+            try out.append(allocator, info);
+            const key = self.allocator.dupe(u8, task.id) catch continue;
+            live_ids.put(key, {}) catch self.allocator.free(key);
+        }
+        self.mutex.unlock(self.io);
+
+        const dir = checkpoint.taskDir(self.allocator, self.rt.state_dir, self.chat_id) catch return out.toOwnedSlice(allocator);
+        defer self.allocator.free(dir);
+        var dir_handle = std.Io.Dir.cwd().openDir(self.io, dir, .{ .iterate = true }) catch return out.toOwnedSlice(allocator);
+        defer dir_handle.close(self.io);
+        var it = dir_handle.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const base = entry.name[0 .. entry.name.len - ".json".len];
+            if (live_ids.contains(base)) continue;
+            const path = std.fs.path.join(self.allocator, &.{ dir, entry.name }) catch continue;
+            defer self.allocator.free(path);
+            var rec = (checkpoint.load(self.allocator, self.io, path) catch null) orelse continue;
+            defer rec.deinit(self.allocator);
+            if (!std.mem.eql(u8, rec.owner, OWNER)) continue;
+            if (live_ids.contains(rec.task_id)) continue;
+            const info = TaskInfo{
+                .id = try allocator.dupe(u8, rec.task_id),
+                .description = try allocator.dupe(u8, rec.description),
+                .subagent_type = try allocator.dupe(u8, rec.subagent_type),
+                .model_spec = try allocator.dupe(u8, rec.model_spec),
+                .status = .saved,
+                .background = false,
+                .movable = false,
+                .stats = .{ .turns = rec.turns, .tool_calls = rec.tool_calls, .failed_tool_calls = rec.failed_tool_calls },
+                .created_at = rec.created_at,
+                .started_at = null,
+                .finished_at = rec.updated_at,
+                .duration_ns = 0,
+                .result_text = null,
+                .is_error = false,
+                .saved = true,
+            };
+            try out.append(allocator, info);
+            const key = self.allocator.dupe(u8, rec.task_id) catch continue;
+            live_ids.put(key, {}) catch self.allocator.free(key);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn activeCount(self: *TaskManager) u32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var count: u32 = 0;
+        for (self.tasks.items) |task| {
+            if (!task.completed) count += 1;
+        }
+        return count;
+    }
+
+    pub fn hasActiveTasks(self: *TaskManager) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.tasks.items) |task| {
+            if (!task.completed) return true;
+        }
+        return false;
+    }
+
+    pub fn cleanupExpired(self: *TaskManager) void {
+        const keep_days = self.rt.subagents.keep_days;
+        if (keep_days < 0) return;
+        const dir = checkpoint.taskDir(self.allocator, self.rt.state_dir, self.chat_id) catch return;
+        defer self.allocator.free(dir);
+        var dir_handle = std.Io.Dir.cwd().openDir(self.io, dir, .{ .iterate = true }) catch return;
+        defer dir_handle.close(self.io);
+        const now_seconds = self.now();
+        const cutoff = now_seconds - keep_days * 86_400;
+        var it = dir_handle.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const path = std.fs.path.join(self.allocator, &.{ dir, entry.name }) catch continue;
+            defer self.allocator.free(path);
+            const mtime = checkpoint.fileMtimeSeconds(self.io, path) orelse continue;
+            if (mtime < cutoff) {
+                self.mutex.lockUncancelable(self.io);
+                const active = self.isRunningLocked(entry.name[0 .. entry.name.len - ".json".len]);
+                self.mutex.unlock(self.io);
+                if (!active) checkpoint.delete(self.io, path);
+            }
+        }
+    }
+};
+
+fn taskThreadMain(task: *Task) void {
+    const manager = task.manager;
+    var slot_acquired = task.slot_held;
+    if (slot_acquired) {
+        // Foreground slot is acquired before the thread is spawned.
+        task.slot_held = true;
+    } else {
+        if (!manager.acquireSlot(&task.control)) {
+            manager.completeTask(task, null, false);
+            return;
+        }
+        slot_acquired = true;
+        manager.mutex.lockUncancelable(manager.io);
+        if (manager.shutdown_flag or task.control.isCancelled()) {
+            manager.releaseSlotLocked();
+            manager.mutex.unlock(manager.io);
+            manager.completeTask(task, null, false);
+            return;
+        }
+        task.slot_held = true;
+        task.status = .running;
+        task.started_at = manager.now();
+        manager.mutex.unlock(manager.io);
+        manager.emitCurrentStatus(task);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(manager.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var hooks = TaskHooks{ .manager = manager, .task = task };
+    const req = subagent.Request{
+        .task_id = task.id,
+        .owner = OWNER,
+        .description = task.description,
+        .prompt = task.prompt,
+        .kind = task.kind,
+        .model_cfg = task.model_cfg,
+        .output_schema_json = task.output_schema_json,
+        .checkpoint_path = task.checkpoint_path,
+        .is_resume = task.is_resume,
+        .initial_history = task.initial_history,
+        .initial_stats = task.initial_stats,
+        .initial_capture_json = task.initial_capture_json,
+        .created_at = task.created_at,
+        .control = &task.control,
+        .hooks = .{ .ctx = &hooks, .on_event = TaskHooks.onEvent, .ask = if (manager.sink.ask != null) TaskHooks.ask else null },
+    };
+    const ctx = manager.subagentContext();
+    var outcome: subagent.Outcome = undefined;
+    if (subagent.run(&ctx, arena, req)) |o| {
+        outcome = o;
+    } else |err| {
+        const msg = std.fmt.allocPrint(arena, "subagent failed: {s}", .{@errorName(err)}) catch "subagent failed";
+        const line = subagent.statsLine(arena, task.initial_stats) catch "Stats: 0 turns, 0 tool calls, 0 failed tool calls";
+        const text = std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ msg, line }) catch msg;
+        const ann = subagent.annotationFor(arena, task.initial_stats) catch "";
+        outcome = .{
+            .text = text,
+            .output = text,
+            .annotation = ann,
+            .is_error = true,
+            .stats = task.initial_stats,
+            .history = &.{},
+        };
+    }
+    manager.completeTask(task, &outcome, slot_acquired);
+}
+
+const TaskHooks = struct {
+    manager: *TaskManager,
+    task: *Task,
+
+    fn onEvent(raw: ?*anyopaque, ev: agent.Event) bool {
+        const self: *TaskHooks = @ptrCast(@alignCast(raw.?));
+        if (self.task.control.isCancelled()) return false;
+        self.manager.emitEvent(self.task, ev);
+        return true;
+    }
+
+    fn ask(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
+        const self: *TaskHooks = @ptrCast(@alignCast(raw.?));
+        if (self.task.control.isCancelled()) return .deny;
+        const ask_fn = self.manager.sink.ask orelse return .deny; // unattended => caller denies
+        // If there is no ask function, subagent passes no asker; this is a fallback.
+        return ask_fn(self.manager.sink.ctx, self.task.id, self.task.description, req);
+    }
+};
+
+fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagent.Outcome, slot_acquired: bool) void {
+    manager.mutex.lockUncancelable(manager.io);
+    const now = manager.now();
+    task.completed = true;
+    task.finished_at = now;
+    const created_or_started = task.started_at orelse task.created_at;
+    if (now >= created_or_started) task.duration_ns = @intCast(@as(i64, now - created_or_started) * 1_000_000_000);
+    if (outcome) |o| {
+        task.stats = o.stats;
+        task.is_error = o.is_error;
+        task.cancelled = o.cancelled or task.stop_requested;
+        task.result_text = manager.allocator.dupe(u8, o.text) catch null;
+        task.result_output = manager.allocator.dupe(u8, o.output) catch null;
+        task.annotation = manager.allocator.dupe(u8, o.annotation) catch null;
+    } else {
+        task.cancelled = true;
+        task.is_error = true;
+        task.result_text = manager.allocator.dupe(u8, "subagent cancelled before start") catch null;
+        task.result_output = if (task.result_text) |t| manager.allocator.dupe(u8, t) catch null else null;
+        task.annotation = manager.allocator.dupe(u8, "0 turns · 0 tool calls") catch null;
+    }
+    if (task.cancelled and task.result_text != null) {
+        // Keep is_error true for interrupted tasks per spec.
+        task.is_error = true;
+    }
+    task.status = if (task.cancelled) .cancelled else if (task.is_error) .@"error" else .done;
+    if (slot_acquired and task.slot_held) {
+        task.slot_held = false;
+        manager.releaseSlotLocked();
+    }
+    if (task.is_resume) manager.releaseClaimLocked(task.id);
+    if (task.checkpoint_path) |path| {
+        if ((!task.is_error and !task.cancelled) or task.stop_requested) {
+            checkpoint.delete(manager.io, path);
+        }
+    }
+    const update = StatusUpdate{
+        .id = task.id,
+        .description = task.description,
+        .subagent_type = @tagName(task.kind),
+        .model_spec = task.model_spec,
+        .status = task.status,
+        .background = task.background,
+        .started_at = task.started_at,
+        .finished_at = task.finished_at,
+        .duration_ns = task.duration_ns,
+        .stats = task.stats,
+        .is_error = task.is_error,
+    };
+    const background = task.background;
+    const completion = Completion{
+        .id = task.id,
+        .description = task.description,
+        .kind = task.kind,
+        .model_spec = task.model_spec,
+        .status = task.status,
+        .background = background,
+        .user_stopped = task.stop_requested,
+        .is_error = task.is_error,
+        .text = task.result_text orelse "",
+        .output = task.result_output orelse (task.result_text orelse ""),
+        .annotation = task.annotation orelse "",
+        .stats = task.stats,
+    };
+    manager.cond.broadcast(manager.io);
+    manager.mutex.unlock(manager.io);
+    manager.emitStatus(update);
+    if (background) {
+        if (manager.sink.on_result) |f| f(manager.sink.ctx, completion);
+    }
+}
+
+fn statusRank(status: TaskStatus) u8 {
+    return switch (status) {
+        .running => 0,
+        .queued => 1,
+        .saved => 2,
+        .done => 3,
+        .@"error" => 4,
+        .cancelled => 5,
+    };
+}
+
+pub fn formatList(self: *TaskManager, allocator: std.mem.Allocator) ![]u8 {
+    const infos = try self.listInfos(allocator);
+    defer freeInfos(allocator, infos);
+    std.mem.sort(TaskInfo, infos, {}, struct {
+        fn lessThan(_: void, a: TaskInfo, b: TaskInfo) bool {
+            const ra = statusRank(a.status);
+            const rb = statusRank(b.status);
+            if (ra != rb) return ra < rb;
+            return a.created_at > b.created_at;
+        }
+    }.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (infos.len == 0) {
+        try out.appendSlice(allocator, "No tasks.\n");
+        return out.toOwnedSlice(allocator);
+    }
+    try out.appendSlice(allocator, "Tasks:\n");
+    const now = self.now();
+    for (infos) |info| {
+        const status_text: []const u8 = switch (info.status) {
+            .@"error" => "error",
+            else => @tagName(info.status),
+        };
+        const dur_ms: u64 = if (info.status == .running and info.started_at != null and now >= info.started_at.? and info.started_at.? > 0)
+            @intCast(@max(now - info.started_at.?, 0) * 1000)
+        else if (info.duration_ns > 0)
+            info.duration_ns / 1_000_000
+        else
+            0;
+        const dur_text = if (dur_ms >= 60_000)
+            try std.fmt.allocPrint(allocator, "{d}m{d}s", .{ dur_ms / 60_000, (dur_ms % 60_000) / 1000 })
+        else
+            try std.fmt.allocPrint(allocator, "{d}.{d}s", .{ dur_ms / 1000, (dur_ms % 1000) / 100 });
+        defer allocator.free(dur_text);
+        try out.print(allocator, "  {s} {s} {s} · {s} · {s} · {s} · {d} turns, {d} tool calls ({d} failed)\n", .{
+            statusIcon(info.status),
+            info.id,
+            status_text,
+            info.description,
+            info.subagent_type,
+            dur_text,
+            info.stats.turns,
+            info.stats.tool_calls,
+            info.stats.failed_tool_calls,
+        });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn formatCompletionMessage(allocator: std.mem.Allocator, completion: Completion) ![]u8 {
+    const status_word: []const u8 = if (completion.user_stopped)
+        "stopped"
+    else if (completion.is_error or completion.status == .cancelled)
+        "failed"
+    else
+        "finished";
+    return std.fmt.allocPrint(
+        allocator,
+        "Background task {s} ({s}) {s}:\n{s}",
+        .{ completion.id, completion.description, status_word, completion.text },
+    );
+}
+
+const EmptyEnv = struct {
+    fn get(_: ?*anyopaque, _: []const u8) ?[]const u8 {
+        return null;
+    }
+};
+
+const EmptyFs = struct {
+    fn exists(_: ?*anyopaque, _: []const u8) bool {
+        return false;
+    }
+    fn readText(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) test_support.ReadResult {
+        return .missing;
+    }
+    fn listDir(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) test_support.ListResult {
+        return .missing;
+    }
+    fn isSymlink(_: ?*anyopaque, _: []const u8) bool {
+        return false;
+    }
+};
+
+const EmptyClock = struct {
+    fn now(_: ?*anyopaque) i64 {
+        return 0;
+    }
+};
+
+pub fn fallbackRuntime(cfg: config.ResolvedConfig, state_dir: []const u8, perm_manager: *permissions.Manager) Runtime {
+    const env = test_support.Env{ .ctx = null, .get_fn = EmptyEnv.get };
+    const fs = test_support.Fs{
+        .ctx = null,
+        .exists_fn = EmptyFs.exists,
+        .read_text_fn = EmptyFs.readText,
+        .list_dir_fn = EmptyFs.listDir,
+        .is_symlink_fn = EmptyFs.isSymlink,
+    };
+    const clock = test_support.Clock{ .ctx = null, .now_seconds_fn = EmptyClock.now };
+    return .{
+        .parent_cfg = cfg,
+        .subagents = cfg.subagents,
+        .providers = cfg.providers,
+        .env = env,
+        .fs = fs,
+        .clock = clock,
+        .cwd = ".",
+        .config_dir = null,
+        .state_dir = state_dir,
+        .skills = null,
+        .permissions = perm_manager,
+    };
+}
+
+fn replyErr(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) tool.SubagentReply {
+    return .{ .err = std.fmt.allocPrint(allocator, fmt, args) catch "out of memory" };
+}
+
+const JsonField = struct { key: []const u8, value: std.json.Value };
+
+fn replyOk(allocator: std.mem.Allocator, fields: []const JsonField) tool.SubagentReply {
+    var obj: std.json.ObjectMap = .empty;
+    for (fields) |f| {
+        obj.put(allocator, f.key, f.value) catch return replyErr(allocator, "out of memory", .{});
+    }
+    const text = std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{}) catch return replyErr(allocator, "out of memory", .{});
+    return .{ .ok = text };
+}
+
+fn fieldString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        .null => null,
+        else => null,
+    };
+}
+
+fn fieldBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
+test "tasks module compiles all declarations" {
+    std.testing.refAllDecls(@This());
+}
+
+const TestSinkState = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    completions: std.ArrayList(CompletionRecord) = .empty,
+    statuses: std.ArrayList(StatusUpdate) = .empty,
+    events_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    const CompletionRecord = struct {
+        id: []const u8,
+        description: []const u8,
+        status: TaskStatus,
+        background: bool,
+        user_stopped: bool,
+        is_error: bool,
+        text: []const u8,
+        stats: subagent.Stats,
+    };
+
+    fn init(allocator: std.mem.Allocator, io: std.Io) TestSinkState {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    fn deinit(self: *TestSinkState) void {
+        for (self.completions.items) |c| {
+            self.allocator.free(c.id);
+            self.allocator.free(c.description);
+            self.allocator.free(c.text);
+        }
+        self.completions.deinit(self.allocator);
+        self.statuses.deinit(self.allocator);
+    }
+
+    fn sink(self: *TestSinkState) Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .on_result = onResult,
+            .on_status = onStatus,
+            .on_event = onEvent,
+        };
+    }
+
+    fn onEvent(ctx: ?*anyopaque, id: []const u8, ev: agent.Event) void {
+        _ = id;
+        _ = ev;
+        const self: *TestSinkState = @ptrCast(@alignCast(ctx.?));
+        _ = self.events_count.fetchAdd(1, .monotonic);
+    }
+
+    fn onStatus(ctx: ?*anyopaque, update: StatusUpdate) void {
+        const self: *TestSinkState = @ptrCast(@alignCast(ctx.?));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.statuses.append(self.allocator, update) catch {};
+    }
+
+    fn onResult(ctx: ?*anyopaque, completion: Completion) void {
+        const self: *TestSinkState = @ptrCast(@alignCast(ctx.?));
+        const rec = CompletionRecord{
+            .id = self.allocator.dupe(u8, completion.id) catch return,
+            .description = self.allocator.dupe(u8, completion.description) catch return,
+            .status = completion.status,
+            .background = completion.background,
+            .user_stopped = completion.user_stopped,
+            .is_error = completion.is_error,
+            .text = self.allocator.dupe(u8, completion.text) catch return,
+            .stats = completion.stats,
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.completions.append(self.allocator, rec) catch {};
+    }
+
+    fn waitCompletion(self: *TestSinkState, timeout_ms: u64) ?CompletionRecord {
+        var waited: u64 = 0;
+        while (waited < timeout_ms) : (waited += 5) {
+            self.mutex.lockUncancelable(self.io);
+            const found: ?CompletionRecord = if (self.completions.items.len > 0) self.completions.items[0] else null;
+            self.mutex.unlock(self.io);
+            if (found) |rec| return rec;
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        return null;
+    }
+};
+
+fn testTasksRuntime(a: std.mem.Allocator, base: []const u8, subagents: config.SubagentConfig) !Runtime {
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+        \\[[p.models]]
+        \\id = "small"
+        \\tier = "weak"
+        \\
+        \\[[p.models]]
+        \\id = "big"
+        \\tier = "strong"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    const parent_cfg = config.ResolvedConfig{
+        .slug = "p",
+        .model_id = "m",
+        .model_spec = "p/m",
+        .protocol = "openai",
+        .base_url = "https://stub.test/v1",
+        .api_key = "sk-test",
+        .api_key_source = "providers.toml",
+        .headers = &.{},
+        .context_window = 131_072,
+        .max_steps = null,
+        .max_retries = 0,
+        .subagents = subagents,
+        .providers = providers,
+    };
+    var memfs = try a.create(test_support.MemFs);
+    memfs.* = test_support.MemFs.init(a);
+    var env_map = try a.create(test_support.EnvMap);
+    env_map.* = test_support.EnvMap.init(a);
+    const clock = try a.create(test_support.FakeClock);
+    clock.* = test_support.FakeClock.init(1000);
+    const manager = try a.create(permissions.Manager);
+    manager.* = try permissions.Manager.init(a, std.testing.io, .{ .default = .allow }, "/", null, false);
+    return .{
+        .parent_cfg = parent_cfg,
+        .subagents = subagents,
+        .providers = providers,
+        .env = env_map.env(),
+        .fs = memfs.fs(),
+        .clock = clock.clock(),
+        .cwd = "/",
+        .config_dir = null,
+        .state_dir = base,
+        .skills = null,
+        .permissions = manager,
+    };
+}
+
+fn okReplyJson(a: std.mem.Allocator, reply: tool.SubagentReply) !std.json.Parsed(std.json.Value) {
+    const json = switch (reply) {
+        .ok => |v| v,
+        .err => |e| {
+            std.debug.print("unexpected subagent error: {s}\n", .{e});
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer a.free(json);
+    return try std.json.parseFromSlice(std.json.Value, a, json, .{});
+}
+
+fn errReplyText(a: std.mem.Allocator, reply: tool.SubagentReply) ![]const u8 {
+    _ = a;
+    return switch (reply) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |e| e,
+    };
+}
+
+fn waitForTaskStatus(manager: *TaskManager, id: []const u8, want: TaskStatus, timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (waited < timeout_ms) : (waited += 5) {
+        const infos = manager.listInfos(manager.allocator) catch return false;
+        defer freeInfos(manager.allocator, infos);
+        for (infos) |info| {
+            if (std.mem.eql(u8, info.id, id) and info.status == want) return true;
+        }
+        std.Io.sleep(manager.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
+}
+
+test "task manager background task returns receipt and delivers completion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-1", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"bg done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var reply = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"background job","prompt":"do background work","background":true}
+    ));
+    defer reply.deinit();
+    try std.testing.expect(reply.value.object.get("is-error").?.bool == false);
+    try std.testing.expect(reply.value.object.get("background").?.bool == true);
+    const id = reply.value.object.get("task-id").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, id, "t-"));
+    try expectContains(reply.value.object.get("text").?.string, "Started background task");
+
+    const comp = sink_state.waitCompletion(2000) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(id, comp.id);
+    try std.testing.expect(comp.background);
+    try std.testing.expect(!comp.is_error);
+    try std.testing.expectEqual(TaskStatus.done, comp.status);
+    try expectContains(comp.text, "bg done");
+    try expectContains(comp.text, "Stats: 1 turns, 0 tool calls, 0 failed tool calls");
+    // Successful tasks delete their checkpoint.
+    const ckpt = try checkpoint.recordPath(a, base, "chat-1", id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+}
+
+test "task manager foreground task returns result directly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-2", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"fg answer"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var reply = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"foreground job","prompt":"do foreground work"}
+    ));
+    defer reply.deinit();
+    try std.testing.expect(reply.value.object.get("background").?.bool == false);
+    try std.testing.expect(reply.value.object.get("is-error").?.bool == false);
+    try expectContains(reply.value.object.get("text").?.string, "fg answer");
+    try expectContains(reply.value.object.get("text").?.string, "Stats: 1 turns");
+    // Foreground results are not delivered through the background sink.
+    try std.testing.expect(sink_state.completions.items.len == 0);
+}
+
+test "task manager detach moves foreground task to background and delivers result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-3", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 0.25\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"late result"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        result: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.result = self.manager.handleRun(self.allocator,
+                \\{"description":"detach me","prompt":"run sleep"}
+            );
+        }
+    };
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+
+    // Wait until the foreground task is running and visible to the UI.
+    var id_buf: [64]u8 = undefined;
+    var id_len: usize = 0;
+    var waited: u64 = 0;
+    while (waited < 1000) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running and info.movable) {
+                @memcpy(id_buf[0..info.id.len], info.id);
+                id_len = info.id.len;
+                break;
+            }
+        }
+        if (id_len > 0) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(id_len > 0);
+    const id = id_buf[0..id_len];
+    try std.testing.expect(manager.detachTask(id));
+    thread.join();
+    var reply = try okReplyJson(run_arena_state.allocator(), run_ctx.result.?);
+    defer reply.deinit();
+    try std.testing.expect(reply.value.object.get("background").?.bool == true);
+    try expectContains(reply.value.object.get("text").?.string, "Moved task to background");
+
+    const comp = sink_state.waitCompletion(2000) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(id, comp.id);
+    try std.testing.expect(comp.background);
+    try expectContains(comp.text, "late result");
+}
+
+test "task manager max_concurrent queues background tasks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .max_concurrent = 1 });
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-4", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 0.2\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"queued done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body, tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var r1 = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"one","prompt":"run one","background":true}
+    ));
+    defer r1.deinit();
+    var r2 = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"two","prompt":"run two","background":true}
+    ));
+    defer r2.deinit();
+    const id1 = try a.dupe(u8, r1.value.object.get("task-id").?.string);
+    const id2 = try a.dupe(u8, r2.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager, id1, .running, 1000));
+    var saw_queued = false;
+    var waited: u64 = 0;
+    while (waited < 1000) : (waited += 10) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        var running: usize = 0;
+        for (infos) |info| {
+            if (info.status == .running) running += 1;
+            if (std.mem.eql(u8, info.id, id2) and info.status == .queued) saw_queued = true;
+        }
+        try std.testing.expect(running <= 1);
+        if (saw_queued) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(saw_queued);
+    // Wait for both completions.
+    var got: usize = 0;
+    waited = 0;
+    while (waited < 3000 and got < 2) : (waited += 10) {
+        sink_state.mutex.lockUncancelable(std.testing.io);
+        got = sink_state.completions.items.len;
+        sink_state.mutex.unlock(std.testing.io);
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 2), got);
+}
+
+test "task manager message queues steering and stop cancels quickly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-5", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"reported"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var receipt = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"steer me","prompt":"run a long command","background":true}
+    ));
+    defer receipt.deinit();
+    const id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager, id, .running, 1000));
+    // Wait until the tool call was issued (first provider request).
+    var waited: u64 = 0;
+    while (waited < 1000 and http_client.stubRequestCount() < 1) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    const msg_json = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"message\":\"stop now\",\"interrupt\":true}}", .{id});
+    var msg_reply = try okReplyJson(a, manager.handleMessage(a, msg_json));
+    defer msg_reply.deinit();
+    try std.testing.expect(msg_reply.value.object.get("interrupted").?.bool == true);
+    const comp = sink_state.waitCompletion(3000) orelse return error.TestUnexpectedResult;
+    // Interrupting with steering continues the task with the injected message.
+    try std.testing.expect(!comp.is_error);
+    try expectContains(comp.text, "reported");
+    const reqs = http_client.stubRequests();
+    try std.testing.expect(reqs.len >= 2);
+    try expectContains(reqs[reqs.len - 1].body, "stop now");
+
+    // Stop test with a fresh task sleeping.
+    http_client.stubReset(0);
+    const bodies2 = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies2);
+    var receipt2 = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"stop me","prompt":"run another long command","background":true}
+    ));
+    defer receipt2.deinit();
+    const id2 = try a.dupe(u8, receipt2.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager, id2, .running, 1000));
+    var stopped = try okReplyJson(a, manager.handleStop(a, id2));
+    defer stopped.deinit();
+    try expectContains(stopped.value.object.get("text").?.string, "Stop requested for");
+    var done_waited: u64 = 0;
+    while (done_waited < 3000) : (done_waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        var finished = false;
+        for (infos) |info| {
+            if (std.mem.eql(u8, info.id, id2) and info.status != .running and info.status != .queued) finished = true;
+        }
+        if (finished) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(done_waited < 3000);
+    // Unknown task errors.
+    const err_text = try errReplyText(a, manager.handleStop(a, "t-does-not-exist"));
+    try expectContains(err_text, "unknown task");
+}
+
+test "task manager checkpoints survive failure resume succeeds and delete cleans up" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-6", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"plain"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    const run_json = try std.fmt.allocPrint(a,
+        \\{{"description":"structured fail","prompt":"produce structured","output_schema":{s}}}
+    , .{schema_json});
+    var fail_reply = try okReplyJson(a, manager.handleRun(a, run_json));
+    defer fail_reply.deinit();
+    try std.testing.expect(fail_reply.value.object.get("is-error").?.bool == true);
+    const id = try a.dupe(u8, fail_reply.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, "chat-6", id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+
+    // Resume the failed structured task: first call structured_output, then final.
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"structured_output","arguments":"{\"value\":7}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const resume_json = try std.fmt.allocPrint(a, "{{\"resume\":\"{s}\",\"prompt\":\"finish it\"}}", .{id});
+    var ok_reply = try okReplyJson(a, manager.handleRun(a, resume_json));
+    defer ok_reply.deinit();
+    try std.testing.expect(ok_reply.value.object.get("is-error").?.bool == false);
+    try expectContains(ok_reply.value.object.get("text").?.string, "{\"value\":7}");
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+
+    // A missing checkpoint is an unknown task error.
+    const missing = try errReplyText(a, manager.handleRun(a, "{\"resume\":\"t-missing\"}"));
+    try expectContains(missing, "unknown task");
+
+    // Saved tasks appear in listings and delete removes them.
+    const record = checkpoint.Record{
+        .task_id = "t-saved",
+        .owner = OWNER,
+        .description = "saved task",
+        .prompt = "old",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    const saved_path = try checkpoint.recordPath(a, base, "chat-6", "t-saved");
+    try checkpoint.saveAtomic(a, std.testing.io, saved_path, record);
+    const infos = try manager.listInfos(a);
+    defer freeInfos(a, infos);
+    var found_saved = false;
+    for (infos) |info| {
+        if (std.mem.eql(u8, info.id, "t-saved")) {
+            found_saved = true;
+            try std.testing.expectEqual(TaskStatus.saved, info.status);
+        }
+    }
+    try std.testing.expect(found_saved);
+    try std.testing.expect(manager.deleteTask("t-saved"));
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, saved_path) == null);
+}
+
+test "task manager expired checkpoints are cleaned up but active ones are kept" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .keep_days = 7 });
+    var clock = test_support.FakeClock.init(1000);
+    var rt2 = rt;
+    rt2.clock = clock.clock();
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt2, "chat-7", sink_state.sink());
+    defer manager.deinit();
+    const record = checkpoint.Record{
+        .task_id = "t-old",
+        .owner = OWNER,
+        .description = "old",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 100,
+        .history = &.{},
+    };
+    const path = try checkpoint.recordPath(a, base, "chat-7", "t-old");
+    try checkpoint.saveAtomic(a, std.testing.io, path, record);
+    const real_mtime = checkpoint.fileMtimeSeconds(std.testing.io, path).?;
+    clock.seconds = real_mtime + 8 * 86_400;
+    manager.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, path) == null);
+
+    // keep_days = -1 disables cleanup.
+    const record2 = checkpoint.Record{
+        .task_id = "t-keep",
+        .owner = OWNER,
+        .description = "keep",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 100,
+        .history = &.{},
+    };
+    const path2 = try checkpoint.recordPath(a, base, "chat-7", "t-keep");
+    try checkpoint.saveAtomic(a, std.testing.io, path2, record2);
+    manager.rt.subagents.keep_days = -1;
+    manager.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, path2) != null);
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}

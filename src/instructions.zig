@@ -4,6 +4,9 @@ const test_support = @import("test_support.zig");
 
 pub const BASE_SYSTEM_PROMPT: []const u8 = "You are a coding assistant running in a terminal. You may use the bash tool to run shell commands when you need to inspect or change the workspace. After any tool results, continue until you can answer the user normally without calling tools.";
 
+pub const RESEARCH_SUBAGENT_PROMPT: []const u8 = "You are a research sub-agent running in a terminal. Inspect the workspace and gather the facts needed for the task handed to you. Use the available tools to read files and run read-only shell commands, then report a concise, concrete answer for the parent agent. Do not modify files or start other sub-agents.";
+pub const GENERAL_SUBAGENT_PROMPT: []const u8 = "You are a general-purpose sub-agent running in a terminal. Complete the task handed to you using the available tools, stay focused on the goal, and report a concise, concrete result for the parent agent. Do not start other sub-agents.";
+
 pub const INSTRUCTION_FILES: [10][]const u8 = .{
     "AGENTS.md",
     "CLAUDE.md",
@@ -36,9 +39,20 @@ pub fn buildSystemPromptWithHints(
     model_spec: []const u8,
     prompt_hints: []const []const u8,
 ) ![]u8 {
+    return buildSystemPromptWithBase(allocator, BASE_SYSTEM_PROMPT, vars, instructions_text, model_spec, prompt_hints);
+}
+
+pub fn buildSystemPromptWithBase(
+    allocator: std.mem.Allocator,
+    base: []const u8,
+    vars: template.Vars,
+    instructions_text: []const u8,
+    model_spec: []const u8,
+    prompt_hints: []const []const u8,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, BASE_SYSTEM_PROMPT);
+    try out.appendSlice(allocator, base);
     const env = try vars.apply(allocator, "\n\n{environment}");
     defer allocator.free(env);
     try out.appendSlice(allocator, env);
@@ -249,6 +263,29 @@ pub fn systemPromptForWithHints(
     const instructions_text = try load(allocator, fs, cwd, global_dir);
     defer allocator.free(instructions_text);
     return buildSystemPromptWithHints(allocator, vars, instructions_text, model_spec, prompt_hints);
+}
+
+pub const SubagentKind = enum { research, general };
+
+pub fn subagentSystemPrompt(
+    allocator: std.mem.Allocator,
+    kind: SubagentKind,
+    fs: test_support.Fs,
+    clock: test_support.Clock,
+    cwd: []const u8,
+    global_dir: ?[]const u8,
+    model_spec: []const u8,
+    prompt_hints: []const []const u8,
+) ![]u8 {
+    var vars = try template.hostVars(allocator, cwd, clock);
+    defer vars.deinit();
+    const instructions_text = try load(allocator, fs, cwd, global_dir);
+    defer allocator.free(instructions_text);
+    const base = switch (kind) {
+        .research => RESEARCH_SUBAGENT_PROMPT,
+        .general => GENERAL_SUBAGENT_PROMPT,
+    };
+    return buildSystemPromptWithBase(allocator, base, vars, instructions_text, model_spec, prompt_hints);
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {

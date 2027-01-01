@@ -31,6 +31,30 @@ void jshim_interrupt(void) {
     janet_interpreter_interrupt(NULL);
 }
 
+void *jshim_current_vm(void) {
+    return (void *)janet_local_vm();
+}
+
+void jshim_interrupt_vm(void *vm) {
+    if (vm != NULL) janet_interpreter_interrupt((JanetVM *)vm);
+}
+
+void *jshim_vm_snapshot_new(void) {
+    return janet_vm_alloc();
+}
+
+void jshim_vm_snapshot_free(void *snapshot) {
+    if (snapshot != NULL) janet_vm_free((JanetVM *)snapshot);
+}
+
+void jshim_vm_store(void *snapshot) {
+    if (snapshot != NULL) janet_vm_save((JanetVM *)snapshot);
+}
+
+void jshim_vm_load(const void *snapshot) {
+    if (snapshot != NULL) janet_vm_load((JanetVM *)snapshot);
+}
+
 jshim_val jshim_core_env(void) {
     JanetTable *env = janet_core_env(NULL);
     return jshim_to(janet_wrap_table(env));
@@ -43,8 +67,8 @@ void jshim_env_set(jshim_val env, const char *name, jshim_val value) {
 
 /* ----- host callback trampolines ----- */
 
-static jshim_host_fn jshim_host_dispatch = NULL;
-static void *jshim_host_ctx = NULL;
+static JANET_THREAD_LOCAL jshim_host_fn jshim_host_dispatch = NULL;
+static JANET_THREAD_LOCAL void *jshim_host_ctx = NULL;
 
 void jshim_set_host_dispatch(jshim_host_fn fn, void *ctx) {
     jshim_host_dispatch = fn;

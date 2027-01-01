@@ -363,6 +363,8 @@ const StubRoute = struct {
     path: []const u8,
     status: u16,
     body: []const u8,
+    queue: []const []const u8 = &.{},
+    next_index: usize = 0,
 };
 
 const StubBodyState = struct {
@@ -413,6 +415,23 @@ pub fn stubOnPost(path: []const u8, status: u16, body: []const u8) void {
         .path = path_copy,
         .status = status,
         .body = body_copy,
+    }) catch {};
+}
+
+/// Register a route that returns successive bodies from `bodies`, repeating
+/// the last body once the queue is exhausted.
+pub fn stubOnPostQueue(path: []const u8, status: u16, bodies: []const []const u8) void {
+    const path_copy = stub_alloc.dupe(u8, path) catch return;
+    const queue_copy = stub_alloc.alloc([]const u8, bodies.len) catch return;
+    for (bodies, 0..) |body, i| {
+        queue_copy[i] = stub_alloc.dupe(u8, body) catch return;
+    }
+    stub_routes.append(stub_alloc, .{
+        .path = path_copy,
+        .status = status,
+        .body = "",
+        .queue = queue_copy,
+        .next_index = 0,
     }) catch {};
 }
 
@@ -491,17 +510,25 @@ fn openStub(allocator: std.mem.Allocator, req: *const ClientRequest) OpenResult 
     }) catch return .{ .err = "out of memory" };
 
     // Find the last route whose path is a suffix of the request URL.
-    var route: ?StubRoute = null;
+    var route_index: ?usize = null;
     var i = stub_routes.items.len;
     while (i > 0) {
         i -= 1;
-        const candidate = stub_routes.items[i];
-        if (std.mem.endsWith(u8, req.url, candidate.path)) {
-            route = candidate;
+        if (std.mem.endsWith(u8, req.url, stub_routes.items[i].path)) {
+            route_index = i;
             break;
         }
     }
-    const chosen = route orelse StubRoute{ .path = "", .status = 404, .body = "not found" };
+    var chosen = StubRoute{ .path = "", .status = 404, .body = "not found" };
+    if (route_index) |idx| {
+        const route = &stub_routes.items[idx];
+        chosen = route.*;
+        if (route.queue.len > 0) {
+            const qidx = @min(route.next_index, route.queue.len - 1);
+            chosen.body = route.queue[qidx];
+            route.next_index += 1;
+        }
+    }
 
     const state = stub_alloc.create(StubBodyState) catch return .{ .err = "out of memory" };
     state.* = .{
