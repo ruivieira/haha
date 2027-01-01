@@ -312,9 +312,12 @@ pub fn recordPath(allocator: std.mem.Allocator, state_dir: []const u8, chat_id: 
     return std.fs.path.join(allocator, &.{ dir, name });
 }
 
+pub const max_record_bytes: usize = 16 * 1024 * 1024;
+
 pub fn saveAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, record: Record) !void {
     const text = try encode(allocator, record);
     defer allocator.free(text);
+    if (text.len >= max_record_bytes) return error.CheckpointTooLarge;
     if (std.fs.path.dirname(path)) |dir| {
         try std.Io.Dir.cwd().createDirPath(io, dir);
     }
@@ -332,7 +335,7 @@ pub fn saveAtomic(allocator: std.mem.Allocator, io: std.Io, path: []const u8, re
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !?Record {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_record_bytes)) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     };
@@ -466,4 +469,32 @@ test "checkpoint decode rejects out-of-range numeric metadata" {
     const ok = try std.fmt.allocPrint(a, "{s}2{s}", .{ prefix, suffix });
     const decoded = try decode(a, ok);
     try std.testing.expectEqual(@as(u64, 2), decoded.turns);
+}
+
+test "checkpoint saved records over the shared size limit keep the previous file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const path = try recordPath(a, base, "chat", "t-big");
+    var record = Record{
+        .task_id = "t-big",
+        .owner = "main",
+        .description = "desc",
+        .prompt = "small",
+        .subagent_type = "research",
+        .model_spec = "test/model",
+    };
+    try saveAtomic(a, io, path, record);
+    const huge = try a.alloc(u8, max_record_bytes);
+    @memset(huge, 'x');
+    record.prompt = huge;
+    try std.testing.expectError(error.CheckpointTooLarge, saveAtomic(a, io, path, record));
+    const loaded = (try load(a, io, path)).?;
+    try std.testing.expectEqualStrings("small", loaded.prompt);
 }
