@@ -173,9 +173,35 @@ pub fn widthMethodFor(method: vaxis.gwidth.Method) textlib.WidthMethod {
     };
 }
 
-/// Print styled segments at `row` without wrapping; the window clips overflow.
+/// Print styled segments at `row` without wrapping; the window clips overflow
+/// and omits any grapheme that does not fit completely.
 pub fn printRow(win: vaxis.Window, row: u16, segments: []const vaxis.Segment) void {
-    _ = win.print(segments, .{ .wrap = .none, .row_offset = row });
+    if (row >= win.height) return;
+    var col: u16 = 0;
+    var stopped = false;
+    for (segments) |segment| {
+        var it = vaxis.unicode.graphemeIterator(segment.text);
+        while (it.next()) |g| {
+            const bytes = g.bytes(segment.text);
+            if (std.mem.eql(u8, bytes, "\n")) {
+                stopped = true;
+                break;
+            }
+            const w = win.gwidth(bytes);
+            if (w == 0) continue;
+            if (w > win.width - col) {
+                stopped = true;
+                break;
+            }
+            win.writeCell(col, row, .{
+                .char = .{ .grapheme = bytes, .width = @intCast(w) },
+                .style = segment.style,
+                .link = segment.link,
+            });
+            col += @intCast(w);
+        }
+        if (stopped) break;
+    }
 }
 
 /// Fill an entire row with `style` (background and glyph defaults).
@@ -454,6 +480,52 @@ test "TestApp skips wide glyph continuation cells and trims trailing spaces" {
     try app.drawWith(null, Ctx.draw);
     try testing.expectEqualStrings("a中b", app.row(0));
     try testing.expectEqualStrings("", app.row(1));
+}
+
+test "printRow omits graphemes that do not fit completely" {
+    const Narrow = struct {
+        fn draw(_: ?*anyopaque, win: vaxis.Window, th: Theme, now: u64) void {
+            _ = th;
+            _ = now;
+            win.writeCell(2, 0, .{ .char = .{ .grapheme = "z", .width = 1 } });
+            const child = win.child(.{ .x_off = 1, .width = 1, .height = 1 });
+            printRow(child, 0, &.{.{ .text = "中a" }});
+        }
+    };
+    const App = TestApp(u32);
+    var app = App.new(testing.allocator, 4, 2);
+    defer app.deinit();
+    try app.drawWith(null, Narrow.draw);
+    try testing.expectEqualStrings("  z", app.row(0));
+
+    const WideSegments = struct {
+        fn draw(_: ?*anyopaque, win: vaxis.Window, th: Theme, now: u64) void {
+            _ = th;
+            _ = now;
+            const child = win.child(.{ .width = 3, .height = 1 });
+            printRow(child, 0, &.{
+                .{ .text = "ab" },
+                .{ .text = "中c" },
+            });
+        }
+    };
+    var seg_app = App.new(testing.allocator, 6, 2);
+    defer seg_app.deinit();
+    try seg_app.drawWith(null, WideSegments.draw);
+    try testing.expectEqualStrings("ab", seg_app.row(0));
+
+    const Wide = struct {
+        fn draw(_: ?*anyopaque, win: vaxis.Window, th: Theme, now: u64) void {
+            _ = th;
+            _ = now;
+            const child = win.child(.{ .width = 2, .height = 1 });
+            printRow(child, 0, &.{.{ .text = "中" }});
+        }
+    };
+    var wide_app = App.new(testing.allocator, 4, 2);
+    defer wide_app.deinit();
+    try wide_app.drawWith(null, Wide.draw);
+    try testing.expectEqualStrings("中", wide_app.row(0));
 }
 
 test "width method mapping" {
