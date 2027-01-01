@@ -117,8 +117,8 @@
               background (get input :background)
               req @{:description (or (get input :description) "")
                    :prompt (or (get input :prompt) "")
-                   :subagent_type (or kind "research")
                    :background (= background true)}]
+          (when (nil? resume) (put req :subagent_type (or kind "research")))
           (when (not (nil? resume)) (put req :resume resume))
           (when (not (nil? output-schema)) (put req :output_schema output-schema))
           (when (not (nil? model)) (put req :model model))

@@ -4093,6 +4093,36 @@ test "structured output local tool validates captures and reports short schema e
     try std.testing.expect(!still_present);
 }
 
+test "task tool omits subagent_type when resuming and defaults new tasks to research" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main, .yolo = true });
+    defer reg.deinit();
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        last: []const u8 = "",
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.last = self.allocator.dupe(u8, request_json) catch "";
+            const reply = allocator.dupe(u8, "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\"}") catch
+                return .{ .err = "out of memory" };
+            return .{ .ok = reply };
+        }
+    };
+    var capture = Capture{ .allocator = arena };
+    reg.setSubagentBridge(.{ .ctx = &capture, .run_fn = Capture.run });
+
+    const resumed = try reg.execute(arena, std.testing.io, testCall("task", "{\"resume\":\"t-1\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!resumed.is_error);
+    try expectContains(capture.last, "\"resume\":\"t-1\"");
+    try std.testing.expect(std.mem.indexOf(u8, capture.last, "subagent_type") == null);
+
+    const fresh = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!fresh.is_error);
+    try expectContains(capture.last, "\"subagent_type\":\"research\"");
+}
+
 test "task tool without host bridge reports unavailable and task_message/stop are built-in allows" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
