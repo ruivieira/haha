@@ -366,7 +366,7 @@ const SubmitCtx = struct {
                 self.at_line_start = std.mem.endsWith(u8, d.text, "\n");
                 return true;
             },
-            .ThinkingDelta, .ToolPending, .TodoList => return true,
+            .ThinkingDelta, .ToolPending, .ToolSkipped, .TodoList => return true,
             .ToolCall => |tc| {
                 const header = if (std.mem.eql(u8, tc.name, tool.BASH_TOOL_NAME))
                     std.fmt.allocPrint(self.allocator, "$ {s}", .{tc.summary}) catch return false

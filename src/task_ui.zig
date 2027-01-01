@@ -6,7 +6,7 @@ const tasks = @import("tasks.zig");
 const textlib = @import("text.zig");
 const tui = @import("tui.zig");
 
-pub const AgentKind = enum { thinking, delta, tool_pending, tool_call, tool_result, notice, assistant_start };
+pub const AgentKind = enum { thinking, delta, tool_pending, tool_call, tool_result, tool_skipped, notice, assistant_start };
 
 pub const EntryKind = enum { text, thinking, tool, notice };
 pub const EntryStatus = enum { running, ok, err };
@@ -398,6 +398,32 @@ pub const State = struct {
                     });
                 }
             },
+            .tool_skipped => {
+                view.active_text = null;
+                view.active_thinking = null;
+                var found = false;
+                for (view.entries.items) |*e| {
+                    if (e.kind == .tool and std.mem.eql(u8, e.id, id)) {
+                        const label = if (annotation.len > 0) annotation else text;
+                        self.allocator.free(e.annotation);
+                        e.annotation = self.allocator.dupe(u8, label) catch "";
+                        e.status = .err;
+                        e.pending = false;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    _ = self.appendEntry(view, .{
+                        .kind = .tool,
+                        .id = id,
+                        .name = name,
+                        .summary = name,
+                        .annotation = if (annotation.len > 0) annotation else text,
+                        .status = .err,
+                    });
+                }
+            },
             .notice => {
                 _ = self.appendEntry(view, .{ .kind = .notice, .text = text });
             },
@@ -578,4 +604,20 @@ test "task ui state stores streamed task events and renders picker lines" {
     try std.testing.expect(std.mem.indexOf(u8, line, "t-1") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "look around") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "research") != null);
+}
+
+test "task ui tool_skipped clears pending and marks the entry as an error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var state = State.init(a);
+    defer state.deinit();
+    state.onAgentEvent("t-1", "look around", .tool_pending, "c1", "bash", "", "", "", false);
+    state.onAgentEvent("t-1", "look around", .tool_skipped, "c1", "bash", "Interrupted by a new message before this tool ran.", "Interrupted by a new message before this tool ran.", "", true);
+    const view = state.viewFor("t-1") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), view.entries.items.len);
+    const entry = view.entries.items[0];
+    try std.testing.expect(!entry.pending);
+    try std.testing.expect(entry.status == .err);
+    try std.testing.expectEqualStrings("Interrupted by a new message before this tool ran.", entry.annotation);
 }

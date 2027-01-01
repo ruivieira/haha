@@ -23,6 +23,7 @@ pub const Event = union(enum) {
         annotation: []const u8,
         is_error: bool,
     },
+    ToolSkipped: struct { id: []const u8, name: []const u8, reason: []const u8 },
     /// Borrowed todo items emitted after a successful todo_write call; valid
     /// only for the duration of the callback.
     TodoList: struct { items: []const todo.Item },
@@ -376,6 +377,11 @@ fn applyReply(
                     .ok => {},
                     .err => |e| return .{ .err = e },
                 }
+                if (!on_event.call(on_event.ctx, .{ .ToolSkipped = .{
+                    .id = call.id,
+                    .name = call.function.name,
+                    .reason = synthetic,
+                } })) return .{ .err = .Cancelled };
                 continue;
             }
         }
@@ -880,6 +886,7 @@ const Recorder = struct {
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .Notice => |e| return self.push("notice:{s}", .{e.text}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -988,6 +995,7 @@ const DetailedCtx = struct {
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .Notice => |e| return self.push("notice:{s}", .{e.text}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -2148,6 +2156,7 @@ const PendingCtx = struct {
             .Delta => |e| return self.push("delta:{s}", .{e.text}),
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
+            .ToolSkipped => |e| return self.push("skipped:{s}", .{e.id}),
             .ThinkingDelta, .CompactionStarted, .CompactionDone, .Notice => return true,
         }
     }
@@ -2201,6 +2210,83 @@ test "agent run_turn emits ToolPending before ToolCall" {
     try std.testing.expectEqualStrings("start", ctx.events.items[3]);
     try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
     try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+}
+
+const SteeredParallelCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+    fn push(self: *SteeredParallelCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+    fn onEvent(self: *SteeredParallelCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| return self.push("pending:{s}:{s}", .{ e.id, e.name }),
+            .ToolCall => |e| {
+                if (std.mem.eql(u8, e.id, "c1")) self.control.pushMessage("steer", true) catch {};
+                return self.push("call:{s}:{s}:{s}", .{ e.id, e.name, e.summary });
+            },
+            .ToolResult => |e| return self.push("result:{s}:{s}", .{ e.id, e.text }),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}:{s}", .{ e.id, e.name, e.reason }),
+            else => return true,
+        }
+    }
+};
+test "agent run_turn emits ToolSkipped for an interrupted sibling tool call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"printf two\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteeredParallelCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteeredParallelCtx, &ctx);
+    cb.control = &control;
+    _ = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqualStrings("pending:c1:bash", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("pending:c2:bash", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("call:c1:bash:printf out", ctx.events.items[2]);
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[3], "result:c1:"));
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[4], "skipped:c2:bash:"));
+    var c2_results: usize = 0;
+    for (ctx.events.items) |ev| {
+        if (std.mem.startsWith(u8, ev, "result:c2:")) c2_results += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), c2_results);
 }
 
 test "agent run_turn retries 5xx only when nothing streamed" {

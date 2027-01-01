@@ -106,6 +106,7 @@ pub const UiMsg = union(enum) {
         annotation: []const u8,
         is_error: bool,
     },
+    ToolSkipped: struct { id: []const u8, name: []const u8, reason: []const u8 },
     TodoList: struct { items: []const todo.Item },
     PermissionRequest: struct {
         tool: []const u8,
@@ -206,6 +207,14 @@ pub const UiMsg = union(enum) {
                     .is_error = m.is_error,
                 } };
             },
+            .ToolSkipped => |m| blk: {
+                const id = try allocator.dupe(u8, m.id);
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, m.name);
+                errdefer allocator.free(name);
+                const reason = try allocator.dupe(u8, m.reason);
+                break :blk .{ .ToolSkipped = .{ .id = id, .name = name, .reason = reason } };
+            },
             .TodoList => |m| blk: {
                 const items = try todo.cloneItems(allocator, m.items);
                 break :blk .{ .TodoList = .{ .items = items } };
@@ -301,6 +310,11 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.text);
                 allocator.free(m.output);
                 allocator.free(m.annotation);
+            },
+            .ToolSkipped => |m| {
+                allocator.free(m.id);
+                allocator.free(m.name);
+                allocator.free(m.reason);
             },
             .TodoList => |m| todo.freeItems(allocator, m.items),
             .PermissionRequest => |m| {
@@ -858,6 +872,41 @@ pub const UiState = struct {
         self.follow_tail = true;
     }
 
+    pub fn onToolSkipped(self: *UiState, id: []const u8, name: []const u8, reason: []const u8) void {
+        self.repaint = true;
+        self.finishThinking(true);
+        var found: ?usize = null;
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries.items[i].kind == .Tool and std.mem.eql(u8, self.entries.items[i].id, id)) {
+                found = i;
+                break;
+            }
+        }
+        if (found) |fi| {
+            const old_annotation = self.entries.items[fi].annotation;
+            self.entries.items[fi].annotation = dupeString(self.allocator, reason);
+            self.allocator.free(old_annotation);
+            self.entries.items[fi].status = .Error;
+            self.entries.items[fi].pending = false;
+        } else {
+            self.entries.append(self.allocator, .{
+                .kind = .Tool,
+                .text = "",
+                .id = dupeString(self.allocator, id),
+                .name = dupeString(self.allocator, name),
+                .summary = dupeString(self.allocator, name),
+                .annotation = dupeString(self.allocator, reason),
+                .status = .Error,
+                .pending = false,
+                .expanded = false,
+            }) catch @panic("out of memory");
+        }
+        self.lines_dirty = true;
+        self.follow_tail = true;
+    }
+
     pub fn onAssistantStart(self: *UiState) void {
         self.finishThinking(true);
         self.active_entry = null;
@@ -1227,6 +1276,7 @@ pub const UiState = struct {
             .ToolPending => |m| self.onToolPending(m.id, m.name),
             .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
+            .ToolSkipped => |m| self.onToolSkipped(m.id, m.name, m.reason),
             .TodoList => |m| self.onTodoList(m.items),
             .PermissionRequest => |m| self.onPermissionRequestLabelled(m.tool, m.scopes, m.label, m.id),
             .TaskStatus => |m| {
