@@ -155,6 +155,7 @@ const Task = struct {
     completed: bool = false,
     slot_held: bool = false,
     stop_requested: bool = false,
+    foreground_waiters: usize = 0,
     cancelled: bool = false,
     is_error: bool = false,
     stats: subagent.Stats = .{},
@@ -525,6 +526,10 @@ pub const TaskManager = struct {
                         self.mutex.unlock(self.io);
                         return replyErr(allocator, "task '{s}' is still running", .{id_trim});
                     }
+                    if (self.tasks.items[i].foreground_waiters > 0) {
+                        self.mutex.unlock(self.io);
+                        return replyErr(allocator, "task '{s}' is still awaited by a foreground caller", .{id_trim});
+                    }
                     old_task = self.tasks.orderedRemove(i);
                     continue;
                 }
@@ -682,10 +687,12 @@ pub const TaskManager = struct {
         });
 
         self.mutex.lockUncancelable(self.io);
+        task.foreground_waiters += 1;
         while (!task.completed and !task.detached and !self.shutdown_flag) {
             self.cond.waitUncancelable(self.io, &self.mutex);
         }
         if (task.detached) {
+            task.foreground_waiters -= 1;
             self.mutex.unlock(self.io);
             return self.receiptReply(allocator, task, "Moved task to background");
         }
@@ -698,6 +705,7 @@ pub const TaskManager = struct {
             const text_copy = allocator.dupe(u8, text) catch "";
             const output_copy = allocator.dupe(u8, output) catch "";
             const annotation_copy = allocator.dupe(u8, annotation) catch "";
+            task.foreground_waiters -= 1;
             self.mutex.unlock(self.io);
             return replyOk(allocator, &.{
                 .{ .key = "text", .value = .{ .string = text_copy } },
@@ -709,6 +717,7 @@ pub const TaskManager = struct {
             });
         }
         // Shutdown while waiting.
+        task.foreground_waiters -= 1;
         self.mutex.unlock(self.io);
         return replyErr(allocator, "subagent manager is shutting down", .{});
     }
@@ -909,7 +918,7 @@ pub const TaskManager = struct {
         while (i > 0) {
             i -= 1;
             if (std.mem.eql(u8, self.tasks.items[i].id, id)) {
-                if (!self.tasks.items[i].completed) {
+                if (!self.tasks.items[i].completed or self.tasks.items[i].foreground_waiters > 0) {
                     self.mutex.unlock(self.io);
                     return false;
                 }
@@ -2198,6 +2207,99 @@ test "task manager explicit stop deletes the checkpoint and marks user stop" {
     try std.testing.expect(comp.user_stopped);
     try std.testing.expectEqual(TaskStatus.cancelled, comp.status);
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+}
+
+test "task manager keeps completed tasks alive for foreground waiters" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-19", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const plain_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, plain_body);
+    var reply = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"fg\",\"prompt\":\"work\"}"));
+    defer reply.deinit();
+    const id = try a.dupe(u8, reply.value.object.get("task-id").?.string);
+
+    // Force an active foreground waiter on the completed task.
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id)) task.foreground_waiters = 1;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    try std.testing.expect(!manager.deleteTask(id));
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id)) task.foreground_waiters = 0;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    try std.testing.expect(manager.deleteTask(id));
+
+    // Resume replacement is guarded by the same foreground waiter count.
+    var reply2 = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"fg2\",\"prompt\":\"work\"}"));
+    defer reply2.deinit();
+    const id2 = try a.dupe(u8, reply2.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, "chat-19", id2);
+    const record = checkpoint.Record{
+        .task_id = id2,
+        .owner = OWNER,
+        .description = "fg2",
+        .prompt = "old",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, ckpt, record);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id2)) task.foreground_waiters = 1;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    const resume_json = try std.fmt.allocPrint(a, "{{\"resume\":\"{s}\",\"prompt\":\"finish\"}}", .{id2});
+    const guard_err = try errReplyText(a, manager.handleRun(a, resume_json));
+    try expectContains(guard_err, "foreground caller");
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id2)) task.foreground_waiters = 0;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    const resumed_body =
+        \\data: {"choices":[{"delta":{"content":"resumed"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200, resumed_body);
+    var resumed = try okReplyJson(a, manager.handleRun(a, resume_json));
+    defer resumed.deinit();
+    try expectContains(resumed.value.object.get("text").?.string, "resumed");
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
