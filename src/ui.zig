@@ -515,9 +515,18 @@ pub const UiState = struct {
 
     pub fn onPermissionRequestLabelled(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64) void {
         if (id == 0) {
-            // Legacy single-slot request (foreground worker): replace any
-            // current prompt instead of queueing it.
+            // Legacy single-slot request (foreground worker): replace an
+            // active legacy prompt, but preserve a displaced task prompt.
             if (self.permission) |*perm| {
+                if (self.permission_id != 0) {
+                    const displaced = PendingPermission{
+                        .id = self.permission_id,
+                        .tool = dupeString(self.allocator, perm.tool),
+                        .scopes = permission_ui.cloneScopes(self.allocator, perm.scopes) catch @panic("out of memory"),
+                        .label = dupeString(self.allocator, perm.label),
+                    };
+                    self.pending_permissions.insert(self.allocator, 0, displaced) catch @panic("out of memory");
+                }
                 perm.deinit();
                 self.permission = null;
             }
@@ -3914,4 +3923,38 @@ test "ui frees promoted permission requests once installed" {
     try std.testing.expectEqual(@as(u64, 3), s.permission_id);
     s.clearPermission();
     try std.testing.expect(!s.permissionPending());
+}
+
+test "ui preserves a displaced task permission prompt when a legacy request arrives" {
+    const a = std.testing.allocator;
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    const scopes = [_][]const u8{"scope-5"};
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &scopes,
+        .id = 5,
+        .label = "task prompt",
+    } });
+    try std.testing.expectEqual(@as(u64, 5), s.permission_id);
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "edit",
+        .scopes = &.{},
+        .id = 0,
+        .label = "",
+    } });
+    try std.testing.expectEqual(@as(u64, 0), s.permission_id);
+    s.clearPermission();
+    try std.testing.expectEqual(@as(u64, 5), s.permission_id);
+    try std.testing.expectEqualStrings("bash", s.permission.?.tool);
+    try std.testing.expectEqualStrings("task prompt", s.permission.?.label);
+    s.clearPermission();
+    try std.testing.expect(!s.permissionPending());
+
+    // Legacy id-0 replacement keeps its old behavior (no queueing).
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "bash", .scopes = &.{}, .id = 0, .label = "one" } });
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "edit", .scopes = &.{}, .id = 0, .label = "two" } });
+    try std.testing.expectEqual(@as(usize, 0), s.pending_permissions.items.len);
+    try std.testing.expectEqualStrings("edit", s.permission.?.tool);
+    try std.testing.expectEqualStrings("two", s.permission.?.label);
 }
