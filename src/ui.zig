@@ -113,6 +113,7 @@ pub const UiMsg = union(enum) {
         scopes: []const []const u8,
         id: u64 = 0,
         label: []const u8 = "",
+        task_id: []const u8 = "",
     },
     TaskStatus: struct {
         id: []const u8,
@@ -225,7 +226,15 @@ pub const UiMsg = union(enum) {
                 const scopes = try permission_ui.cloneScopes(allocator, m.scopes);
                 errdefer permission_ui.freeScopes(allocator, scopes);
                 const label = try allocator.dupe(u8, m.label);
-                break :blk .{ .PermissionRequest = .{ .tool = tool_copy, .scopes = scopes, .id = m.id, .label = label } };
+                errdefer allocator.free(label);
+                const task_id = try allocator.dupe(u8, m.task_id);
+                break :blk .{ .PermissionRequest = .{
+                    .tool = tool_copy,
+                    .scopes = scopes,
+                    .id = m.id,
+                    .label = label,
+                    .task_id = task_id,
+                } };
             },
             .TaskStatus => |m| .{ .TaskStatus = .{
                 .id = try allocator.dupe(u8, m.id),
@@ -321,6 +330,7 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.tool);
                 permission_ui.freeScopes(allocator, m.scopes);
                 allocator.free(m.label);
+                allocator.free(m.task_id);
             },
             .TaskStatus => |m| {
                 allocator.free(m.id);
@@ -359,11 +369,13 @@ const PendingPermission = struct {
     tool: []const u8,
     scopes: []const []const u8,
     label: []const u8,
+    task_id: []const u8,
 
     fn deinit(self: *PendingPermission, allocator: std.mem.Allocator) void {
         allocator.free(self.tool);
         permission_ui.freeScopes(allocator, self.scopes);
         allocator.free(self.label);
+        allocator.free(self.task_id);
     }
 };
 
@@ -401,6 +413,7 @@ pub const UiState = struct {
     task_manager: ?*tasks.TaskManager = null,
     task_ui: task_ui.State,
     permission_id: u64 = 0,
+    permission_task_id: []const u8 = "",
     pending_permissions: std.ArrayList(PendingPermission) = .empty,
     pending_background: std.ArrayList([]const u8) = .empty,
     background_inject_ctx: ?*anyopaque = null,
@@ -457,6 +470,8 @@ pub const UiState = struct {
         if (self.permission) |*perm| perm.deinit();
         self.permission = null;
         self.permission_id = 0;
+        if (self.permission_task_id.len > 0) self.allocator.free(self.permission_task_id);
+        self.permission_task_id = "";
         for (self.pending_permissions.items) |*p| p.deinit(self.allocator);
         self.pending_permissions.deinit(self.allocator);
         self.pending_permissions = .empty;
@@ -514,6 +529,10 @@ pub const UiState = struct {
     }
 
     pub fn onPermissionRequestLabelled(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64) void {
+        self.onPermissionRequestTask(tool, scopes, label, id, "");
+    }
+
+    pub fn onPermissionRequestTask(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64, task_id: []const u8) void {
         if (id == 0) {
             // Legacy single-slot request (foreground worker): replace an
             // active legacy prompt, but preserve a displaced task prompt.
@@ -524,13 +543,14 @@ pub const UiState = struct {
                         .tool = dupeString(self.allocator, perm.tool),
                         .scopes = permission_ui.cloneScopes(self.allocator, perm.scopes) catch @panic("out of memory"),
                         .label = dupeString(self.allocator, perm.label),
+                        .task_id = dupeString(self.allocator, self.permission_task_id),
                     };
                     self.pending_permissions.insert(self.allocator, 0, displaced) catch @panic("out of memory");
                 }
                 perm.deinit();
                 self.permission = null;
             }
-            self.installPermission(tool, scopes, label, id);
+            self.installPermission(tool, scopes, label, id, task_id);
             return;
         }
         if (self.permission != null) {
@@ -539,17 +559,25 @@ pub const UiState = struct {
                 .tool = dupeString(self.allocator, tool),
                 .scopes = permission_ui.cloneScopes(self.allocator, scopes) catch @panic("out of memory"),
                 .label = dupeString(self.allocator, label),
+                .task_id = dupeString(self.allocator, task_id),
             };
             self.pending_permissions.append(self.allocator, pending) catch @panic("out of memory");
             return;
         }
-        self.installPermission(tool, scopes, label, id);
+        self.installPermission(tool, scopes, label, id, task_id);
     }
 
-    fn installPermission(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64) void {
+    fn setPermissionTaskId(self: *UiState, task_id: []const u8) void {
+        if (self.permission_task_id.len > 0) self.allocator.free(self.permission_task_id);
+        self.permission_task_id = if (task_id.len > 0) dupeString(self.allocator, task_id) else "";
+    }
+
+    fn installPermission(self: *UiState, tool: []const u8, scopes: []const []const u8, label: []const u8, id: u64, task_id: []const u8) void {
         const perm_prompt = permission_ui.PermissionPrompt.initWithLabel(self.allocator, tool, scopes, label) catch @panic("out of memory");
+        if (self.permission) |*old| old.deinit();
         self.permission = perm_prompt;
         self.permission_id = id;
+        self.setPermissionTaskId(task_id);
         self.repaint = true;
     }
 
@@ -557,8 +585,17 @@ pub const UiState = struct {
         const perm_prompt = self.permission;
         self.permission = null;
         self.permission_id = 0;
+        self.setPermissionTaskId("");
         if (perm_prompt != null) self.repaint = true;
         return perm_prompt;
+    }
+
+    fn promotePendingPermission(self: *UiState) void {
+        if (self.permission != null) return;
+        if (self.pending_permissions.items.len == 0) return;
+        var next = self.pending_permissions.orderedRemove(0);
+        self.installPermission(next.tool, next.scopes, next.label, next.id, next.task_id);
+        next.deinit(self.allocator);
     }
 
     pub fn clearPermission(self: *UiState) void {
@@ -566,12 +603,33 @@ pub const UiState = struct {
             perm.deinit();
             self.permission = null;
             self.permission_id = 0;
+            self.setPermissionTaskId("");
             self.repaint = true;
         }
-        if (self.pending_permissions.items.len > 0) {
-            var next = self.pending_permissions.orderedRemove(0);
-            self.installPermission(next.tool, next.scopes, next.label, next.id);
-            next.deinit(self.allocator);
+        self.promotePendingPermission();
+    }
+
+    /// Drop active or queued permission prompts belonging to a finished task.
+    pub fn dropTaskPermission(self: *UiState, task_id: []const u8) void {
+        if (task_id.len == 0) return;
+        var i: usize = 0;
+        while (i < self.pending_permissions.items.len) {
+            if (std.mem.eql(u8, self.pending_permissions.items[i].task_id, task_id)) {
+                var removed = self.pending_permissions.orderedRemove(i);
+                removed.deinit(self.allocator);
+            } else {
+                i += 1;
+            }
+        }
+        if (self.permission != null and self.permission_id != 0 and
+            std.mem.eql(u8, self.permission_task_id, task_id))
+        {
+            self.permission.?.deinit();
+            self.permission = null;
+            self.permission_id = 0;
+            self.setPermissionTaskId("");
+            self.repaint = true;
+            self.promotePendingPermission();
         }
     }
 
@@ -1288,7 +1346,7 @@ pub const UiState = struct {
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
             .ToolSkipped => |m| self.onToolSkipped(m.id, m.name, m.reason),
             .TodoList => |m| self.onTodoList(m.items),
-            .PermissionRequest => |m| self.onPermissionRequestLabelled(m.tool, m.scopes, m.label, m.id),
+            .PermissionRequest => |m| self.onPermissionRequestTask(m.tool, m.scopes, m.label, m.id, m.task_id),
             .TaskStatus => |m| {
                 const info = tasks.TaskInfo{
                     .id = m.id,
@@ -1308,6 +1366,10 @@ pub const UiState = struct {
                     .saved = false,
                 };
                 self.task_ui.updateStatus(info);
+                switch (m.status) {
+                    .cancelled, .done, .@"error" => self.dropTaskPermission(m.id),
+                    else => {},
+                }
                 self.refreshHint();
                 self.repaint = true;
             },
@@ -3957,4 +4019,75 @@ test "ui preserves a displaced task permission prompt when a legacy request arri
     try std.testing.expectEqual(@as(usize, 0), s.pending_permissions.items.len);
     try std.testing.expectEqualStrings("edit", s.permission.?.tool);
     try std.testing.expectEqualStrings("two", s.permission.?.label);
+}
+
+test "ui drops permission prompts when their task ends" {
+    const a = std.testing.allocator;
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    const scopes = [_][]const u8{"scope"};
+    const make_status = struct {
+        fn make(id: []const u8, status: tasks.TaskStatus) UiMsg {
+            return .{ .TaskStatus = .{
+                .id = id,
+                .description = "d",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = status,
+                .background = true,
+                .movable = false,
+                .started_at = 1,
+                .finished_at = 2,
+                .duration_ns = 1000,
+                .stats = .{},
+                .is_error = false,
+            } };
+        }
+    }.make;
+
+    // Active prompt for t-1, queued prompt for t-2.
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &scopes,
+        .id = 5,
+        .label = "t1",
+        .task_id = "t-1",
+    } });
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &scopes,
+        .id = 6,
+        .label = "t2",
+        .task_id = "t-2",
+    } });
+    try std.testing.expectEqual(@as(u64, 5), s.permission_id);
+    _ = s.onMsg(make_status("t-1", .cancelled));
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqual(@as(u64, 6), s.permission_id);
+    try std.testing.expectEqualStrings("t-2", s.permission_task_id);
+    _ = s.onMsg(make_status("t-1", .cancelled));
+    try std.testing.expectEqual(@as(u64, 6), s.permission_id);
+
+    // Queued prompt for a finished task never appears.
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &scopes,
+        .id = 7,
+        .label = "t3",
+        .task_id = "t-3",
+    } });
+    _ = s.onMsg(make_status("t-3", .done));
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &scopes,
+        .id = 8,
+        .label = "t4",
+        .task_id = "t-4",
+    } });
+    _ = s.onMsg(make_status("t-2", .@"error"));
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqual(@as(u64, 8), s.permission_id);
+    try std.testing.expectEqualStrings("t-4", s.permission_task_id);
+    _ = s.onMsg(make_status("t-4", .done));
+    try std.testing.expect(!s.permissionPending());
 }

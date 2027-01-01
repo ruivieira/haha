@@ -481,6 +481,7 @@ pub const TuiSink = struct {
             .scopes = cloneScopesForSink(self.allocator, req.scopes) catch return .deny,
             .id = req_id,
             .label = self.dup(label),
+            .task_id = self.dup(id),
         } });
         return self.permission_channel.waitId(req_id) orelse .deny;
     }
