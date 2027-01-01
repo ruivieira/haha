@@ -20,6 +20,8 @@ test {
     _ = @import("template.zig");
     _ = @import("test_support.zig");
     _ = @import("text.zig");
+    _ = @import("todo.zig");
+    _ = @import("todo_ui.zig");
     _ = @import("toml.zig");
     _ = @import("tool.zig");
     _ = @import("tui.zig");

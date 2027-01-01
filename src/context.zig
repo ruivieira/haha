@@ -14,9 +14,9 @@ pub const MAX_RESERVED_PERCENT: u64 = 50;
 pub const RECENT_TOOL_RESULT_BUDGET: u64 = 65_536;
 
 pub const SUMMARY_SYSTEM: []const u8 = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone. Respond with text only. Do not call any tools. Produce the summary as your response.";
-pub const SUMMARY_PROMPT: []const u8 = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact.";
+pub const SUMMARY_PROMPT: []const u8 = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact. If a todo list was in use, include a '## Todo list' section repeating it verbatim with each item's current status.";
 pub const SUMMARY_QUESTION: []const u8 = "What did we do so far?";
-pub const CONTINUE_PROMPT: []const u8 = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
+pub const CONTINUE_PROMPT: []const u8 = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated.";
 pub const TOOL_RESULT_PLACEHOLDER: []const u8 = "[tool result]";
 
 pub const Gauge = struct {
@@ -598,6 +598,7 @@ test "summarize sends transcript without tools and returns text and usage" {
     try expectContains(sent_body, "first topic");
     try expectContains(sent_body, "did work");
     try expectContains(sent_body, SUMMARY_PROMPT);
+    try expectContains(sent_body, "## Todo list");
     try expectContains(sent_body, "\"role\":\"system\"");
     try expectContains(sent_body, "\"role\":\"user\"");
     try expectNotContains(sent_body, "\"tools\"");
@@ -670,4 +671,11 @@ test "summarize propagates provider HTTP errors" {
         .ok => false,
     };
     try std.testing.expect(caught);
+}
+
+test "compaction prompts mention todo list preservation" {
+    try expectContains(SUMMARY_PROMPT, "## Todo list");
+    try expectContains(SUMMARY_PROMPT, "repeating it verbatim");
+    try expectContains(CONTINUE_PROMPT, "todo_write");
+    try expectContains(CONTINUE_PROMPT, "restore it");
 }

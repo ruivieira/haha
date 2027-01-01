@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Embedded `todo_write` tool, prompt hint, and `haha/todo/update` host function for structured multi-step todo lists (replace-all semantics, status aliases, sanitized item content, summary output, and `N todos` call headers).
+- TUI todo panel docked above the prompt with status-styled markers, a `Ctrl+T` hide/show toggle, a compact leading `todos done/total · Ctrl+T` segment in the prompt hint while hidden, automatic hiding for empty lists, and retirement of finished lists only after a normally completed turn; `/clear` also clears the list.
+- Compaction prompts now preserve the todo list: the summary repeats it with each item's status and the continuation restores it with `todo_write`.
+
 ## [0.0.2] - 2027-01-01
 
 ### Added

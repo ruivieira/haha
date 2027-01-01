@@ -7,6 +7,7 @@ const context = @import("context.zig");
 const http_client = @import("http_client.zig");
 const provider = @import("provider.zig");
 const tool = @import("tool.zig");
+const todo = @import("todo.zig");
 
 pub const Event = union(enum) {
     ThinkingDelta: struct { text: []const u8 },
@@ -21,6 +22,9 @@ pub const Event = union(enum) {
         annotation: []const u8,
         is_error: bool,
     },
+    /// Borrowed todo items emitted after a successful todo_write call; valid
+    /// only for the duration of the callback.
+    TodoList: struct { items: []const todo.Item },
     AssistantStart,
     CompactionStarted: struct { before_tokens: u64, context_window: u64 },
     CompactionDone: struct {
@@ -221,6 +225,14 @@ fn applyReply(
         if (!on_event.call(on_event.ctx, call_event)) return .{ .err = .Cancelled };
 
         const outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+        var pending_todo = registry.takeTodoUpdate();
+        defer if (pending_todo) |*list| list.deinit();
+        if (!outcome.is_error) {
+            if (pending_todo) |*list| {
+                const todo_event = Event{ .TodoList = .{ .items = list.items } };
+                if (!on_event.call(on_event.ctx, todo_event)) return .{ .err = .Cancelled };
+            }
+        }
         const result_event = Event{ .ToolResult = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
             .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
@@ -590,6 +602,7 @@ const Recorder = struct {
                 return self.push("result:{s}", .{e.text});
             },
             .AssistantStart => return self.push("start", .{}),
+            .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -696,6 +709,7 @@ const DetailedCtx = struct {
                 e.id, e.name, e.text, e.output, e.annotation, e.is_error,
             }),
             .AssistantStart => return self.push("start", .{}),
+            .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -1855,6 +1869,7 @@ const PendingCtx = struct {
             },
             .Delta => |e| return self.push("delta:{s}", .{e.text}),
             .AssistantStart => return self.push("start", .{}),
+            .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .ThinkingDelta, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -1991,6 +2006,101 @@ test "agent retry delay grows with a cap" {
     try std.testing.expectEqual(@as(u64, 350), retryDelayMs(cfg, 10));
     cfg.retry_base_ms = 0;
     try std.testing.expectEqual(@as(u64, 0), retryDelayMs(cfg, 1));
+}
+
+const TodoEventCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+    switched: bool = false,
+    final_body: []const u8,
+
+    fn push(self: *TodoEventCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *TodoEventCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolCall => |e| return self.push("call:{s}:{s}", .{ e.name, e.summary }),
+            .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
+            .ToolResult => |e| {
+                if (!self.switched) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost("/v1/chat/completions", 200, self.final_body);
+                    self.switched = true;
+                }
+                return self.push("result:{s}", .{e.text});
+            },
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            .AssistantStart => return self.push("start", .{}),
+            else => return true,
+        }
+    }
+
+    fn callback(self: *TodoEventCtx) EventCallback {
+        return callbackFor(TodoEventCtx, self);
+    }
+};
+
+fn todoToolBody(comptime arguments: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"todo_write\",\"arguments\":\"" ++
+        arguments ++
+        "\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+}
+
+test "agent emits borrowed TodoList before ToolResult and skips it on errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "plan" }};
+
+    const tool_body = todoToolBody(
+        "{\\\"todos\\\":[{\\\"content\\\":\\\"a\\\",\\\"status\\\":\\\"done\\\"},{\\\"content\\\":\\\"b\\\",\\\"status\\\":\\\"pending\\\"}]}",
+    );
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var ctx = TodoEventCtx{ .allocator = arena, .final_body = final_body };
+    _ = try expectOk(Outcome, runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback()));
+    try std.testing.expectEqual(@as(usize, 5), ctx.events.items.len);
+    try std.testing.expectEqualStrings("call:todo_write:2 todos", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("todos:2", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("result:Todos updated: 1 completed, 1 pending", ctx.events.items[2]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[3]);
+    try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
+
+    // Empty list emits an empty TodoList event.
+    http_client.stubReset(4);
+    const empty_body = todoToolBody("{\\\"todos\\\":[]}");
+    http_client.stubOnPost("/v1/chat/completions", 200, empty_body);
+    var empty_ctx = TodoEventCtx{ .allocator = arena, .final_body = final_body };
+    _ = try expectOk(Outcome, runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), empty_ctx.callback()));
+    try std.testing.expectEqualStrings("call:todo_write:0 todos", empty_ctx.events.items[0]);
+    try std.testing.expectEqualStrings("todos:0", empty_ctx.events.items[1]);
+
+    // Error outcome emits no TodoList event.
+    http_client.stubReset(4);
+    const bad_body = todoToolBody("{\\\"todos\\\":[{\\\"content\\\":\\\"a\\\",\\\"status\\\":\\\"bogus\\\"}]}");
+    http_client.stubOnPost("/v1/chat/completions", 200, bad_body);
+    var bad_ctx = TodoEventCtx{ .allocator = arena, .final_body = final_body };
+    _ = try expectOk(Outcome, runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), bad_ctx.callback()));
+    try std.testing.expectEqualStrings("call:todo_write:1 todos", bad_ctx.events.items[0]);
+    for (bad_ctx.events.items) |event| {
+        try std.testing.expect(!std.mem.startsWith(u8, event, "todos:"));
+    }
+    try std.testing.expect(std.mem.startsWith(u8, bad_ctx.events.items[1], "result:invalid arguments for todo_write:"));
 }
 
 fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {

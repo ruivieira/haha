@@ -107,11 +107,16 @@ fn skipColumns(line: []const u8, skip: u64, wm: vaxis.gwidth.Method) SkipResult 
 }
 
 pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
+    const rows: u16 = win.height;
+    const prompt_h: u16 = panelHeight(state, rows);
+    const top: u16 = if (rows > prompt_h) rows - prompt_h else 0;
+    drawAt(state, win, th, top);
+}
+
+pub fn drawAt(state: *PromptState, win: vaxis.Window, th: tui.Theme, top: u16) void {
     const cols: u16 = win.width;
     const rows: u16 = win.height;
     const box_h: u16 = boxHeight(state, rows);
-    const prompt_h: u16 = box_h + 2;
-    const view_h: u16 = if (rows > prompt_h) rows - prompt_h else 0;
     const input_w: u16 = if (cols > 4) cols - 4 else 1;
     const content_rows: u16 = if (box_h > 2) box_h - 2 else 1;
     const wm = win.screen.width_method;
@@ -120,7 +125,7 @@ pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
 
     win.hideCursor();
     const box = win.child(.{
-        .y_off = @intCast(view_h),
+        .y_off = @intCast(top),
         .width = cols,
         .height = box_h,
         .border = .{
@@ -183,7 +188,7 @@ pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
     }
 
     const hint_style = vaxis.Style{ .dim = true };
-    const hint_row = view_h + box_h;
+    const hint_row = top + box_h;
     tui.printRow(win, hint_row, &.{.{ .text = state.hint, .style = hint_style }});
     tui.printRow(win, hint_row + 1, &.{.{ .text = KEYS_HINT, .style = hint_style }});
 }

@@ -52,7 +52,7 @@ haha --help | -h
 
 ### Agent tool loop
 
-The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash` and `skill` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash`, `skill`, and `todo_write` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
 
 `bash` is implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`). Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
 
@@ -60,7 +60,7 @@ The tool loop is always active; there is no `--agent` flag. Every request carrie
 
 Prompt size is tracked across the conversation from the provider-reported prompt tokens plus an estimate for messages appended since the last response. Summarization triggers before the tracked size reaches the context window minus a reserve of 20% of the window, clamped to at least 4096 tokens and at most 50% of the window, leaving room for the reply.
 
-Before a request would cross that threshold, the conversation is summarized automatically: older history is replaced with a model-written summary while the most recent messages are kept, so the run continues without losing the thread. If a provider still reports a context-overflow error, haha recovers once by compacting the history and retrying the request. `/compact` triggers the same compaction manually in line mode and the TUI.
+Before a request would cross that threshold, the conversation is summarized automatically: older history is replaced with a model-written summary while the most recent messages are kept, so the run continues without losing the thread. If a provider still reports a context-overflow error, haha recovers once by compacting the history and retrying the request. `/compact` triggers the same compaction manually in line mode and the TUI. The compaction summary prompt asks the model to repeat any todo list with each item's current status, and the continuation prompt tells it to restore that list with `todo_write` afterwards.
 
 ### Line mode
 
@@ -72,7 +72,7 @@ Provider errors are shown in the transcript in the TUI or printed to stderr in l
 
 ## Janet tools
 
-Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`), followed by user tools from the global configuration directory:
+Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`, `todo_write`), followed by user tools from the global configuration directory:
 
 - `<config-dir>/tools/*.janet`, where `<config-dir>` follows the XDG config rules below (`$XDG_CONFIG_HOME/haha` or `~/.config/haha`).
 - Only top-level regular `*.janet` files are read, sorted lexicographically. A missing `tools` directory is fine; files larger than 1 MiB are rejected.
@@ -137,6 +137,7 @@ Host functions are exposed as `haha/...` globals:
 - `haha/env`: `haha/env/cwd` and `haha/env/get`.
 - `haha/json`: `haha/json/encode` and `haha/json/decode`, using the same value conversion as tool arguments and results; encoding emits deterministic canonical key ordering.
 - `haha/skills/info` returns `{:preset "catalog"|"on_demand"|"lexical" :supports-query bool :catalog string}` for the active skill preset, `haha/skills/catalog` returns the current catalog string, `haha/skills/search` takes a query and returns hit structs with `:name`, `:description`, `:score`, and `:matched-fields`, and `haha/skills/load` takes a skill name and returns `{:location :body}` or `nil` when missing.
+- `haha/todo/update` takes the tool input object (`{:todos [...]}`), validates and stores the todo list, and returns `{:text summary :output body}` (or raises an error describing invalid input); the embedded `todo_write` tool wraps it.
 - `haha/register-tool`, `haha/register-prompt-hint`, and `haha/context`.
 
 For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`, and `os/execute`, `os/shell`, and `os/spawn` are disabled in favor of `haha/run` (which provides timeout and working-directory control).
@@ -171,10 +172,19 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `PageUp`/`PageDown` | Scroll the transcript; new replies follow the tail again. |
 | `Tab`/`Shift+Tab` | Cycle focus through tool and thinking blocks (the focused block header is highlighted). |
 | `Ctrl+O` | Expand/collapse the focused block, or the latest block when none is focused. |
+| `Ctrl+T` | Toggle the todo panel when a todo list is active; the key falls through when the list is empty. |
 | Paste | Inserted as text with terminal control sequences sanitized. |
 | `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
 | `Ctrl+C` | Cancel and leave. |
 | Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel scrolls the transcript by three rows, including when the pointer is over a block. |
+
+### Todo panel
+
+The embedded `todo_write` tool lets the model keep a structured todo list. The tool registers a prompt hint telling it to update the list after each step, and its header shows `N todos`. Statuses render as `[✓] completed`, `[•] in progress`, `[ ] pending`, and `[x] cancelled`; a tool call returns a summary (`Todos updated: N completed, N in progress, N pending, N cancelled`, or `Todos cleared` for an empty list) plus the marker lines as its output.
+
+When a non-empty todo list is present, the TUI docks a rounded panel titled ` Todos ` directly above the prompt box, one row per item with the item's status style, and `Ctrl+T to hide` on its bottom border. `Ctrl+T` hides or shows the panel. While hidden, the prompt status hint gains a compact leading `todos done/total · Ctrl+T ·` segment before the model and usage text (done counts completed items only). An empty list hides the panel automatically, and a finished list (non-empty with no pending or in-progress items) retires after a turn completes normally, not after a failed or cancelled turn. `/clear` clears the list and resets its visibility.
+
+The todo panel and `Ctrl+T` toggle are TUI-only; line mode sees the normal `todo_write` tool call and result. haha has a single session and list, with no per-task tabs.
 
 ### Tool and thinking blocks
 
