@@ -1315,17 +1315,18 @@ fn statusRank(status: TaskStatus) u8 {
     };
 }
 
+/// Order tasks with active (running/queued) rows first, then newer first.
+pub fn infoLessThan(_: void, a: TaskInfo, b: TaskInfo) bool {
+    const ra = statusRank(a.status);
+    const rb = statusRank(b.status);
+    if (ra != rb) return ra < rb;
+    return a.created_at > b.created_at;
+}
+
 pub fn formatList(self: *TaskManager, allocator: std.mem.Allocator) ![]u8 {
     const infos = try self.listInfos(allocator);
     defer freeInfos(allocator, infos);
-    std.mem.sort(TaskInfo, infos, {}, struct {
-        fn lessThan(_: void, a: TaskInfo, b: TaskInfo) bool {
-            const ra = statusRank(a.status);
-            const rb = statusRank(b.status);
-            if (ra != rb) return ra < rb;
-            return a.created_at > b.created_at;
-        }
-    }.lessThan);
+    std.mem.sort(TaskInfo, infos, {}, infoLessThan);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (infos.len == 0) {
@@ -2673,6 +2674,36 @@ test "task manager shutdown unblocks a foreground handleRun waiter" {
     defer freeInfos(a, infos);
     try std.testing.expect(infos.len > 0);
     try std.testing.expectEqual(TaskStatus.cancelled, infos[0].status);
+}
+
+test "task info comparator orders running tasks before finished ones" {
+    const base_info = struct {
+        fn make(id: []const u8, status: TaskStatus, created_at: i64) TaskInfo {
+            return .{
+                .id = id,
+                .description = id,
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = status,
+                .background = false,
+                .movable = false,
+                .stats = .{},
+                .created_at = created_at,
+                .started_at = null,
+                .finished_at = null,
+                .duration_ns = 0,
+                .result_text = null,
+                .is_error = false,
+                .saved = false,
+            };
+        }
+    }.make;
+    const running = base_info("running", .running, 10);
+    const done = base_info("done", .done, 100);
+    try std.testing.expect(infoLessThan({}, running, done));
+    try std.testing.expect(!infoLessThan({}, done, running));
+    const older = base_info("older", .done, 50);
+    try std.testing.expect(!infoLessThan({}, older, done));
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

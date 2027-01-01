@@ -99,6 +99,7 @@ pub const State = struct {
         const infos = manager.listInfos(self.allocator) catch return;
         self.freeSnapshot();
         self.snapshot = infos;
+        sortSnapshot(self.snapshot);
         if (self.selected >= self.snapshot.len) self.selected = if (self.snapshot.len > 0) self.snapshot.len - 1 else 0;
     }
 
@@ -437,6 +438,10 @@ pub const State = struct {
     }
 };
 
+fn sortSnapshot(snapshot: []tasks.TaskInfo) void {
+    std.mem.sort(tasks.TaskInfo, snapshot, {}, tasks.infoLessThan);
+}
+
 fn formatDuration(allocator: std.mem.Allocator, ms: u64) ![]u8 {
     if (ms >= 60_000) return std.fmt.allocPrint(allocator, "{d}m{d}s", .{ ms / 60_000, (ms % 60_000) / 1000 });
     return std.fmt.allocPrint(allocator, "{d}.{d}s", .{ ms / 1000, (ms % 1000) / 100 });
@@ -694,4 +699,34 @@ test "task ui draw task tab does not free arena-owned rows" {
     try app.drawWith(&picker_ctx, PickerCtx.draw);
     try std.testing.expect(app.contains("t-pick"));
     try std.testing.expect(app.contains("pick me"));
+}
+
+test "task ui picker snapshot sorts running tasks first" {
+    const make = struct {
+        fn make(id: []const u8, status: tasks.TaskStatus, created_at: i64) tasks.TaskInfo {
+            return .{
+                .id = id,
+                .description = id,
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = status,
+                .background = false,
+                .movable = false,
+                .stats = .{},
+                .created_at = created_at,
+                .started_at = null,
+                .finished_at = null,
+                .duration_ns = 0,
+                .result_text = null,
+                .is_error = false,
+                .saved = false,
+            };
+        }
+    }.make;
+    var infos = [_]tasks.TaskInfo{ make("done", .done, 100), make("running", .running, 10) };
+    sortSnapshot(&infos);
+    try std.testing.expectEqualStrings("running", infos[0].id);
+    var reversed = [_]tasks.TaskInfo{ make("running", .running, 10), make("done", .done, 100) };
+    sortSnapshot(&reversed);
+    try std.testing.expectEqualStrings("running", reversed[0].id);
 }
