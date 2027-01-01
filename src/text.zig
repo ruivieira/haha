@@ -2143,6 +2143,7 @@ pub fn clusterWidthWith(text: []const u8, at: u64, end_raw: u64, method: WidthMe
     if (span == 1) {
         const b = byteAt(text, at);
         if (b >= ' ' and b < 127) return 1;
+        if (b == '\t') return 1;
     }
     const d0 = decodeBounded(text, at, end);
     const w0 = scalarWidth(d0.c);
@@ -2205,10 +2206,10 @@ pub fn strWidthRangeWith(text: []const u8, from: u64, to: u64, method: WidthMeth
     return total;
 }
 
-/// Cell width of `text` under `method` (tabs treated as 0 width, matching
-/// `std.text.str_width`).
+/// Cell width of `text` under `method`, with each tab counting as one cell
+/// (tabs render as a single space).
 pub fn strWidthWith(text: []const u8, method: WidthMethod) u64 {
-    return strWidthRangeWith(text, 0, @intCast(text.len), method, 0);
+    return strWidthRangeWith(text, 0, @intCast(text.len), method, 1);
 }
 
 /// Cell width of `text` under `WidthMethod.Unicode`.
@@ -2517,7 +2518,7 @@ pub fn nextWrappedLine(text: []const u8, maxCols: u64, at: *u64) []const u8 {
 pub fn fitWith(text: []const u8, width: u64, cut: Cut, method: WidthMethod) []const u8 {
     if (width == 0) return text[0..0];
     const n: u64 = @intCast(text.len);
-    const total = strWidthRangeWith(text, 0, n, method, 0);
+    const total = strWidthRangeWith(text, 0, n, method, 1);
     if (total <= width) return text;
     if (cut == .Right) {
         const head = headEndTrimmed(text, 0, n, width - 1, method);
@@ -2662,7 +2663,7 @@ test "width methods: emoji ZWJ, modifiers, flags, Devanagari, Hangul, tabs, satu
 
     // Tab width and saturation.
     try t.expectEqual(@as(u64, 6), strWidthRangeWith("a\tb", 0, 3, u, 4));
-    try t.expectEqual(@as(u64, 2), strWidthWith("a\tb", u));
+    try t.expectEqual(@as(u64, 3), strWidthWith("a\tb", u));
     const max = std.math.maxInt(u64);
     try t.expectEqual(max, strWidthRangeWith("\t", 0, 1, u, max));
     try t.expectEqual(max, strWidthRangeWith("\ta", 0, 2, u, max));
@@ -2919,6 +2920,10 @@ test "wrap and fit obey selected WidthMethod" {
     at = 0;
     try t.expectEqualStrings("hi", nextWrappedLineWith(both, 6, &at, .Wcwidth));
     try t.expectEqual(@as(u64, 3), at);
+
+    var tab_at: u64 = 0;
+    try t.expectEqualStrings("a\t", nextWrappedLineWith("a\tb", 2, &tab_at, .Unicode));
+    try t.expectEqualStrings("b", nextWrappedLineWith("a\tb", 2, &tab_at, .Unicode));
 }
 
 fn expectWidthMatrix(s: []const u8, u_w: u64, wc_w: u64, nz_w: u64, uw_w: u64) !void {
@@ -2977,8 +2982,12 @@ test "reference width matrix: regional indicators, presentation selectors, modif
         try expectWidthMatrix(&ch, 1, 1, 1, 1);
         try t.expectEqual(@as(u64, 1), clusterWidthWith(&ch, 0, 99, .Unicode));
     }
-    for ([_][]const u8{ "\x00", "\t", "\n", "\r", "\x1f", "\x7f" }) |ctrl| {
+    for ([_][]const u8{ "\x00", "\n", "\r", "\x1f", "\x7f" }) |ctrl| {
         try expectWidthMatrix(ctrl, 0, 0, 0, 0);
+    }
+    try expectWidthMatrix("\t", 1, 1, 1, 1);
+    for ([_]WidthMethod{ .Unicode, .Wcwidth, .NoZwj, .UnicodeWide }) |m| {
+        try t.expectEqual(@as(u64, 1), clusterWidthWith("\t", 0, 99, m));
     }
     try expectWidthMatrix(" \u{FE0F}", 2, 1, 2, 2);
     try expectWidthMatrix("1\u{FE0F}\u{20E3}", 2, 1, 2, 2);

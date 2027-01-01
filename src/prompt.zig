@@ -531,6 +531,22 @@ test "prompt draw keeps a blank column when scrolling into a wide grapheme" {
     try std.testing.expectEqual(@as(u16, 8), app.screen.cursor.row);
 }
 
+test "prompt draw renders tabs as one column space" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = PromptState.new(a, "hint");
+    try s.input.setText("a\tb");
+    var app = tui.TestApp(PromptMsg).new(a, 20, 12);
+    defer app.deinit();
+    try app.drawWith(&s, drawPrompt);
+    try std.testing.expect(std.mem.indexOf(u8, app.row(8), "a b") != null);
+    try std.testing.expect(app.screen.cursor_vis);
+    try std.testing.expectEqual(@as(u16, 5), app.screen.cursor.col);
+    try std.testing.expectEqual(@as(u16, 8), app.screen.cursor.row);
+}
+
 test "prompt owns hint history draft and submission" {
     const a = std.testing.allocator;
     var s = PromptState.new(a, "hint");

@@ -9,6 +9,7 @@ pub const CursorCoords = struct { x: u64, row: u64 };
 /// Cell width of a single grapheme cluster under vaxis `method`.
 pub fn graphemeWidth(bytes: []const u8, method: vaxis.gwidth.Method) u64 {
     if (bytes.len == 0) return 0;
+    if (bytes.len == 1 and bytes[0] == '\t') return 1;
     return vaxis.gwidth.gwidth(bytes, method);
 }
 
@@ -1084,6 +1085,19 @@ test "text input cursor coords use vaxis grapheme widths" {
     try testing.expectEqual(@as(u64, 4), s.cursorCoords().x);
     s.setWidthMethod(.wcwidth);
     try testing.expectEqual(@as(u64, 5), s.cursorCoords().x);
+}
+
+test "text input tabs count as one column" {
+    var s = TextInputState.multiline(testing.allocator);
+    defer s.deinit();
+    try s.setText("a\tb");
+    try testing.expectEqual(@as(u64, 3), s.cursorCoords().x);
+    s.syncScroll(3, 1);
+    try testing.expectEqual(@as(u32, 1), s.scroll_x);
+    _ = pressKey(&s, vaxis.Key.left, 0);
+    try testing.expectEqual(@as(u64, 2), s.cursorCoords().x);
+    _ = pressKey(&s, vaxis.Key.left, 0);
+    try testing.expectEqual(@as(u64, 1), s.cursorCoords().x);
 }
 
 test "text input inserts key text and ctrl-j newline" {

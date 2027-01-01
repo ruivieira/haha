@@ -1137,7 +1137,7 @@ fn wrapSpans(
             const take: usize = if (word_end) |v| v else fits_usize;
             const skip: usize = take + if (take < t.len and t[take] == ' ') @as(usize, 1) else 0;
             try current.append(allocator, try spanWithEmphasis(allocator, t[0..take], style, emphasis));
-            const taken_width = text.strWidthRangeWith(t, 0, @intCast(take), method, 0);
+            const taken_width = text.strWidthRangeWith(t, 0, @intCast(take), method, 1);
             remaining = if (taken_width >= remaining) 0 else remaining - taken_width;
             t = t[skip..];
             if (take < fits_usize and t.len != 0) {
@@ -1271,7 +1271,7 @@ fn splitLineWithBar(
                 continue;
             }
             try current.append(allocator, try spanWithEmphasis(allocator, t[0..fits_usize], style, emphasis));
-            const fits_w = text.strWidthRangeWith(t, 0, fits, method, 0);
+            const fits_w = text.strWidthRangeWith(t, 0, fits, method, 1);
             remaining = if (fits_w >= remaining) 0 else remaining - fits_w;
             t = t[fits_usize..];
             if (t.len != 0) {

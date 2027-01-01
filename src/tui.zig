@@ -187,14 +187,15 @@ pub fn printRow(win: vaxis.Window, row: u16, segments: []const vaxis.Segment) vo
                 stopped = true;
                 break;
             }
-            const w = win.gwidth(bytes);
+            const shown: []const u8 = if (bytes.len == 1 and bytes[0] == '\t') " " else bytes;
+            const w = win.gwidth(shown);
             if (w == 0) continue;
             if (w > win.width - col) {
                 stopped = true;
                 break;
             }
             win.writeCell(col, row, .{
-                .char = .{ .grapheme = bytes, .width = @intCast(w) },
+                .char = .{ .grapheme = shown, .width = @intCast(w) },
                 .style = segment.style,
                 .link = segment.link,
             });
@@ -526,6 +527,21 @@ test "printRow omits graphemes that do not fit completely" {
     defer wide_app.deinit();
     try wide_app.drawWith(null, Wide.draw);
     try testing.expectEqualStrings("中", wide_app.row(0));
+}
+
+test "printRow renders tabs as one column space" {
+    const Ctx = struct {
+        fn draw(_: ?*anyopaque, win: vaxis.Window, th: Theme, now: u64) void {
+            _ = th;
+            _ = now;
+            printRow(win, 0, &.{.{ .text = "a\tb" }});
+        }
+    };
+    const App = TestApp(u32);
+    var app = App.new(testing.allocator, 5, 2);
+    defer app.deinit();
+    try app.drawWith(null, Ctx.draw);
+    try testing.expectEqualStrings("a b", app.row(0));
 }
 
 test "width method mapping" {
