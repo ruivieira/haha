@@ -7,18 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Context-window management: per-request prompt-size tracking from provider-reported usage plus an estimate for appended messages, automatic summarization before the context threshold, and a one-time overflow recovery that compacts and retries when a provider reports a context-overflow error.
-- Manual compaction via the `/compact` slash command, replacing older conversation history with a model-written summary in both line mode and the TUI.
-- `context_window` configuration in `providers.toml`, accepted on provider entries and `[[provider.models]]` model entries (a matching model entry overrides the provider entry; unset or non-positive values default to 131072 tokens).
-
-### Changed
-
-- Ported the complete `haha` application from Blood to a standalone Zig 0.17.1 project with no external package dependencies or C sources; behavior, CLI/archive compatibility, and the full test suite are preserved. The toolchain is now pinned in `build.zig.zon` and CI, and the build, test, lint, and release workflows use Zig.
-- The agent tool loop no longer stops after a hardcoded eight model steps: it runs without a step limit by default, accepts `--max-steps N` to cap a turn, and stops cleanly while keeping history when the cap is reached.
-
-## [0.0.1] - 2026-12-28
+## [0.0.1] - 2027-01-01
 
 ### Added
 
@@ -27,7 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Markdown rendering for assistant and thinking output, including syntax-highlighted fenced code blocks.
 - Multi-turn conversation history, with `/clear` to reset it, `/usage` for token tracking, and `/exit` to leave.
 - Provider, model, base URL, API key, and custom header resolution from XDG config files and environment variables, plus a `config` subcommand to inspect the resolved configuration.
-- Always-on agent tool loop with a single `bash` tool, bounded to 8 model steps, with a 120-second timeout and a 16 KiB output cap.
+- Always-on agent tool loop with a single `bash` tool, with a 120-second timeout and a 16 KiB output cap.
 - Full-screen TUI for interactive sessions: scrollable transcript, fixed bottom input box, cursor editing keys, in-session prompt history, collapsible tool and thinking blocks, mouse support, and focus keys.
 - Line-oriented mode for piped stdin, printing replies to stdout.
 - Release workflow publishing `linux` `amd64` and `macos` `arm64` archives.
+- Context-window management: per-request prompt-size tracking from provider-reported usage plus an estimate for appended messages, automatic summarization before the context threshold, and a one-time overflow recovery that compacts and retries when a provider reports a context-overflow error.
+- Manual compaction via the `/compact` slash command, replacing older conversation history with a model-written summary in both line mode and the TUI.
+- `context_window` configuration in `providers.toml`, accepted on provider entries and `[[provider.models]]` model entries (a matching model entry overrides the provider entry; unset or non-positive values default to 131072 tokens).
+
+### Changed
+
+- Ported the complete `haha` application from Blood to a standalone Zig 0.17.1 project with no external package dependencies or C sources; behavior, CLI/archive compatibility, and the full test suite are preserved. The toolchain is now pinned in `build.zig.zon` and CI, and the build, test, lint, and release workflows use Zig.
+- The agent tool loop no longer stops after a hardcoded eight model steps: it runs without a step limit by default, accepts `--max-steps N` to cap a turn, and stops cleanly while keeping history when the cap is reached.
