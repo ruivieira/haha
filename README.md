@@ -1,0 +1,240 @@
+<p align="center">
+  <img src="haha.png" alt="haha logo" width="256">
+</p>
+
+# haha
+
+haha is a small terminal chat and agent CLI written in Zig. It streams chat completions from any OpenAI-compatible `/chat/completions` endpoint, with a full-screen TUI on a TTY and a line-oriented reader for piped stdin.
+
+## Getting started
+
+Both installation methods require a provider exposing an OpenAI-compatible chat completions API; see [Configuration](#configuration). Haha also builds a session system prompt with environment facts (working directory, platform, date, selected model) and loads project, local, and global instruction files at startup; see [System prompt and instruction files](#system-prompt-and-instruction-files).
+
+### Prebuilt binaries
+
+Download the archive for your platform from GitHub Releases:
+
+- `haha-v<version>-linux-amd64.tar.gz`
+- `haha-v<version>-macos-arm64.tar.gz`
+
+Extract the archive and put `haha` on your `PATH`.
+
+### Build from source
+
+Requires Zig 0.17.1 (`minimum_zig_version` is pinned in `build.zig.zon` and in CI); `make` is optional. There are no external package dependencies, C sources, or required C compiler; HTTP/TLS and OS access come from the Zig standard library. The pinned toolchain can be installed from the official Zig tarball (or `brew install zig@0.17` where available). The equivalent build, test, and format commands use the pinned `zig` binary.
+
+```sh
+make build      # release build (ReleaseSafe) at ./haha
+make install    # install to ~/.local/bin/haha
+```
+
+## Usage
+
+```text
+haha [--model SPEC] [-m SPEC] [--max-steps N] [chat]
+haha config [--model SPEC] [-m SPEC]
+haha --help | -h
+```
+
+`chat` is the default command. With a TTY on stdin, it starts the full-screen [TUI](#tui); when stdin is piped or redirected, it uses the line-oriented reader (one message per line) and prints replies to stdout. Each message is sent with the accumulated conversation history, and the streamed reply is rendered live.
+
+- `config` prints the resolved configuration (model spec, provider, protocol, base URL, masked API key, key source, custom header names) and exits.
+- `--model` / `-m` selects a model for this run as `<provider>/<model>`.
+- `--max-steps N` caps the model calls in a single turn; without it the tool loop has no step limit.
+- `--help` / `-h` prints usage.
+
+### Slash commands
+
+- `/clear` — discard the conversation history (in the TUI it clears the transcript and history, keeping usage totals); the session system prompt and loaded instructions are kept
+- `/usage` — show the session token usage totals (`input`, `output`, `cache read`, `total`); printed to stdout in line mode and added to the transcript in the TUI
+- `/compact` — compact the conversation history now, replacing older history with a model-written summary; works in line mode and the TUI
+- `/exit`, `/quit` — leave the chat loop
+
+### Agent tool loop
+
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and a single OpenAI-compatible function tool named `bash` whose only argument is `command` (a required string). The model can call `bash`, see the result, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+
+Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
+
+### Context management
+
+Prompt size is tracked across the conversation from the provider-reported prompt tokens plus an estimate for messages appended since the last response. Summarization triggers before the tracked size reaches the context window minus a reserve of 20% of the window, clamped to at least 4096 tokens and at most 50% of the window, leaving room for the reply.
+
+Before a request would cross that threshold, the conversation is summarized automatically: older history is replaced with a model-written summary while the most recent messages are kept, so the run continues without losing the thread. If a provider still reports a context-overflow error, haha recovers once by compacting the history and retrying the request. `/compact` triggers the same compaction manually in line mode and the TUI.
+
+### Line mode
+
+With piped or redirected stdin, chat uses the line-oriented reader (one message per line). Assistant text is written to stdout and tool progress to stderr, so piped stdout stays the answer. Reasoning is display-only and is never printed to stdout/stderr or added to message history.
+
+### Errors and exit codes
+
+Provider errors are shown in the transcript in the TUI or printed to stderr in line mode; the failed turn is removed from history and the loop continues. Exit codes: `0` on success, `1` for configuration, I/O, or chat startup errors, `2` for invalid command-line usage.
+
+## TUI
+
+On a TTY, haha takes over the alternate screen like nigiri: the transcript fills the screen above a prompt that stays fixed at the bottom. Provider deltas stream into the transcript as they arrive, and the footer line under the input box shows the model spec, session usage, and key reminders. Restoring the terminal on exit returns to the original screen. Assistant and thinking output is rendered as markdown (emphasis, headings, lists, tables, rules, inline code) with syntax-highlighted fenced code blocks (built-in lexer).
+
+Prompt history is kept in memory only for the current run and is not written to disk. The input box grows up to six visible input rows and scrolls internally for longer prompts.
+
+### Keybindings
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Send the trimmed prompt. Empty or whitespace-only input is ignored; while a reply is streaming, Enter leaves the draft untouched until it finishes. |
+| `Shift+Enter`, `Alt+Enter` | Insert a newline; `Enter` then submits the full multiline text. |
+| Arrow keys, `Home`/`End` | Move the caret. `Alt+Left`/`Alt+Right` (or `Ctrl+Left`/`Ctrl+Right`) move by word. |
+| `Ctrl+A`/`Ctrl+E` | Start/end of line. |
+| `Ctrl+K`/`Ctrl+U`/`Ctrl+W` | Kill to end, kill to start, kill previous word. |
+| `Backspace`/`Delete` | Delete backward/forward. |
+| `Ctrl+Z`/`Ctrl+Y` | Undo/redo. |
+| `Up`/`Down` | At the first/last input line, recall the previous/next prompt from the in-session history, preserving the current draft. Inside a multiline prompt they move the caret instead. |
+| `PageUp`/`PageDown` | Scroll the transcript; new replies follow the tail again. |
+| `Tab`/`Shift+Tab` | Cycle focus through tool and thinking blocks (the focused block header is highlighted). |
+| `Ctrl+O` | Expand/collapse the focused block, or the latest block when none is focused. |
+| `Ctrl+Up`/`Ctrl+Down` | Scroll the focused block's inner viewport by one row. |
+| Paste | Inserted as text with terminal control sequences sanitized. |
+| `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
+| `Ctrl+C` | Cancel and leave. |
+| Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel over a collapsed overflowing block scrolls that block's inner window by one row (stopping at either edge); wheel outside blocks or over an expanded/non-overflowing block scrolls the transcript by three rows. |
+
+### Tool and thinking blocks
+
+Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a collapsed body viewport capped at three wrapped rows. A tool body shows its first three rows; a thinking body defaults to the last three and keeps following the tail while reasoning streams.
+
+Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · wheel scrolls · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
+
+## Configuration
+
+Paths follow the XDG base directory variables:
+
+- Config directory: `$XDG_CONFIG_HOME/haha`, or `$HOME/.config/haha` when `XDG_CONFIG_HOME` is unset
+- State directory: `$XDG_STATE_HOME/haha`, or `$HOME/.local/state/haha` when `XDG_STATE_HOME` is unset
+
+Both must be resolvable (`HOME` or the respective XDG variable set).
+
+### `providers.toml`
+
+Located at `<config-dir>/providers.toml`. Every top-level table is examined; tables with provider fields are providers, and unrelated tables are ignored.
+
+| Field | Description |
+| --- | --- |
+| `protocol` | Must be `"openai"`. Any other value (or an empty value) is rejected. |
+| `base_url` | API root; `/chat/completions` is appended. Trailing slashes are stripped. |
+| `api_key_env` | Name of the environment variable holding the API key. Defaults to `<UPPER_SLUG>_API_KEY` (e.g. `OPENCODE_GO_API_KEY` for slug `opencode-go`). |
+| `api_key` | Inline fallback API key. |
+| `default_model` | Fallback model selection, as `<provider>/<model>` or similar model spec. |
+| `models` | Array of tables with `id` and optional `tier` (`strong`, `medium`, ...; defaults to `medium`). |
+| `context_window` | Context window in tokens. Accepted on the provider entry and on each `models` entry; a matching model entry overrides the provider entry. Unset (or non-positive, which is ignored and treated as unset) defaults to `131072` (128k) tokens. |
+| `headers` | Sub-table of extra HTTP headers. Values may reference environment variables as `${VAR}`. Duplicate header names (case-insensitive) are rejected. |
+
+A custom `Authorization` header replaces the built-in `Bearer <api_key>` header.
+
+The base URL can be overridden per run with `<UPPER_SLUG>_BASE_URL` (for example `OPENCODE_GO_BASE_URL`); a blank value falls back to `base_url` in the config file.
+
+### Model selection
+
+The model spec is chosen in this order:
+
+1. `--model` / `-m` on the command line
+2. Contents of `<state-dir>/model` (trimmed; empty is ignored)
+3. The first provider's non-empty `default_model`
+4. The first model with tier `strong`
+5. The first model with tier `medium`
+6. The first model of the first provider
+
+The spec must have the form `<provider>/<model>`. The provider part is matched against table names in `providers.toml`.
+
+### API key resolution
+
+In order of precedence:
+
+1. Environment variable named by `api_key_env` (or the default `<UPPER_SLUG>_API_KEY`). If the value contains commas, the first non-empty trimmed entry is used.
+2. `<state-dir>/auth/<provider>.json` — a JSON object with an `api_key` string field
+3. Inline `api_key` in `providers.toml`
+
+The `config` command reports which source was used (`env:<NAME>`, `auth:<path>`, or `providers.toml`) and masks the key.
+
+### Protocol behaviour
+
+Each model request sends a `POST <base_url>/chat/completions` with `Authorization: Bearer <api_key>`, any configured headers, and the JSON body `{ "model": "<model>", "messages": [...], "stream": true, "stream_options": { "include_usage": true }, "tools": [...] }`. The messages include a transient system prompt and, inside an agentic turn, assistant messages with `tool_calls` plus `role: "tool"` result messages carrying `tool_call_id`. Non-2xx responses are reported with the status code and up to 4 KiB of the response body.
+
+The SSE stream is parsed incrementally:
+
+- `choices[0].delta.content` chunks are rendered into the TUI transcript as they arrive (or written to stdout in line mode).
+- `choices[0].delta.reasoning_content` (or `delta.reasoning`) chunks are rendered as display-only thinking blocks.
+- `choices[0].delta.tool_calls` fragments are accumulated by index (merging non-empty `id` and `function.name`, appending `function.arguments`) and sorted into tool calls.
+
+A response that contains neither text nor any tool call is reported as an error. Usage reported in SSE `usage` chunks is accumulated for the session (including cached prompt tokens from `prompt_tokens_details.cached_tokens` or DeepSeek's `prompt_cache_hit_tokens`) and summed across every model request in a tool turn before being shown by `/usage`; providers that ignore `stream_options` simply report no usage.
+
+### System prompt and instruction files
+
+The session system prompt is built once at startup and combines the base coding-assistant sentence, an environment block, the selected model spec, and any loaded instruction files:
+
+```
+You are a coding assistant running in a terminal. ...
+
+Environment:
+- Working directory: <cwd>
+- Platform: <platform>
+- Date: <YYYY-MM-DD>
+- Model: <provider>/<model>
+```
+
+The environment lines are followed by instruction blocks, each starting with a blank line and a label such as `Project instructions (<absolute path>):`, `Local instructions (<absolute path>):`, or `Global instructions (<absolute path>):`.
+
+Instruction discovery:
+
+1. Normalize the working directory lexically and walk its ancestors toward `/`.
+2. The closest ancestor containing a `.git` entry (directory or file) is the git root; directories from that root down to the working directory are searched root-first. If no ancestor has `.git`, only the working directory is searched; ancestors above the git root, or above the working directory without git, are not searched.
+3. In each searched directory, the first readable matching project instruction file wins, checked in this order: `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `COPILOT.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, `CODING_AGENT.md`. Then `<dir>/AGENTS.local.md` is loaded separately as local instructions.
+4. After all project/local blocks, `<config-dir>/AGENTS.md` is loaded last as global instructions when the config directory is resolvable.
+
+A normalized absolute path is loaded at most once, so overlapping global/worktree locations are not duplicated. Missing, unreadable, or invalid UTF-8 instruction files are skipped without failing the chat. Instruction contents are appended verbatim and are not template-rendered (literal placeholders like `{cwd}` or `{model}` in an instruction file stay literal). `/clear` resets conversation history but keeps the session system prompt.
+
+## Security
+
+> **Warning:** haha runs model-proposed shell commands without confirmation, with the permissions of the user running `haha`. Only use it with models and providers you trust in workspaces where this is acceptable.
+
+## Development
+
+### Requirements
+
+- Zig 0.17.1 (pinned in `build.zig.zon` as `minimum_zig_version`)
+- `make` (optional, for the convenience targets)
+
+### Make targets
+
+| Target | Description |
+| --- | --- |
+| `make build` | Release build (`-Doptimize=ReleaseSafe`) at `./haha` |
+| `make run` | Build and run (`ARGS="..."` to pass arguments) |
+| `make check` | Compile check (`zig build`) |
+| `make test` | Run the full test suite (`zig build test`) |
+| `make lint` | Format check (`zig fmt --check src build.zig`) |
+| `make install` | Install to `~/.local/bin/haha` |
+| `make clean` | Remove `./haha`, `zig-out`, `.zig-cache`, and `zig-cache` |
+
+`make install` honours `PREFIX` (default `~/.local`), `BINDIR` (default `$(PREFIX)/bin`) and `DESTDIR`.
+
+### Direct commands
+
+```sh
+zig build -Doptimize=ReleaseSafe
+zig build run -- --model provider/model
+zig build test
+zig fmt --check src build.zig
+```
+
+### Tests and lint
+
+Run `make check`, `make test`, and `make lint` for compilation, tests, and formatting. Tests are offline by default: provider and line-mode tests use an in-process HTTP stub transport, and TUI/layout tests render into an in-memory screen. No network or real TLS calls are made by the default suite.
+
+### Release process
+
+1. Update `CHANGELOG.md`.
+2. Bump the version in `build.zig.zon`.
+3. Create the release tag `vX.Y.Z`.
+4. Create the GitHub Release for `vX.Y.Z` manually.
+5. Push the tag so the Release workflow uploads the `linux-amd64` and `macos-arm64` archives (`haha-vX.Y.Z-<platform>.tar.gz`) to the existing GitHub Release.
+
+The workflow assumes the GitHub Release already exists for the pushed tag; if it does not, it fails clearly with `No GitHub Release exists for tag $GITHUB_REF_NAME` and uploads nothing.

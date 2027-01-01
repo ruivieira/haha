@@ -1,0 +1,2541 @@
+//! Chat transcript UI state and drawing, ported from Blood's `haha.ui`.
+
+const std = @import("std");
+const terminal = @import("terminal.zig");
+const tui = @import("tui.zig");
+const textlib = @import("text.zig");
+const markdown = @import("markdown.zig");
+const syntax = @import("syntax.zig");
+const provider = @import("provider.zig");
+const session = @import("session.zig");
+const context = @import("context.zig");
+const prompt = @import("prompt.zig");
+
+// ============================================================================
+// Public types
+// ============================================================================
+
+pub const EntryKind = enum {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+    System,
+    Error,
+    Blank,
+};
+
+pub const BlockStatus = enum {
+    Running,
+    Ok,
+    Error,
+};
+
+pub const Entry = struct {
+    kind: EntryKind,
+    text: []const u8 = "",
+    id: []const u8 = "",
+    name: []const u8 = "",
+    summary: []const u8 = "",
+    output: []const u8 = "",
+    annotation: []const u8 = "",
+    status: BlockStatus = .Ok,
+    expanded: bool = false,
+    inner_scroll: u64 = 0,
+    inner_follow_tail: bool = false,
+    body_rows: u64 = 0,
+};
+
+pub const LineKind = enum {
+    User,
+    Assistant,
+    System,
+    Error,
+    Pending,
+    Blank,
+    ToolHeader,
+    ToolBody,
+    ToolFooter,
+    ThinkingHeader,
+    ThinkingBody,
+    ThinkingFooter,
+};
+
+pub const Line = struct {
+    kind: LineKind,
+    block: ?u64 = null,
+    status: BlockStatus = .Ok,
+    prefix: []const u8 = "",
+    text: []const u8 = "",
+    annotation: []const u8 = "",
+    md: ?markdown.Line = null,
+};
+
+pub const ChatRequest = struct {
+    messages: []const provider.Message,
+    gauge: context.Gauge,
+    compact: bool,
+};
+
+pub const UiMsg = union(enum) {
+    ThinkingDelta: struct { text: []const u8 },
+    Delta: struct { text: []const u8 },
+    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
+    ToolResult: struct {
+        id: []const u8,
+        name: []const u8,
+        text: []const u8,
+        output: []const u8,
+        annotation: []const u8,
+        is_error: bool,
+    },
+    AssistantStart,
+    Notice: struct { text: []const u8 },
+    Done: struct {
+        messages: []const provider.Message,
+        usage: ?provider.Usage,
+        gauge: context.Gauge,
+    },
+    Failed: struct { message: []const u8 },
+    Compacted: struct {
+        messages: []const provider.Message,
+        usage: ?provider.Usage,
+        gauge: context.Gauge,
+    },
+    CompactFailed: struct { message: []const u8 },
+    CompactionStarted: struct { before_tokens: u64, context_window: u64 },
+    CompactionDone: struct {
+        before_tokens: u64,
+        after_tokens: u64,
+        context_window: u64,
+        summary: []const u8,
+    },
+};
+
+pub const UiState = struct {
+    allocator: std.mem.Allocator,
+    session: session.Session,
+    prompt: prompt.PromptState,
+    entries: std.ArrayList(Entry) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+    lines_width: u16 = 0,
+    lines_dirty: bool = true,
+    entry_starts: std.ArrayList(u64) = .empty,
+    scroll: u64 = 0,
+    follow_tail: bool = true,
+    busy: bool = false,
+    active_entry: ?u64 = null,
+    active_thinking: ?u64 = null,
+    focused_block: ?u64 = null,
+    turn_start: ?u64 = null,
+    view_h: u16 = 0,
+    model_spec: []const u8,
+    quit: bool = false,
+    repaint: bool = false,
+
+    pub fn new(allocator: std.mem.Allocator, model_spec: []const u8) UiState {
+        var sess = session.Session.init(allocator);
+        const model_copy = dupeString(allocator, model_spec);
+        const hint = buildPromptHint(allocator, model_copy, &sess);
+        return .{
+            .allocator = allocator,
+            .session = sess,
+            .prompt = prompt.PromptState.new(allocator, hint),
+            .model_spec = model_copy,
+        };
+    }
+
+    pub fn refreshHint(self: *UiState) void {
+        const hint = buildPromptHint(self.allocator, self.model_spec, &self.session);
+        self.prompt.setHint(hint) catch {};
+    }
+
+    pub fn pushEntry(self: *UiState, kind: EntryKind, src: []const u8) u64 {
+        self.repaint = true;
+        const idx = self.entries.items.len;
+        self.entries.append(self.allocator, newEntry(self.allocator, kind, src)) catch @panic("out of memory");
+        self.lines_dirty = true;
+        return @intCast(idx);
+    }
+
+    pub fn startTurn(self: *UiState, src: []const u8) ChatRequest {
+        self.session.beginUser(src) catch @panic("out of memory");
+        const user_idx = self.pushEntry(.User, src);
+        self.turn_start = user_idx;
+        const think_idx: u64 = @intCast(self.entries.items.len);
+        self.entries.append(self.allocator, .{
+            .kind = .Thinking,
+            .text = "",
+            .status = .Running,
+            .inner_follow_tail = true,
+        }) catch @panic("out of memory");
+        self.active_thinking = think_idx;
+        self.active_entry = null;
+        self.busy = true;
+        self.prompt.locked = true;
+        self.follow_tail = true;
+        self.refreshHint();
+        return .{
+            .messages = cloneMessages(self.allocator, self.session.history.items),
+            .gauge = self.session.gauge,
+            .compact = false,
+        };
+    }
+
+    pub fn startCompact(self: *UiState) ?ChatRequest {
+        if (self.session.history.items.len == 0) {
+            _ = self.pushEntry(.System, "nothing to compact");
+            self.follow_tail = true;
+            return null;
+        }
+        self.busy = true;
+        self.prompt.locked = true;
+        self.follow_tail = true;
+        return .{
+            .messages = cloneMessages(self.allocator, self.session.history.items),
+            .gauge = self.session.gauge,
+            .compact = true,
+        };
+    }
+
+    fn finishThinking(self: *UiState, drop_empty: bool) void {
+        if (self.active_thinking) |idx| {
+            self.active_thinking = null;
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len) {
+                if (self.entries.items[i].kind == .Thinking) {
+                    const empty = self.entries.items[i].text.len == 0;
+                    if (drop_empty and empty and i + 1 == self.entries.items.len) {
+                        self.entries.items.len = i;
+                        if (self.focused_block) |f| {
+                            const flen: u64 = @intCast(self.entries.items.len);
+                            if (f >= flen) self.focused_block = null;
+                        }
+                        self.lines_dirty = true;
+                    } else if (!drop_empty or !empty) {
+                        self.entries.items[i].status = .Ok;
+                        self.lines_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clampFocus(self: *UiState) void {
+        if (self.focused_block) |idx| {
+            const i: usize = @intCast(idx);
+            if (i >= self.entries.items.len or !isBlockKind(self.entries.items[i].kind)) {
+                self.focused_block = null;
+            }
+        }
+    }
+
+    pub fn onThinkingDelta(self: *UiState, src: []const u8) void {
+        if (src.len == 0) return;
+        if (self.active_thinking) |idx| {
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len and self.entries.items[i].kind == .Thinking) {
+                if (self.entries.items[i].text.len == 0) {
+                    self.entries.items[i].inner_follow_tail = true;
+                    self.entries.items[i].inner_scroll = 0;
+                }
+                const old = self.entries.items[i].text;
+                self.entries.items[i].text = concatText(self.allocator, old, src);
+                self.entries.items[i].status = .Running;
+                self.lines_dirty = true;
+                return;
+            }
+        }
+        const idx: u64 = @intCast(self.entries.items.len);
+        var entry = newEntry(self.allocator, .Thinking, src);
+        entry.status = .Running;
+        entry.inner_follow_tail = true;
+        self.entries.append(self.allocator, entry) catch @panic("out of memory");
+        self.active_thinking = idx;
+        self.lines_dirty = true;
+    }
+
+    pub fn onDelta(self: *UiState, src: []const u8) void {
+        self.finishThinking(true);
+        if (src.len == 0) return;
+        if (self.active_entry) |idx| {
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len and self.entries.items[i].kind == .Assistant) {
+                const old = self.entries.items[i].text;
+                self.entries.items[i].text = concatText(self.allocator, old, src);
+                self.lines_dirty = true;
+                return;
+            }
+        }
+        const idx: u64 = @intCast(self.entries.items.len);
+        self.entries.append(self.allocator, newEntry(self.allocator, .Assistant, src)) catch @panic("out of memory");
+        self.active_entry = idx;
+        self.lines_dirty = true;
+    }
+
+    pub fn onToolCall(self: *UiState, id: []const u8, name: []const u8, summary: []const u8) void {
+        self.finishThinking(true);
+        if (self.active_entry) |idx| {
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len) {
+                if (self.entries.items[i].kind == .Assistant and
+                    self.entries.items[i].text.len == 0 and
+                    i + 1 == self.entries.items.len)
+                {
+                    self.entries.items.len = i;
+                }
+            }
+            self.active_entry = null;
+        }
+        _ = self.entries.items.len;
+        self.entries.append(self.allocator, .{
+            .kind = .Tool,
+            .text = "",
+            .id = dupeString(self.allocator, id),
+            .name = dupeString(self.allocator, name),
+            .summary = dupeString(self.allocator, summary),
+            .status = .Running,
+            .expanded = false,
+            .inner_scroll = 0,
+            .inner_follow_tail = false,
+        }) catch @panic("out of memory");
+        self.lines_dirty = true;
+        self.follow_tail = true;
+        if (self.active_thinking != null) self.active_thinking = null;
+    }
+
+    pub fn onToolResult(
+        self: *UiState,
+        id: []const u8,
+        name: []const u8,
+        is_error: bool,
+        src: []const u8,
+        output: []const u8,
+        annotation: []const u8,
+    ) void {
+        self.repaint = true;
+        self.finishThinking(true);
+        const status: BlockStatus = if (is_error) .Error else .Ok;
+        var found: ?usize = null;
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.entries.items[i].kind == .Tool and std.mem.eql(u8, self.entries.items[i].id, id)) {
+                found = i;
+                break;
+            }
+        }
+        if (found) |fi| {
+            self.entries.items[fi].text = dupeString(self.allocator, src);
+            self.entries.items[fi].output = dupeString(self.allocator, output);
+            self.entries.items[fi].annotation = dupeString(self.allocator, annotation);
+            self.entries.items[fi].status = status;
+            self.entries.items[fi].expanded = false;
+            self.entries.items[fi].inner_scroll = 0;
+            self.entries.items[fi].inner_follow_tail = false;
+        } else {
+            self.entries.append(self.allocator, .{
+                .kind = .Tool,
+                .text = dupeString(self.allocator, src),
+                .id = dupeString(self.allocator, id),
+                .name = dupeString(self.allocator, name),
+                .summary = dupeString(self.allocator, name),
+                .output = dupeString(self.allocator, output),
+                .annotation = dupeString(self.allocator, annotation),
+                .status = status,
+                .expanded = false,
+            }) catch @panic("out of memory");
+        }
+        self.lines_dirty = true;
+        self.follow_tail = true;
+    }
+
+    pub fn onAssistantStart(self: *UiState) void {
+        self.finishThinking(true);
+        self.active_entry = null;
+        const idx: u64 = @intCast(self.entries.items.len);
+        self.entries.append(self.allocator, .{
+            .kind = .Thinking,
+            .text = "",
+            .status = .Running,
+            .inner_follow_tail = true,
+        }) catch @panic("out of memory");
+        self.active_thinking = idx;
+        self.lines_dirty = true;
+        self.follow_tail = true;
+    }
+
+    pub fn onNotice(self: *UiState, src: []const u8) void {
+        _ = self.pushEntry(.System, src);
+        self.follow_tail = true;
+    }
+
+    pub fn onDone(
+        self: *UiState,
+        messages: []const provider.Message,
+        usage: ?provider.Usage,
+        gauge: context.Gauge,
+    ) void {
+        self.finishThinking(true);
+        self.session.finishTurn(messages, usage, gauge) catch @panic("out of memory");
+        self.active_entry = null;
+        self.active_thinking = null;
+        self.turn_start = null;
+        self.busy = false;
+        self.prompt.locked = false;
+        self.clampFocus();
+        self.lines_dirty = true;
+        self.refreshHint();
+    }
+
+    pub fn onCompacted(
+        self: *UiState,
+        messages: []const provider.Message,
+        usage: ?provider.Usage,
+        gauge: context.Gauge,
+    ) void {
+        self.session.finishTurn(messages, usage, gauge) catch @panic("out of memory");
+        self.active_entry = null;
+        self.active_thinking = null;
+        self.turn_start = null;
+        self.busy = false;
+        self.prompt.locked = false;
+        self.clampFocus();
+        self.lines_dirty = true;
+        self.refreshHint();
+    }
+
+    pub fn onCompactFailed(self: *UiState, message: []const u8) void {
+        self.active_entry = null;
+        self.active_thinking = null;
+        self.turn_start = null;
+        self.busy = false;
+        self.prompt.locked = false;
+        _ = self.pushEntry(.Error, fmtAlloc(self.allocator, "error: {s}", .{message}));
+        self.clampFocus();
+        self.follow_tail = true;
+        self.refreshHint();
+    }
+
+    pub fn onCompactionStarted(self: *UiState, before_tokens: u64, context_window: u64) void {
+        _ = self.pushEntry(.System, fmtAlloc(self.allocator, "compacting context: {d} / {d} tokens", .{ before_tokens, context_window }));
+        self.follow_tail = true;
+    }
+
+    pub fn onCompactionDone(
+        self: *UiState,
+        before_tokens: u64,
+        after_tokens: u64,
+        context_window: u64,
+        summary: []const u8,
+    ) void {
+        _ = context_window;
+        _ = summary;
+        _ = self.pushEntry(.System, fmtAlloc(self.allocator, "compacted context: {d} -> {d} tokens", .{ before_tokens, after_tokens }));
+        self.follow_tail = true;
+    }
+
+    pub fn onFailed(self: *UiState, message: []const u8) void {
+        if (self.turn_start) |start| {
+            const s_idx: usize = @intCast(start);
+            if (s_idx < self.entries.items.len) {
+                self.entries.items.len = s_idx + 1;
+                self.lines_dirty = true;
+            }
+        }
+        self.active_entry = null;
+        self.active_thinking = null;
+        self.turn_start = null;
+        self.session.rollbackUser();
+        self.busy = false;
+        self.prompt.locked = false;
+        _ = self.pushEntry(.Error, fmtAlloc(self.allocator, "error: {s}", .{message}));
+        self.clampFocus();
+        self.follow_tail = true;
+        self.refreshHint();
+    }
+
+    pub fn showUsage(self: *UiState) void {
+        const line = self.session.usageLine() catch "";
+        _ = self.pushEntry(.System, line);
+        self.follow_tail = true;
+    }
+
+    pub fn clearConversation(self: *UiState) void {
+        self.repaint = true;
+        self.session.clear();
+        self.entries.clearRetainingCapacity();
+        self.lines.clearRetainingCapacity();
+        self.entry_starts.clearRetainingCapacity();
+        self.lines_dirty = true;
+        self.active_entry = null;
+        self.active_thinking = null;
+        self.focused_block = null;
+        self.turn_start = null;
+        self.scroll = 0;
+        self.follow_tail = true;
+        _ = self.pushEntry(.System, "Conversation history cleared.");
+        self.refreshHint();
+    }
+
+    pub fn scrollBy(self: *UiState, delta: i64) void {
+        self.repaint = true;
+        const view_h: u64 = @intCast(self.view_h);
+        const total: u64 = @intCast(self.lines.items.len);
+        const max_off: u64 = if (total > view_h) total - view_h else 0;
+        const cur: u64 = if (self.follow_tail)
+            max_off
+        else if (self.scroll > max_off)
+            max_off
+        else
+            self.scroll;
+        const target: i64 = @as(i64, @intCast(cur)) + delta;
+        const clamped: u64 = if (target <= 0)
+            0
+        else if (target >= @as(i64, @intCast(max_off)))
+            max_off
+        else
+            @intCast(target);
+        self.scroll = clamped;
+        self.follow_tail = clamped >= max_off;
+    }
+
+    pub fn scrollPage(self: *UiState, direction: i64) void {
+        const view_h: u64 = @intCast(self.view_h);
+        const step: i64 = if (view_h > 1) @intCast(view_h - 1) else 1;
+        self.scrollBy(direction * step);
+    }
+
+    pub fn hitBlock(self: *const UiState, row: u64) ?u64 {
+        if (row >= @as(u64, self.view_h)) return null;
+        const idx = self.scroll + row;
+        if (idx >= @as(u64, @intCast(self.lines.items.len))) return null;
+        return self.lines.items[@intCast(idx)].block;
+    }
+
+    pub fn blockExpandable(self: *const UiState, idx: u64) bool {
+        if (idx >= @as(u64, @intCast(self.entries.items.len))) return false;
+        const e = self.entries.items[@intCast(idx)];
+        if (!isBlockKind(e.kind)) return false;
+        return e.body_rows > COLLAPSED_ROWS;
+    }
+
+    pub fn blockScrollable(self: *const UiState, idx: u64) bool {
+        if (idx >= @as(u64, @intCast(self.entries.items.len))) return false;
+        const e = self.entries.items[@intCast(idx)];
+        if (!isBlockKind(e.kind)) return false;
+        if (e.expanded) return false;
+        return e.body_rows > COLLAPSED_ROWS;
+    }
+
+    pub fn toggleBlock(self: *UiState, idx: u64) bool {
+        if (!self.blockExpandable(idx)) return false;
+        const e = &self.entries.items[@intCast(idx)];
+        e.expanded = !e.expanded;
+        self.lines_dirty = true;
+        self.repaint = true;
+        return true;
+    }
+
+    pub fn scrollBlock(self: *UiState, idx: u64, direction: i64) bool {
+        if (!self.blockScrollable(idx)) return false;
+        const e = &self.entries.items[@intCast(idx)];
+        const total = e.body_rows;
+        if (total <= COLLAPSED_ROWS) return false;
+        const max_start = total - COLLAPSED_ROWS;
+        const follow = e.inner_follow_tail;
+        const cur: u64 = if (follow)
+            max_start
+        else if (e.inner_scroll > max_start)
+            max_start
+        else
+            e.inner_scroll;
+        const target_i: i64 = @as(i64, @intCast(cur)) + direction;
+        const target: u64 = if (target_i <= 0)
+            0
+        else if (target_i >= @as(i64, @intCast(max_start)))
+            max_start
+        else
+            @intCast(target_i);
+        if (target == cur) return false;
+        e.inner_scroll = target;
+        if (e.kind == .Thinking) {
+            e.inner_follow_tail = target >= max_start;
+        } else {
+            e.inner_follow_tail = false;
+        }
+        self.lines_dirty = true;
+        self.repaint = true;
+        return true;
+    }
+
+    pub fn cycleFocus(self: *UiState, direction: i64) bool {
+        var blocks: std.ArrayList(u64) = .empty;
+        defer blocks.deinit(self.allocator);
+        for (self.entries.items, 0..) |e, i| {
+            if (isBlockKind(e.kind)) {
+                blocks.append(self.allocator, @intCast(i)) catch @panic("out of memory");
+            }
+        }
+        if (blocks.items.len == 0) {
+            if (self.focused_block != null) {
+                self.focused_block = null;
+                return true;
+            }
+            return false;
+        }
+        var cur_pos: ?u64 = null;
+        if (self.focused_block) |f| {
+            for (blocks.items, 0..) |b, i| {
+                if (b == f) {
+                    cur_pos = @intCast(i);
+                    break;
+                }
+            }
+        }
+        const n: u64 = @intCast(blocks.items.len);
+        var next_pos: u64 = 0;
+        if (direction >= 0) {
+            if (cur_pos) |pos| {
+                next_pos = if (pos + 1 >= n) 0 else pos + 1;
+            } else {
+                next_pos = 0;
+            }
+        } else {
+            if (cur_pos) |pos| {
+                next_pos = if (pos == 0) n - 1 else pos - 1;
+            } else {
+                next_pos = n - 1;
+            }
+        }
+        const target = blocks.items[@intCast(next_pos)];
+        if (self.focused_block) |f| {
+            if (f == target) return false;
+        }
+        self.focused_block = target;
+        return true;
+    }
+
+    pub fn toggleFocusedBlock(self: *UiState) bool {
+        var target: ?u64 = null;
+        if (self.focused_block) |idx| {
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len and isBlockKind(self.entries.items[i].kind)) {
+                target = idx;
+            } else {
+                target = latestBlock(self);
+            }
+        } else {
+            target = latestBlock(self);
+        }
+        if (target) |idx| return self.toggleBlock(idx);
+        return false;
+    }
+
+    pub fn scrollFocusedBlock(self: *UiState, direction: i64) bool {
+        if (self.focused_block) |idx| {
+            const i: usize = @intCast(idx);
+            if (i < self.entries.items.len and isBlockKind(self.entries.items[i].kind)) {
+                return self.scrollBlock(idx, direction);
+            }
+        }
+        return false;
+    }
+
+    pub fn onMsg(self: *UiState, msg: UiMsg) tui.Action {
+        switch (msg) {
+            .ThinkingDelta => |m| self.onThinkingDelta(m.text),
+            .Delta => |m| self.onDelta(m.text),
+            .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
+            .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
+            .AssistantStart => self.onAssistantStart(),
+            .Notice => |m| self.onNotice(m.text),
+            .Done => |m| self.onDone(m.messages, m.usage, m.gauge),
+            .Failed => |m| self.onFailed(m.message),
+            .Compacted => |m| self.onCompacted(m.messages, m.usage, m.gauge),
+            .CompactFailed => |m| self.onCompactFailed(m.message),
+            .CompactionStarted => |m| self.onCompactionStarted(m.before_tokens, m.context_window),
+            .CompactionDone => |m| self.onCompactionDone(m.before_tokens, m.after_tokens, m.context_window, m.summary),
+        }
+        return .Redraw;
+    }
+};
+
+/// Free-function entry point mirroring Blood's `haha.ui.on_msg`.
+pub fn onMsg(s: *UiState, msg: UiMsg) tui.Action {
+    return s.onMsg(msg);
+}
+
+// ============================================================================
+// Constants and small helpers
+// ============================================================================
+
+const COLLAPSED_ROWS: u64 = 3;
+const SPINNER_TICK_NS: u64 = 80_000_000;
+
+fn dupeString(allocator: std.mem.Allocator, s: []const u8) []const u8 {
+    return allocator.dupe(u8, s) catch @panic("out of memory");
+}
+
+fn fmtAlloc(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) []u8 {
+    return std.fmt.allocPrint(allocator, fmt, args) catch @panic("out of memory");
+}
+
+fn concatText(allocator: std.mem.Allocator, a: []const u8, b: []const u8) []const u8 {
+    if (a.len == 0) return dupeString(allocator, b);
+    if (b.len == 0) return a;
+    const out = allocator.alloc(u8, a.len + b.len) catch @panic("out of memory");
+    @memcpy(out[0..a.len], a);
+    @memcpy(out[a.len..], b);
+    return out;
+}
+
+fn cloneMessages(allocator: std.mem.Allocator, messages: []const provider.Message) []const provider.Message {
+    return allocator.dupe(provider.Message, messages) catch @panic("out of memory");
+}
+
+fn buildPromptHint(allocator: std.mem.Allocator, model_spec: []const u8, sess: *session.Session) []u8 {
+    const usage = sess.usageLine() catch "";
+    return fmtAlloc(allocator, "{s} · {s}", .{ model_spec, usage });
+}
+
+fn newEntry(allocator: std.mem.Allocator, kind: EntryKind, src: []const u8) Entry {
+    return .{
+        .kind = kind,
+        .text = dupeString(allocator, src),
+    };
+}
+
+fn isBlockKind(kind: EntryKind) bool {
+    return switch (kind) {
+        .Tool, .Thinking => true,
+        else => false,
+    };
+}
+
+fn latestBlock(s: *const UiState) ?u64 {
+    var i = s.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = s.entries.items[i];
+        if (e.kind == .Tool) return @intCast(i);
+        if (e.kind == .Thinking and e.text.len != 0) return @intCast(i);
+    }
+    return null;
+}
+
+fn containsIn(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+// ============================================================================
+// Line building
+// ============================================================================
+
+const BodyRow = struct {
+    text: []const u8,
+    md: ?markdown.Line = null,
+};
+
+const FittedHeader = struct {
+    label: []const u8,
+    ann: []const u8,
+};
+
+fn blankLine() Line {
+    return .{ .kind = .Blank };
+}
+
+fn entryForOffset(s: *const UiState, offset: u64) ?u64 {
+    var found: ?u64 = null;
+    const n = s.entry_starts.items.len;
+    const chunks: u64 = if (n > 0) @intCast(n - 1) else 0;
+    var i: u64 = 0;
+    while (i < chunks) : (i += 1) {
+        if (s.entry_starts.items[@intCast(i)] <= offset) {
+            found = i;
+        } else {
+            break;
+        }
+    }
+    return found;
+}
+
+fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
+    if (!s.lines_dirty and s.lines_width == width) return;
+    var anchor_entry: ?u64 = null;
+    var anchor_row: u64 = 0;
+    if (s.scroll < @as(u64, @intCast(s.lines.items.len))) {
+        if (entryForOffset(s, s.scroll)) |e| {
+            anchor_entry = e;
+            anchor_row = s.scroll - s.entry_starts.items[@intCast(e)];
+        }
+    }
+    s.lines_width = width;
+    s.lines_dirty = false;
+    s.lines.clearRetainingCapacity();
+    s.entry_starts.clearRetainingCapacity();
+    const w: u64 = @intCast(width);
+    const body_w: u64 = if (w > 2) w - 2 else 1;
+    for (s.entries.items, 0..) |*entry, idx_usize| {
+        const idx: u64 = @intCast(idx_usize);
+        s.entry_starts.append(s.allocator, @intCast(s.lines.items.len)) catch @panic("out of memory");
+        if (idx > 0) {
+            s.lines.append(s.allocator, blankLine()) catch @panic("out of memory");
+        }
+        switch (entry.kind) {
+            .User => appendEntry(s.allocator, &s.lines, .User, "› ", entry.text, w, method),
+            .Assistant => {
+                if (entry.text.len != 0) {
+                    appendAssistant(s.allocator, &s.lines, entry.text, w, method);
+                }
+            },
+            .Thinking => {
+                const total = appendThinkingBlock(
+                    s.allocator,
+                    &s.lines,
+                    idx,
+                    entry.text,
+                    entry.status,
+                    entry.expanded,
+                    entry.inner_scroll,
+                    entry.inner_follow_tail,
+                    w,
+                    body_w,
+                    method,
+                );
+                entry.body_rows = total;
+            },
+            .Tool => {
+                const total = appendToolBlock(
+                    s.allocator,
+                    &s.lines,
+                    idx,
+                    entry.status,
+                    entry.name,
+                    entry.summary,
+                    entry.expanded,
+                    entry.output,
+                    entry.annotation,
+                    entry.inner_scroll,
+                    entry.inner_follow_tail,
+                    w,
+                    body_w,
+                    method,
+                );
+                entry.body_rows = total;
+            },
+            .System => appendEntry(s.allocator, &s.lines, .System, "", entry.text, w, method),
+            .Error => appendEntry(s.allocator, &s.lines, .Error, "", entry.text, w, method),
+            .Blank => s.lines.append(s.allocator, blankLine()) catch @panic("out of memory"),
+        }
+    }
+    s.entry_starts.append(s.allocator, @intCast(s.lines.items.len)) catch @panic("out of memory");
+    if (anchor_entry) |e| {
+        const ei: usize = @intCast(e);
+        if (ei + 1 < s.entry_starts.items.len) {
+            const start = s.entry_starts.items[ei];
+            const height = s.entry_starts.items[ei + 1] - start;
+            const row: u64 = if (height == 0)
+                0
+            else if (anchor_row >= height)
+                height - 1
+            else
+                anchor_row;
+            s.scroll = start + row;
+        }
+    }
+}
+
+fn spaces(allocator: std.mem.Allocator, n: u64) []const u8 {
+    const len: usize = @intCast(n);
+    const out = allocator.alloc(u8, len) catch @panic("out of memory");
+    @memset(out, ' ');
+    return out;
+}
+
+fn fitText(allocator: std.mem.Allocator, src: []const u8, width: u64, method: textlib.WidthMethod) []const u8 {
+    if (width == 0) return "";
+    if (textlib.strWidthWith(src, method) <= width) return src;
+    const head = textlib.fitWith(src, width, .Right, method);
+    const head_w = textlib.strWidthWith(head, method);
+    if (head_w + 1 <= width) {
+        return fmtAlloc(allocator, "{s}…", .{head});
+    }
+    return head;
+}
+
+fn appendEntry(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    kind: LineKind,
+    label: []const u8,
+    src: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) void {
+    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const label_w = textlib.strWidthWith(label, method);
+    const content_w: u64 = if (width > label_w) width - label_w else 1;
+    const indent = spaces(allocator, label_w);
+    var at: u64 = 0;
+    var first = true;
+    while (true) {
+        const line = textlib.nextWrappedLineWith(safe, content_w, &at, method);
+        const piece = dupeString(allocator, line);
+        const prefix: []const u8 = if (first) label else indent;
+        lines.append(allocator, .{
+            .kind = kind,
+            .prefix = prefix,
+            .text = piece,
+        }) catch @panic("out of memory");
+        first = false;
+        if (at > @as(u64, @intCast(safe.len))) break;
+    }
+}
+
+fn sharesLineWithPrefix(kind: markdown.LineKind) bool {
+    return switch (kind) {
+        .Paragraph, .Heading, .ListItem, .Blank => true,
+        else => false,
+    };
+}
+
+fn appendAssistant(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    src: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) void {
+    const label = "● ";
+    const label_w = textlib.strWidthWith(label, method);
+    const content_w: u64 = if (width > label_w) width - label_w else 1;
+    const indent = spaces(allocator, label_w);
+    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const md_lines = markdown.render(allocator, safe, content_w, method) catch @panic("out of memory");
+    if (md_lines.len == 0) {
+        const row_md = markdown.Line.blank();
+        lines.append(allocator, .{
+            .kind = .Assistant,
+            .prefix = label,
+            .text = "",
+            .md = row_md,
+        }) catch @panic("out of memory");
+        return;
+    }
+    const inline_first = sharesLineWithPrefix(md_lines[0].kind);
+    if (!inline_first) {
+        const leader_md = markdown.Line.blank();
+        lines.append(allocator, .{
+            .kind = .Assistant,
+            .prefix = label,
+            .text = "",
+            .md = leader_md,
+        }) catch @panic("out of memory");
+    }
+    for (md_lines, 0..) |md_line, i| {
+        const prefix: []const u8 = if (i == 0 and inline_first) label else indent;
+        const plain = markdown.plainText(allocator, md_line) catch @panic("out of memory");
+        lines.append(allocator, .{
+            .kind = .Assistant,
+            .prefix = prefix,
+            .text = plain,
+            .md = md_line,
+        }) catch @panic("out of memory");
+    }
+}
+
+fn trimEndNewlines(allocator: std.mem.Allocator, src: []const u8) []const u8 {
+    var end = src.len;
+    while (end > 0) {
+        const b = src[end - 1];
+        if (b == '\n' or b == '\r') {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if (end == src.len) return dupeString(allocator, src);
+    return dupeString(allocator, src[0..end]);
+}
+
+fn wrapBody(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) []const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const body = trimEndNewlines(allocator, safe);
+    if (body.len == 0) return rows.items;
+    var at: u64 = 0;
+    while (true) {
+        const line = textlib.nextWrappedLineWith(body, width, &at, method);
+        const piece = dupeString(allocator, line);
+        rows.append(allocator, piece) catch @panic("out of memory");
+        if (at > @as(u64, @intCast(body.len))) break;
+    }
+    return rows.items;
+}
+
+fn fitBlockHeader(
+    allocator: std.mem.Allocator,
+    label: []const u8,
+    annotation: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) FittedHeader {
+    const maxw: u64 = if (width > 2) width - 2 else 1;
+    const ann_w: u64 = if (annotation.len == 0) 0 else textlib.strWidthWith(annotation, method) + 1;
+    const label_budget: u64 = if (maxw > ann_w) maxw - ann_w else maxw;
+    const fitted_label = fitText(allocator, label, label_budget, method);
+    const used = textlib.strWidthWith(fitted_label, method);
+    var fitted_ann: []const u8 = "";
+    if (annotation.len != 0) {
+        if (used + 1 < maxw) {
+            const avail: u64 = maxw - used - 1;
+            fitted_ann = fitText(allocator, annotation, avail, method);
+        }
+    }
+    return .{ .label = fitted_label, .ann = fitted_ann };
+}
+
+fn makeFooter(
+    allocator: std.mem.Allocator,
+    start: u64,
+    end: u64,
+    total: u64,
+    tail: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) []const u8 {
+    const full = fmtAlloc(allocator, "... {d}-{d} of {d} · {s}", .{ start, end, total, tail });
+    const avail: u64 = if (width > 2) width - 2 else 1;
+    return fitText(allocator, full, avail, method);
+}
+
+fn appendBodyWindow(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    idx: u64,
+    rows: []const BodyRow,
+    total: u64,
+    expanded: bool,
+    inner_scroll: u64,
+    inner_follow_tail: bool,
+    body_kind: LineKind,
+    footer_kind: LineKind,
+    width: u64,
+    method: textlib.WidthMethod,
+) void {
+    if (total == 0) return;
+    var start: u64 = 0;
+    var end: u64 = total;
+    var footer: []const u8 = "";
+    if (expanded) {
+        if (total > COLLAPSED_ROWS) {
+            footer = makeFooter(allocator, 1, total, total, "click collapses", width, method);
+        }
+    } else if (total > COLLAPSED_ROWS) {
+        const max_start = total - COLLAPSED_ROWS;
+        const window_start: u64 = if (inner_follow_tail)
+            max_start
+        else if (inner_scroll > max_start)
+            max_start
+        else
+            inner_scroll;
+        start = window_start;
+        end = window_start + COLLAPSED_ROWS;
+        footer = makeFooter(allocator, window_start + 1, end, total, "wheel scrolls · click expands", width, method);
+    }
+    var i = start;
+    while (i < end and i < total) : (i += 1) {
+        const row = rows[@intCast(i)];
+        lines.append(allocator, .{
+            .kind = body_kind,
+            .block = idx,
+            .prefix = "  ",
+            .text = row.text,
+            .md = row.md,
+        }) catch @panic("out of memory");
+    }
+    if (footer.len != 0) {
+        lines.append(allocator, .{
+            .kind = footer_kind,
+            .block = idx,
+            .prefix = "  ",
+            .text = footer,
+        }) catch @panic("out of memory");
+    }
+}
+
+fn appendToolBlock(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    idx: u64,
+    status: BlockStatus,
+    name: []const u8,
+    summary: []const u8,
+    expanded: bool,
+    output: []const u8,
+    annotation: []const u8,
+    inner_scroll: u64,
+    inner_follow_tail: bool,
+    width: u64,
+    body_w: u64,
+    method: textlib.WidthMethod,
+) u64 {
+    const label: []const u8 = if (summary.len == 0)
+        fmtAlloc(allocator, "{s}>", .{name})
+    else
+        fmtAlloc(allocator, "{s}> {s}", .{ name, summary });
+    const ann: []const u8 = if (annotation.len == 0) "" else fmtAlloc(allocator, "({s})", .{annotation});
+    const fitted = fitBlockHeader(allocator, label, ann, width, method);
+    lines.append(allocator, .{
+        .kind = .ToolHeader,
+        .block = idx,
+        .status = status,
+        .prefix = "",
+        .text = fitted.label,
+        .annotation = fitted.ann,
+    }) catch @panic("out of memory");
+    const raw_rows = wrapBody(allocator, output, body_w, method);
+    var rows: std.ArrayList(BodyRow) = .empty;
+    for (raw_rows) |row| {
+        rows.append(allocator, .{ .text = row, .md = null }) catch @panic("out of memory");
+    }
+    const total: u64 = @intCast(rows.items.len);
+    appendBodyWindow(
+        allocator,
+        lines,
+        idx,
+        rows.items,
+        total,
+        expanded,
+        inner_scroll,
+        inner_follow_tail,
+        .ToolBody,
+        .ToolFooter,
+        width,
+        method,
+    );
+    return total;
+}
+
+fn appendThinkingBlock(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    idx: u64,
+    src: []const u8,
+    status: BlockStatus,
+    expanded: bool,
+    inner_scroll: u64,
+    inner_follow_tail: bool,
+    width: u64,
+    body_w: u64,
+    method: textlib.WidthMethod,
+) u64 {
+    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const md_lines = markdown.render(allocator, safe, body_w, method) catch @panic("out of memory");
+    var rows: std.ArrayList(BodyRow) = .empty;
+    for (md_lines) |md_line| {
+        const plain = markdown.plainText(allocator, md_line) catch @panic("out of memory");
+        rows.append(allocator, .{ .text = plain, .md = md_line }) catch @panic("out of memory");
+    }
+    const total: u64 = @intCast(rows.items.len);
+    var annotation: []const u8 = "";
+    if (total == 0) {
+        if (status == .Running) annotation = "thinking...";
+    } else {
+        annotation = fmtAlloc(allocator, "({d} lines)", .{total});
+    }
+    const fitted = fitBlockHeader(allocator, "thinking>", annotation, width, method);
+    lines.append(allocator, .{
+        .kind = .ThinkingHeader,
+        .block = idx,
+        .status = status,
+        .prefix = "",
+        .text = fitted.label,
+        .annotation = fitted.ann,
+    }) catch @panic("out of memory");
+    appendBodyWindow(
+        allocator,
+        lines,
+        idx,
+        rows.items,
+        total,
+        expanded,
+        inner_scroll,
+        inner_follow_tail,
+        .ThinkingBody,
+        .ThinkingFooter,
+        width,
+        method,
+    );
+    return total;
+}
+
+fn updateScroll(s: *UiState, view_h: u16) void {
+    s.view_h = view_h;
+    const total: u64 = @intCast(s.lines.items.len);
+    const vh: u64 = @intCast(view_h);
+    const max_off: u64 = if (total > vh) total - vh else 0;
+    if (s.follow_tail) {
+        s.scroll = max_off;
+    } else if (s.scroll >= max_off) {
+        s.scroll = max_off;
+        s.follow_tail = true;
+    }
+}
+
+// ============================================================================
+// Styles
+// ============================================================================
+
+fn markdownToneInk(tone: syntax.Tone) tui.Ink {
+    return switch (tone) {
+        .Keyword => .{ .Code = .{ .tok = .Keyword } },
+        .Type => .{ .Code = .{ .tok = .Type } },
+        .Function => .{ .Code = .{ .tok = .Type } },
+        .StringLit => .{ .Code = .{ .tok = .Str } },
+        .Comment => .{ .Code = .{ .tok = .Comment } },
+        .Number => .{ .Code = .{ .tok = .Literal } },
+        .Constant => .{ .Code = .{ .tok = .Literal } },
+        .Addition => .Ok,
+        .Deletion => .Danger,
+        .Info => .Link,
+        .Plain => .{ .Code = .{ .tok = .Plain } },
+        .Space => .{ .Code = .{ .tok = .Plain } },
+        .Punctuation => .{ .Code = .{ .tok = .Plain } },
+        .Operator => .{ .Code = .{ .tok = .Plain } },
+        .Property => .{ .Code = .{ .tok = .Plain } },
+        .Parameter => .{ .Code = .{ .tok = .Plain } },
+        .Variable => .{ .Code = .{ .tok = .Plain } },
+    };
+}
+
+pub fn markdownEmphasisStyle(base: tui.Style, emphasis: markdown.Emphasis) tui.Style {
+    if (emphasis.isEmpty()) return base;
+    var out = base;
+    if (emphasis.bold) out.bold = true;
+    if (emphasis.italic) out.italic = true;
+    if (emphasis.strike) out.strike = true;
+    if (emphasis.underline) out.underline = true;
+    return out;
+}
+
+pub fn markdownStyleForToken(
+    token: markdown.StyleToken,
+    emphasis: markdown.Emphasis,
+    base: tui.Style,
+    preserve_base_color: bool,
+    th: tui.Theme,
+) tui.Style {
+    _ = preserve_base_color;
+    switch (token) {
+        .Text => return markdownEmphasisStyle(base, emphasis),
+        .Heading => {
+            var heading_base = tui.Style.fromPen(th.title);
+            heading_base.bold = true;
+            return markdownEmphasisStyle(heading_base, emphasis);
+        },
+        .InlineCode => {
+            var style = markdownEmphasisStyle(base, emphasis);
+            style.foreground = th.link.foreground;
+            return style;
+        },
+        .Highlight => |hit| {
+            const ink = markdownToneInk(hit.tone);
+            const style = tui.Style.fromPen(th.ink(ink));
+            return markdownEmphasisStyle(style, emphasis);
+        },
+        .CodeBar => return tui.Style.fromPen(th.faint),
+        .ListMarker => return tui.Style.fromPen(th.accent),
+        .TableBorder => return .{ .foreground = th.border.foreground },
+        .HorizontalRule => return tui.Style.fromPen(th.faint),
+    }
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+pub fn draw(s: *UiState, v: *tui.View(UiMsg)) void {
+    const cols = v.width();
+    const rows = v.height();
+    const prompt_h = prompt.panelHeight(&s.prompt, rows);
+    const view_h: u16 = if (rows > prompt_h) rows - prompt_h else 0;
+    const wrap_w: u16 = if (cols > 2) cols - 2 else 1;
+    ensureLines(s, wrap_w, v.widthMethod());
+    updateScroll(s, view_h);
+    const th = v.theme();
+    const now = v.now();
+    const focused = s.focused_block;
+    v.openColKeyed("root", .{ .width = .fill, .height = .fill });
+    v.openColKeyed("transcript", .{
+        .width = .fill,
+        .height = .fill,
+        .padding = tui.Insets.x(1),
+        .clip = true,
+    });
+    const total: u64 = @intCast(s.lines.items.len);
+    const start = s.scroll;
+    const end: u64 = if (start >= total)
+        total
+    else if (total - start > @as(u64, view_h))
+        start + @as(u64, view_h)
+    else
+        total;
+    var i = start;
+    while (i < end) : (i += 1) {
+        drawLine(v, s.lines.items[@intCast(i)], th, now, focused);
+    }
+    v.end();
+    prompt.draw(UiMsg, &s.prompt, v);
+    v.end();
+}
+
+fn blockIsFocused(line: Line, focused: ?u64) bool {
+    if (line.block) |block| {
+        if (focused) |f| return block == f;
+    }
+    return false;
+}
+
+fn drawMarkdownLine(
+    v: *tui.View(UiMsg),
+    prefix: []const u8,
+    md: markdown.Line,
+    base_style: tui.Style,
+    prefix_style: tui.Style,
+    th: tui.Theme,
+) void {
+    var base: tui.Style = base_style;
+    switch (md.kind) {
+        .Heading => {
+            base = tui.Style.fromPen(th.title);
+            base.bold = true;
+        },
+        .Code => {
+            base = tui.Style.plain();
+        },
+        else => {
+            base = base_style;
+        },
+    }
+    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    if (prefix.len != 0) {
+        v.span(prefix, prefix_style);
+    }
+    for (md.spans) |sp| {
+        const style = markdownStyleForToken(sp.style, sp.emphasis, base, false, th);
+        v.span(sp.text, style);
+    }
+    v.endRich();
+}
+
+fn drawLine(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: ?u64) void {
+    switch (line.kind) {
+        .Blank => v.spacer(.fill, tui.fixed(1)),
+        .User => drawRoleLine(v, line, th.accent.foreground, th.text.foreground),
+        .Assistant => {
+            if (line.md) |md| {
+                const base = tui.Style{ .foreground = th.text.foreground };
+                const prefix_style = tui.Style{ .foreground = th.ok.foreground, .bold = true };
+                drawMarkdownLine(v, line.prefix, md, base, prefix_style, th);
+            } else {
+                drawRoleLine(v, line, th.ok.foreground, th.text.foreground);
+            }
+        },
+        .System => v.textUntrusted(line.text, .{
+            .foreground = th.quiet.foreground,
+            .dim = true,
+            .width = .fill,
+            .height = tui.fixed(1),
+        }),
+        .Pending => v.textUntrusted(line.text, .{
+            .foreground = th.quiet.foreground,
+            .italic = true,
+            .width = .fill,
+            .height = tui.fixed(1),
+        }),
+        .Error => v.textUntrusted(line.text, .{
+            .foreground = th.danger.foreground,
+            .width = .fill,
+            .height = tui.fixed(1),
+        }),
+        .ToolHeader, .ThinkingHeader => drawBlockHeader(v, line, th, now, blockIsFocused(line, focused)),
+        .ToolBody => {
+            const style = tui.Style{ .foreground = th.text.foreground };
+            drawStyledLine(v, line, style);
+        },
+        .ThinkingBody => {
+            if (line.md) |md| {
+                const style = tui.Style{ .foreground = th.quiet.foreground };
+                drawMarkdownLine(v, line.prefix, md, style, style, th);
+            } else {
+                const style = tui.Style{ .foreground = th.quiet.foreground };
+                drawStyledLine(v, line, style);
+            }
+        },
+        .ToolFooter => {
+            const style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
+            drawStyledLine(v, line, style);
+        },
+        .ThinkingFooter => {
+            const style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
+            drawStyledLine(v, line, style);
+        },
+    }
+}
+
+fn drawStyledLine(v: *tui.View(UiMsg), line: Line, style: tui.Style) void {
+    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    v.span(line.prefix, style);
+    v.span(line.text, style);
+    v.endRich();
+}
+
+fn drawRoleLine(
+    v: *tui.View(UiMsg),
+    line: Line,
+    label_color: tui.Color,
+    text_color: tui.Color,
+) void {
+    const label_style = tui.Style{ .foreground = label_color, .bold = true };
+    const text_style = tui.Style{ .foreground = text_color };
+    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    v.span(line.prefix, label_style);
+    v.span(line.text, text_style);
+    v.endRich();
+}
+
+fn drawBlockHeader(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: bool) void {
+    const spinner = tui.kit.spinnerGlyph(now / SPINNER_TICK_NS, .Braille);
+    const glyph: []const u8 = switch (line.status) {
+        .Running => spinner,
+        else => "●",
+    };
+    const indicator_color: tui.Color = if (line.kind == .ToolHeader)
+        switch (line.status) {
+            .Running => th.accent.foreground,
+            .Ok => th.ok.foreground,
+            .Error => th.danger.foreground,
+        }
+    else switch (line.status) {
+        .Running => th.accent.foreground,
+        .Ok => th.quiet.foreground,
+        .Error => th.quiet.foreground,
+    };
+    const indicator_style = tui.Style{ .foreground = indicator_color, .bold = true };
+    const label_style = tui.Style{ .foreground = th.accent.foreground, .bold = true, .reverse = focused };
+    const annotation_style = tui.Style{ .foreground = th.quiet.foreground, .dim = true };
+    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
+    v.span(glyph, indicator_style);
+    v.span(" ", indicator_style);
+    v.span(line.text, label_style);
+    if (line.annotation.len != 0) {
+        v.span(" ", annotation_style);
+        v.span(line.annotation, annotation_style);
+    }
+    v.endRich();
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn entryAt(s: *UiState, idx: u64) *Entry {
+    return &s.entries.items[@intCast(idx)];
+}
+
+test "ui renders fullscreen transcript with fixed bottom prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "hello there");
+    _ = s.pushEntry(.Assistant, "general kenobi");
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("hello there"));
+    try std.testing.expect(app.contains("general kenobi"));
+    try std.testing.expect(app.contains("Message haha..."));
+    try std.testing.expect(containsIn(app.row(9), "╭"));
+    try std.testing.expect(containsIn(app.row(12), "test/test-model"));
+    try std.testing.expect(containsIn(app.row(13), "Enter send"));
+}
+
+test "ui streams deltas updates usage and finalizes session" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    const req = s.startTurn("hi");
+    try std.testing.expect(req.messages.len == 1);
+    try std.testing.expect(s.busy and s.prompt.locked);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .Thinking and s.entries.items[1].text.len == 0);
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "Hel" } }) == .Redraw);
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "lo" } }) == .Redraw);
+    try std.testing.expect(s.entries.items[1].kind == .Assistant);
+    try std.testing.expectEqualStrings("Hello", s.entries.items[1].text);
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("Hello"));
+    try std.testing.expect(!app.contains("thinking..."));
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "Hello" },
+    };
+    const gauge = context.Gauge{ .measured = 42, .appended = 3 };
+    try std.testing.expect(s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = provider.Usage{ .input = 10, .output = 5, .cache_read = 2 },
+        .gauge = gauge,
+    } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 2);
+    try std.testing.expectEqualStrings("assistant", s.session.history.items[1].role);
+    try std.testing.expectEqualStrings("Hello", s.session.history.items[1].content);
+    try std.testing.expect(s.session.usage.input == 10);
+    try std.testing.expect(s.session.gauge.measured == 42 and s.session.gauge.appended == 3);
+    try std.testing.expect(containsIn(s.prompt.hint, "input: 10, output: 5, cache read: 2, total: 17"));
+}
+
+test "ui failure rolls back turn and reports error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "par" } }) == .Redraw);
+    try std.testing.expect(s.onMsg(.{ .Failed = .{ .message = "boom" } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 0);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .Error);
+    try std.testing.expect(containsIn(s.entries.items[1].text, "error: boom"));
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("error: boom"));
+    try std.testing.expect(!app.contains("par"));
+}
+
+test "ui structured tool call and result render as blocks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("list files");
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.onMsg(.{ .ToolCall = .{
+        .id = "c1",
+        .name = "bash",
+        .summary = "ls -la",
+    } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .Tool);
+    try std.testing.expectEqualStrings("bash", s.entries.items[1].name);
+    try std.testing.expectEqualStrings("ls -la", s.entries.items[1].summary);
+    try std.testing.expect(s.entries.items[1].status == .Running);
+    try std.testing.expect(s.active_entry == null);
+    try std.testing.expect(s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "a.txt\nb.txt\nc.txt\nd.txt\nExit code: 0",
+        .output = "a.txt\nb.txt\nc.txt\nd.txt",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].status == .Ok);
+    try std.testing.expectEqualStrings("Exit code: 0", s.entries.items[1].annotation);
+    var app = tui.TestApp(UiMsg).new(a, 60, 16);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bash> ls -la"));
+    try std.testing.expect(app.contains("(Exit code: 0)"));
+    try std.testing.expect(app.contains("a.txt"));
+    try std.testing.expect(!app.contains("d.txt"));
+    try std.testing.expect(app.contains("1-3 of 4"));
+    try std.testing.expect(app.contains("wheel scrolls"));
+    try std.testing.expect(app.contains("click expands"));
+    const block: u64 = 1;
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("d.txt"));
+    try std.testing.expect(app.contains("click collapses"));
+    try std.testing.expect(s.onMsg(.AssistantStart) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 3);
+    try std.testing.expect(s.entries.items[2].kind == .Thinking and s.entries.items[2].text.len == 0);
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "Done" } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 3);
+    try std.testing.expect(s.entries.items[2].kind == .Assistant);
+    try std.testing.expectEqualStrings("Done", s.entries.items[2].text);
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "list files" },
+        .{ .role = "assistant", .content = "Done" },
+    };
+    try std.testing.expect(s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = null,
+        .gauge = context.Gauge{ .measured = 7, .appended = 0 },
+    } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 2);
+    try std.testing.expectEqualStrings("Done", s.session.history.items[1].content);
+    try std.testing.expect(s.session.gauge.measured == 7 and s.session.gauge.appended == 0);
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.active_entry == null);
+}
+
+test "ui failure rolls back all entries after the user message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run it");
+    _ = s.onMsg(.{ .Delta = .{ .text = "par" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "ls" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "out\nExit code: 0",
+        .output = "out",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    _ = s.onMsg(.AssistantStart);
+    _ = s.onMsg(.{ .Delta = .{ .text = "more" } });
+    try std.testing.expect(s.entries.items.len == 4);
+    try std.testing.expect(s.onMsg(.{ .Failed = .{ .message = "boom" } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 0);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[0].kind == .User and std.mem.eql(u8, s.entries.items[0].text, "run it"));
+    try std.testing.expect(s.entries.items[1].kind == .Error);
+    try std.testing.expect(containsIn(s.entries.items[1].text, "error: boom"));
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.active_entry == null);
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("run it") and app.contains("error: boom"));
+    try std.testing.expect(!app.contains("par") and !app.contains("bash>") and !app.contains("more"));
+}
+
+test "ui long transcript follows tail and scrolls" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    var i: u64 = 0;
+    while (i < 20) : (i += 1) {
+        _ = s.pushEntry(.System, try std.fmt.allocPrint(a, "line {d}", .{i}));
+    }
+    var app = tui.TestApp(UiMsg).new(a, 40, 12);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("line 19"));
+    try std.testing.expect(!app.contains("line 0"));
+    try std.testing.expect(s.follow_tail);
+    s.scrollPage(-1);
+    try std.testing.expect(!s.follow_tail);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("line 0") or app.contains("line 1"));
+    try std.testing.expect(!app.contains("line 19"));
+    s.scrollPage(100);
+    try std.testing.expect(s.follow_tail);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("line 19"));
+}
+
+test "ui slash helpers update transcript and preserve usage" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "ok" },
+    };
+    _ = s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = provider.Usage{ .input = 3, .output = 3, .cache_read = 4 },
+        .gauge = context.Gauge{ .measured = 11, .appended = 5 },
+    } });
+    try std.testing.expect(s.session.gauge.measured == 11 and s.session.gauge.appended == 5);
+    s.showUsage();
+    try std.testing.expect(containsIn(s.entries.items[s.entries.items.len - 1].text, "total: 10"));
+    s.clearConversation();
+    try std.testing.expect(s.session.history.items.len == 0);
+    try std.testing.expect(context.Gauge.empty(s.session.gauge));
+    try std.testing.expect(s.entries.items.len == 1);
+    try std.testing.expect(containsIn(s.entries.items[0].text, "Conversation history cleared"));
+    try std.testing.expect(s.session.usage.input == 3);
+}
+
+test "ui tool block shows three row head window footer and expands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("show lines");
+    _ = s.onMsg(.{ .Delta = .{ .text = "checking" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "l1\nl2\nl3\nl4\nl5\nl6\nExit code: 0",
+        .output = "l1\nl2\nl3\nl4\nl5\nl6",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var app = tui.TestApp(UiMsg).new(a, 60, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bash> cat"));
+    try std.testing.expect(app.contains("(Exit code: 0)"));
+    try std.testing.expect(app.contains("l1") and app.contains("l2") and app.contains("l3"));
+    try std.testing.expect(!app.contains("l4"));
+    try std.testing.expect(app.contains("1-3 of 6"));
+    try std.testing.expect(app.contains("wheel scrolls · click expands"));
+    const tool_idx: u64 = 2;
+    try std.testing.expect(entryAt(&s, tool_idx).kind == .Tool);
+    try std.testing.expect(entryAt(&s, tool_idx).body_rows == 6);
+    try std.testing.expect(s.blockExpandable(tool_idx));
+    try std.testing.expect(s.toggleBlock(tool_idx));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("l6"));
+    try std.testing.expect(app.contains("l4") and app.contains("l5"));
+    try std.testing.expect(app.contains("1-6 of 6 · click collapses"));
+    try std.testing.expect(!app.contains("wheel scrolls"));
+    try std.testing.expect(s.toggleBlock(tool_idx));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!app.contains("l4"));
+}
+
+test "ui thinking block defaults to tail and expands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("think");
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "t1\nt2\nt3" } });
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "\nt4\nt5\nt6" } });
+    try std.testing.expect(s.entries.items[1].kind == .Thinking);
+    try std.testing.expect(containsIn(s.entries.items[1].text, "t1"));
+    try std.testing.expect(s.entries.items[1].status == .Running);
+    var app = tui.TestApp(UiMsg).new(a, 60, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("thinking>"));
+    try std.testing.expect(app.contains("(6 lines)"));
+    try std.testing.expect(app.contains("t4") and app.contains("t5") and app.contains("t6"));
+    try std.testing.expect(!app.contains("t1"));
+    try std.testing.expect(app.contains("4-6 of 6"));
+    const think_idx: u64 = 1;
+    try std.testing.expect(s.scrollBlock(think_idx, -1));
+    try std.testing.expect(!entryAt(&s, think_idx).inner_follow_tail);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("t3") and app.contains("t4") and app.contains("t5"));
+    try std.testing.expect(!app.contains("t6"));
+    try std.testing.expect(app.contains("3-5 of 6"));
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "\nt7" } });
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("(7 lines)"));
+    try std.testing.expect(!app.contains("t7"));
+    try std.testing.expect(app.contains("t3") and app.contains("t5"));
+    try std.testing.expect(s.toggleBlock(think_idx));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("t1") and app.contains("t7"));
+    try std.testing.expect(app.contains("1-7 of 7 · click collapses"));
+    try std.testing.expect(s.scrollBlock(think_idx, -1) == false);
+}
+
+test "ui pending thinking placeholder is replaced by content or tool" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .Thinking and s.entries.items[1].text.len == 0);
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("thinking>"));
+    try std.testing.expect(app.contains("thinking..."));
+    _ = s.onMsg(.{ .Delta = .{ .text = "Hi" } });
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .Assistant);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!app.contains("thinking..."));
+
+    var s2 = UiState.new(a, "test/test-model");
+    _ = s2.startTurn("hi");
+    _ = s2.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "pwd" } });
+    try std.testing.expect(s2.entries.items.len == 2);
+    try std.testing.expect(s2.entries.items[1].kind == .Tool);
+    try std.testing.expectEqualStrings("pwd", s2.entries.items[1].summary);
+}
+
+test "ui error tool annotation and status render" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "bad" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "boom\nExit code: 1",
+        .output = "boom",
+        .annotation = "Exit code: 1",
+        .is_error = true,
+    } });
+    try std.testing.expect(s.entries.items[1].status == .Error);
+    try std.testing.expectEqualStrings("Exit code: 1", s.entries.items[1].annotation);
+    var app = tui.TestApp(UiMsg).new(a, 48, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bash> bad"));
+    try std.testing.expect(app.contains("(Exit code: 1)"));
+    try std.testing.expect(app.contains("boom"));
+    try std.testing.expect(app.contains("●"));
+}
+
+test "ui block inner scroll wheel keys and focus cycle" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "one" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "a1\na2\na3\na4\na5\nExit code: 0",
+        .output = "a1\na2\na3\na4\na5",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c2", .name = "bash", .summary = "two" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c2",
+        .name = "bash",
+        .text = "b1\nb2\nb3\nb4\nb5\nExit code: 0",
+        .output = "b1\nb2\nb3\nb4\nb5",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var app = tui.TestApp(UiMsg).new(a, 60, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    const idx1: u64 = 1;
+    const idx2: u64 = 2;
+    try std.testing.expect(entryAt(&s, idx1).kind == .Tool and entryAt(&s, idx2).kind == .Tool);
+    try std.testing.expect(s.blockScrollable(idx1) and s.blockScrollable(idx2));
+    try std.testing.expect(s.scrollBlock(idx1, 1));
+    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 1);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("2-4 of 5"));
+    try std.testing.expect(app.contains("a2") and app.contains("a4"));
+    try std.testing.expect(s.scrollBlock(idx1, 1));
+    try std.testing.expect(!s.scrollBlock(idx1, 1));
+    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 2);
+    try std.testing.expect(s.scrollBlock(idx1, -1));
+    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 1);
+
+    try app.drawWith(&s, draw);
+    const header_line: u64 = 2;
+    const row: u64 = if (header_line >= s.scroll) header_line - s.scroll else 0;
+    const hit = s.hitBlock(row);
+    try std.testing.expect(hit != null and hit.? == idx1);
+    try std.testing.expect(s.hitBlock(999) == null);
+
+    try std.testing.expect(s.cycleFocus(1));
+    const f1 = s.focused_block;
+    try std.testing.expect(f1 != null and f1.? == idx1);
+    try std.testing.expect(s.cycleFocus(1));
+    const f2 = s.focused_block;
+    try std.testing.expect(f2 != null and f2.? == idx2);
+    try std.testing.expect(s.cycleFocus(-1));
+    const f3 = s.focused_block;
+    try std.testing.expect(f3 != null and f3.? == idx1);
+    try std.testing.expect(s.scrollFocusedBlock(1));
+    try std.testing.expect(entryAt(&s, idx1).inner_scroll == 2);
+    try std.testing.expect(s.toggleFocusedBlock());
+    try std.testing.expect(entryAt(&s, idx1).expanded);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("a5"));
+    try std.testing.expect(s.toggleFocusedBlock());
+    try std.testing.expect(!entryAt(&s, idx1).expanded);
+}
+
+test "ui expanding a block at the tail preserves rows below" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "l1\nl2\nl3\nl4\nl5\nl6\nExit code: 0",
+        .output = "l1\nl2\nl3\nl4\nl5\nl6",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var i: u64 = 0;
+    while (i < 4) : (i += 1) {
+        _ = s.pushEntry(.System, try std.fmt.allocPrint(a, "below {d}", .{i}));
+    }
+    var app = tui.TestApp(UiMsg).new(a, 60, 16);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(s.view_h == 11);
+    try std.testing.expect(s.scroll == @as(u64, @intCast(s.lines.items.len)) - @as(u64, s.view_h));
+    try std.testing.expect(containsIn(app.row(8), "below 2"));
+    const block: u64 = 1;
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(s.scroll == @as(u64, @intCast(s.lines.items.len)) - @as(u64, s.view_h));
+    try std.testing.expect(containsIn(app.row(8), "below 2"));
+    try std.testing.expect(app.contains("l5"));
+    try std.testing.expect(app.contains("l6"));
+    try std.testing.expect(app.contains("1-6 of 6 · click collapses"));
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(containsIn(app.row(8), "below 2"));
+    try std.testing.expect(app.contains("1-3 of 6"));
+    try std.testing.expect(!app.contains("l4"));
+}
+
+test "ui expanding a block above the viewport holds the top line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "l1\nl2\nl3\nl4\nl5\nl6\nExit code: 0",
+        .output = "l1\nl2\nl3\nl4\nl5\nl6",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var i: u64 = 0;
+    while (i < 12) : (i += 1) {
+        _ = s.pushEntry(.System, try std.fmt.allocPrint(a, "below {d}", .{i}));
+    }
+    var app = tui.TestApp(UiMsg).new(a, 60, 16);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    s.scrollBy(-1000);
+    s.scrollBy(12);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(s.scroll == 12);
+    try std.testing.expect(containsIn(app.row(0), "below 2"));
+    const block: u64 = 1;
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(s.scroll == 15);
+    try std.testing.expect(containsIn(app.row(0), "below 2"));
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(s.scroll == 12);
+    try std.testing.expect(containsIn(app.row(0), "below 2"));
+}
+
+test "ui collapsing a block clamps the top row inside it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "l1\nl2\nl3\nl4\nl5\nl6\nExit code: 0",
+        .output = "l1\nl2\nl3\nl4\nl5\nl6",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var i: u64 = 0;
+    while (i < 12) : (i += 1) {
+        _ = s.pushEntry(.System, try std.fmt.allocPrint(a, "below {d}", .{i}));
+    }
+    var app = tui.TestApp(UiMsg).new(a, 60, 16);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    const block: u64 = 1;
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.follow_tail);
+    s.scrollBy(-1000);
+    s.scrollBy(7);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(s.scroll == 7);
+    try std.testing.expect(containsIn(app.row(0), "l5"));
+    try std.testing.expect(s.toggleBlock(block));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(s.scroll == 6);
+    try std.testing.expect(containsIn(app.row(0), "1-3 of 6"));
+    try std.testing.expect(!app.contains("l4"));
+}
+
+test "ui resize keeps the anchored top line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    const long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
+    _ = s.pushEntry(.Assistant, long);
+    var i: u64 = 0;
+    while (i < 20) : (i += 1) {
+        _ = s.pushEntry(.System, try std.fmt.allocPrint(a, "row {d}", .{i}));
+    }
+    var app = tui.TestApp(UiMsg).new(a, 60, 14);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    var target: u64 = 0;
+    for (s.lines.items, 0..) |line, li| {
+        if (std.mem.eql(u8, line.text, "row 5")) target = @intCast(li);
+    }
+    s.scrollBy(-1000);
+    s.scrollBy(@intCast(target));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(containsIn(app.row(0), "row 5"));
+    app.resize(28, 14);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expect(containsIn(app.row(0), "row 5"));
+}
+
+test "ui Ctrl+O toggles latest block when nothing is focused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "one" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "x1\nx2\nx3\nx4\nExit code: 0",
+        .output = "x1\nx2\nx3\nx4",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var app = tui.TestApp(UiMsg).new(a, 60, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.focused_block == null);
+    try std.testing.expect(s.toggleFocusedBlock());
+    try std.testing.expect(s.entries.items[1].expanded);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("x4"));
+}
+
+test "ui assistant markdown renders emphasis and inline styles" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.Assistant, "**bold** and *italic* and ~~gone~~ and `code`");
+    var app = tui.TestApp(UiMsg).new(a, 80, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bold and italic and gone and code"));
+    try std.testing.expect(!app.contains("**"));
+    try std.testing.expect(!app.contains("~~"));
+    try std.testing.expect(!app.contains("`"));
+}
+
+test "ui assistant markdown renders heading list table rule" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    const text = "# Title\n\n- one\n- two\n\n---\n\n| H | V |\n| --- | --- |\n| a | b |";
+    _ = s.pushEntry(.Assistant, text);
+    var app = tui.TestApp(UiMsg).new(a, 80, 30);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("Title"));
+    try std.testing.expect(!app.contains("# Title"));
+    try std.testing.expect(app.contains("• one") and app.contains("• two"));
+    try std.testing.expect(app.contains("───"));
+    try std.testing.expect(app.contains("╭") and app.contains("╰"));
+    try std.testing.expect(app.contains("│ H"));
+    try std.testing.expect(app.contains("a") and app.contains("b"));
+}
+
+test "ui assistant fenced code shows gutter highlight and wraps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    const code = "```rust\nfn main() { let x = 1; }\n```";
+    _ = s.pushEntry(.Assistant, code);
+    var app = tui.TestApp(UiMsg).new(a, 60, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("│ fn main"));
+    var found_highlight = false;
+    for (s.lines.items) |line| {
+        if (line.md) |md| {
+            for (md.spans) |sp| {
+                switch (sp.style) {
+                    .Highlight => |h| {
+                        if (h.tone != .Plain) found_highlight = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    try std.testing.expect(found_highlight);
+
+    var s2 = UiState.new(a, "test/test-model");
+    var xs: [50]u8 = undefined;
+    @memset(&xs, 'x');
+    const long_code = try std.fmt.allocPrint(a, "```\n{s}\n```", .{xs[0..]});
+    _ = s2.pushEntry(.Assistant, long_code);
+    var app2 = tui.TestApp(UiMsg).new(a, 24, 24);
+    defer app2.deinit();
+    try app2.drawWith(&s2, draw);
+    var code_rows: u64 = 0;
+    for (s2.lines.items) |line| {
+        if (line.md) |md| {
+            if (md.kind == .Code) code_rows += 1;
+        }
+    }
+    try std.testing.expect(code_rows > 1);
+    try std.testing.expect(app2.contains("│ x"));
+    try std.testing.expect(app2.contains("xxxxx"));
+}
+
+test "ui assistant markdown updates while streaming deltas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    var app = tui.TestApp(UiMsg).new(a, 50, 20);
+    defer app.deinit();
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "**bo" } }) == .Redraw);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("**bo"));
+    try std.testing.expectEqualStrings("**bo", s.entries.items[1].text);
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "ld** and `co" } }) == .Redraw);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bold and `co") and !app.contains("**"));
+    try std.testing.expectEqualStrings("**bold** and `co", s.entries.items[1].text);
+    try std.testing.expect(s.onMsg(.{ .Delta = .{ .text = "de`" } }) == .Redraw);
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bold and code"));
+    try std.testing.expect(!app.contains("**") and !app.contains("`"));
+}
+
+test "ui thinking block renders markdown with tail and expansion" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("think");
+    _ = s.onMsg(.{ .ThinkingDelta = .{ .text = "**t1**\nt2\n- t3\nt4\nt5" } });
+    try std.testing.expect(s.entries.items[1].kind == .Thinking);
+    var app = tui.TestApp(UiMsg).new(a, 60, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(s.entries.items[1].body_rows == 5);
+    try std.testing.expect(app.contains("thinking>") and app.contains("(5 lines)"));
+    try std.testing.expect(app.contains("• t3") and app.contains("t4") and app.contains("t5"));
+    try std.testing.expect(!app.contains("t1") and !app.contains("t2"));
+    try std.testing.expect(app.contains("3-5 of 5"));
+    const think_idx: u64 = 1;
+    try std.testing.expect(s.toggleBlock(think_idx));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("t1") and app.contains("t2"));
+    try std.testing.expect(app.contains("1-5 of 5 · click collapses"));
+    try std.testing.expect(s.toggleBlock(think_idx));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!app.contains("t1"));
+}
+
+test "ui plain entries keep markdown syntax literal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.User, "**user** # h");
+    _ = s.pushEntry(.System, "## sys **x**");
+    _ = s.pushEntry(.Error, "**err** - item");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "cat" } });
+    _ = s.onMsg(.{ .ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .text = "**tool** - item\nExit code: 0",
+        .output = "**tool** - item",
+        .annotation = "Exit code: 0",
+        .is_error = false,
+    } });
+    var app = tui.TestApp(UiMsg).new(a, 80, 30);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("**user** # h"));
+    try std.testing.expect(app.contains("## sys **x**"));
+    try std.testing.expect(app.contains("**err** - item"));
+    try std.testing.expect(app.contains("**tool** - item"));
+}
+
+test "ui assistant markdown prefix placement and continuation alignment" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.Assistant, "**bold**");
+    _ = s.pushEntry(.Assistant, "```\ncode\n```");
+    _ = s.pushEntry(.Assistant, "---");
+    _ = s.pushEntry(.Assistant, "| H |\n| --- |\n| d |");
+    ensureLines(&s, 30, .Unicode);
+    var assistant_lines: std.ArrayList(Line) = .empty;
+    for (s.lines.items) |line| {
+        if (line.kind == .Assistant) try assistant_lines.append(a, line);
+    }
+    try std.testing.expectEqualStrings("● ", assistant_lines.items[0].prefix);
+    try std.testing.expect(assistant_lines.items[0].md != null and assistant_lines.items[0].md.?.kind == .Paragraph);
+    try std.testing.expectEqualStrings("● ", assistant_lines.items[1].prefix);
+    try std.testing.expectEqualStrings("", assistant_lines.items[1].text);
+    try std.testing.expectEqualStrings("  ", assistant_lines.items[2].prefix);
+    try std.testing.expect(containsIn(assistant_lines.items[2].text, "│ code"));
+    try std.testing.expectEqualStrings("● ", assistant_lines.items[3].prefix);
+    try std.testing.expectEqualStrings("", assistant_lines.items[3].text);
+    try std.testing.expectEqualStrings("  ", assistant_lines.items[4].prefix);
+    try std.testing.expect(containsIn(assistant_lines.items[4].text, "─"));
+    try std.testing.expectEqualStrings("● ", assistant_lines.items[5].prefix);
+    try std.testing.expectEqualStrings("", assistant_lines.items[5].text);
+    try std.testing.expectEqualStrings("  ", assistant_lines.items[6].prefix);
+    try std.testing.expect(containsIn(assistant_lines.items[6].text, "╭"));
+
+    var s2 = UiState.new(a, "test/test-model");
+    const long_para = "**this is a long styled paragraph that wraps across several rows**";
+    _ = s2.pushEntry(.Assistant, long_para);
+    ensureLines(&s2, 20, .Unicode);
+    var first = true;
+    for (s2.lines.items) |line| {
+        if (line.kind == .Assistant) {
+            if (first) {
+                try std.testing.expectEqualStrings("● ", line.prefix);
+                first = false;
+            } else {
+                try std.testing.expectEqualStrings("  ", line.prefix);
+            }
+            if (line.md) |md| {
+                const total = textlib.strWidthWith(line.prefix, .Unicode) + markdown.width(md, .Unicode);
+                try std.testing.expect(total <= 20);
+            } else {
+                try std.testing.expect(false);
+            }
+        }
+    }
+}
+
+test "ui markdown style mapping helpers" {
+    const th = tui.Theme.dark(.Truecolor);
+    const base = tui.Style{ .foreground = th.text.foreground };
+    const heading = markdownStyleForToken(
+        .Heading,
+        markdown.Emphasis.boldItalic(),
+        base,
+        true,
+        th,
+    );
+    try std.testing.expect(tui.Color.eql(heading.foreground, th.title.foreground));
+    try std.testing.expect(heading.bold and heading.italic);
+
+    const txt = markdownStyleForToken(
+        .Text,
+        markdown.Emphasis.italicEmphasis(),
+        base,
+        false,
+        th,
+    );
+    try std.testing.expect(tui.Color.eql(txt.foreground, base.foreground) and txt.italic and !txt.bold);
+
+    const inline_style = markdownStyleForToken(
+        .InlineCode,
+        markdown.Emphasis.boldEmphasis(),
+        base,
+        false,
+        th,
+    );
+    try std.testing.expect(tui.Color.eql(inline_style.foreground, th.link.foreground) and inline_style.bold);
+
+    const kw = markdownStyleForToken(
+        .{ .Highlight = .{ .tone = .Keyword } },
+        markdown.Emphasis.new(),
+        base,
+        false,
+        th,
+    );
+    const expected = tui.Style.fromPen(th.ink(.{ .Code = .{ .tok = .Keyword } }));
+    try std.testing.expect(tui.Style.eql(kw, expected));
+
+    const bar = markdownStyleForToken(
+        .CodeBar,
+        markdown.Emphasis.new(),
+        base,
+        false,
+        th,
+    );
+    try std.testing.expect(tui.Style.eql(bar, tui.Style.fromPen(th.faint)));
+}
+
+test "ui start_turn request is not compact and carries session gauge" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    const req = s.startTurn("hi");
+    try std.testing.expect(!req.compact);
+    try std.testing.expect(req.messages.len == 1);
+    try std.testing.expectEqualStrings("user", req.messages[0].role);
+    try std.testing.expectEqualStrings("hi", req.messages[0].content);
+    const expected = context.estimateMessageTokens(req.messages);
+    try std.testing.expect(expected > 0);
+    try std.testing.expect(s.session.gauge.appended == expected);
+    try std.testing.expect(req.gauge.appended == expected);
+    try std.testing.expect(req.gauge.measured == s.session.gauge.measured);
+    try std.testing.expect(!context.Gauge.empty(req.gauge));
+}
+
+test "ui start_compact refuses empty history without locking" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    try std.testing.expect(s.entries.items.len == 0);
+    const req = s.startCompact();
+    try std.testing.expect(req == null);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.entries.items.len == 1);
+    try std.testing.expect(s.entries.items[0].kind == .System);
+    try std.testing.expect(containsIn(s.entries.items[0].text, "nothing to compact"));
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.session.history.items.len == 0);
+}
+
+test "ui start_compact requests compaction and keeps history and transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    _ = s.onMsg(.{ .Delta = .{ .text = "ok" } });
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "ok" },
+    };
+    _ = s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = null,
+        .gauge = context.Gauge{ .measured = 123, .appended = 0 },
+    } });
+    try std.testing.expect(s.turn_start == null);
+    const entries_before = s.entries.items.len;
+    try std.testing.expect(entries_before == 2);
+    const req = s.startCompact();
+    try std.testing.expect(req != null);
+    const r = req.?;
+    try std.testing.expect(r.compact);
+    try std.testing.expect(r.messages.len == 2);
+    try std.testing.expectEqualStrings("user", r.messages[0].role);
+    try std.testing.expectEqualStrings("hi", r.messages[0].content);
+    try std.testing.expectEqualStrings("assistant", r.messages[1].role);
+    try std.testing.expectEqualStrings("ok", r.messages[1].content);
+    try std.testing.expect(r.gauge.measured == 123 and r.gauge.appended == 0);
+    try std.testing.expect(s.busy and s.prompt.locked);
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.entries.items.len == entries_before);
+    try std.testing.expect(s.session.history.items.len == 2);
+    try std.testing.expect(s.entries.items[0].kind == .User);
+    try std.testing.expect(s.entries.items[1].kind == .Assistant);
+}
+
+test "ui compacted stores session state and leaves transcript intact" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    _ = s.onMsg(.{ .Delta = .{ .text = "ok" } });
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "ok" },
+    };
+    _ = s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = provider.Usage{ .input = 5, .output = 2, .cache_read = 0 },
+        .gauge = context.Gauge{ .measured = 50, .appended = 0 },
+    } });
+    _ = s.startCompact();
+    const entries_before = s.entries.items.len;
+    try std.testing.expect(s.busy and s.prompt.locked);
+    const compacted = [_]provider.Message{
+        .{ .role = "user", .content = context.SUMMARY_QUESTION },
+        .{ .role = "assistant", .content = "summary" },
+    };
+    try std.testing.expect(s.onMsg(.{ .Compacted = .{
+        .messages = compacted[0..],
+        .usage = provider.Usage{ .input = 7, .output = 3, .cache_read = 1 },
+        .gauge = context.Gauge{ .measured = 40, .appended = 0 },
+    } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 2);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, s.session.history.items[0].content);
+    try std.testing.expectEqualStrings("summary", s.session.history.items[1].content);
+    try std.testing.expect(s.session.usage.input == 12);
+    try std.testing.expect(s.session.usage.output == 5);
+    try std.testing.expect(s.session.usage.cache_read == 1);
+    try std.testing.expect(s.session.gauge.measured == 40 and s.session.gauge.appended == 0);
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.active_entry == null and s.active_thinking == null);
+    try std.testing.expect(s.entries.items.len == entries_before);
+    try std.testing.expect(s.entries.items[0].kind == .User and std.mem.eql(u8, s.entries.items[0].text, "hi"));
+    try std.testing.expect(s.entries.items[1].kind == .Assistant and std.mem.eql(u8, s.entries.items[1].text, "ok"));
+    var has_error = false;
+    for (s.entries.items) |e| {
+        if (e.kind == .Error) has_error = true;
+    }
+    try std.testing.expect(!has_error);
+}
+
+test "ui compact failed clears flags and keeps session unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("hi");
+    _ = s.onMsg(.{ .Delta = .{ .text = "ok" } });
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{ .role = "assistant", .content = "ok" },
+    };
+    _ = s.onMsg(.{ .Done = .{
+        .messages = messages[0..],
+        .usage = provider.Usage{ .input = 5, .output = 2, .cache_read = 0 },
+        .gauge = context.Gauge{ .measured = 50, .appended = 0 },
+    } });
+    _ = s.startCompact();
+    try std.testing.expect(s.busy and s.prompt.locked);
+    try std.testing.expect(s.onMsg(.{ .CompactFailed = .{ .message = "boom" } }) == .Redraw);
+    try std.testing.expect(!s.busy and !s.prompt.locked);
+    try std.testing.expect(s.session.history.items.len == 2);
+    try std.testing.expectEqualStrings("hi", s.session.history.items[0].content);
+    try std.testing.expectEqualStrings("ok", s.session.history.items[1].content);
+    try std.testing.expect(s.session.usage.input == 5);
+    try std.testing.expect(s.session.usage.output == 2);
+    try std.testing.expect(s.session.gauge.measured == 50 and s.session.gauge.appended == 0);
+    try std.testing.expect(s.turn_start == null);
+    try std.testing.expect(s.active_entry == null and s.active_thinking == null);
+    try std.testing.expect(s.entries.items.len == 3);
+    try std.testing.expect(s.entries.items[0].kind == .User and std.mem.eql(u8, s.entries.items[0].text, "hi"));
+    try std.testing.expect(s.entries.items[1].kind == .Assistant and std.mem.eql(u8, s.entries.items[1].text, "ok"));
+    try std.testing.expect(s.entries.items[2].kind == .Error);
+    try std.testing.expectEqualStrings("error: boom", s.entries.items[2].text);
+    try std.testing.expect(s.follow_tail);
+}
+
+test "ui notice pushes a system entry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    try std.testing.expect(s.onMsg(.{ .Notice = .{ .text = "agent stopped after 2 steps (max-steps limit)" } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 1);
+    try std.testing.expect(s.entries.items[0].kind == .System);
+    try std.testing.expectEqualStrings("agent stopped after 2 steps (max-steps limit)", s.entries.items[0].text);
+    try std.testing.expect(s.follow_tail);
+}
+
+test "ui compaction notices push system entries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    try std.testing.expect(s.onMsg(.{ .CompactionStarted = .{
+        .before_tokens = 1000,
+        .context_window = 8192,
+    } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 1);
+    try std.testing.expect(s.entries.items[0].kind == .System);
+    try std.testing.expectEqualStrings("compacting context: 1000 / 8192 tokens", s.entries.items[0].text);
+    try std.testing.expect(s.follow_tail);
+    try std.testing.expect(s.onMsg(.{ .CompactionDone = .{
+        .before_tokens = 1000,
+        .after_tokens = 250,
+        .context_window = 8192,
+        .summary = "summary text",
+    } }) == .Redraw);
+    try std.testing.expect(s.entries.items.len == 2);
+    try std.testing.expect(s.entries.items[1].kind == .System);
+    try std.testing.expectEqualStrings("compacted context: 1000 -> 250 tokens", s.entries.items[1].text);
+    try std.testing.expect(s.follow_tail);
+}

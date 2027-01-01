@@ -1,0 +1,197 @@
+//! Line-mode chat REPL. Ported from the Blood `haha.chat` module, with the
+//! stdin reader injected as a line-oriented `input_text` buffer and writes
+//! routed through `test_support.Output` instead of global stdio.
+
+const std = @import("std");
+const config = @import("config.zig");
+const http_client = @import("http_client.zig");
+const session = @import("session.zig");
+const test_support = @import("test_support.zig");
+
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: config.ResolvedConfig,
+    system_prompt: []const u8,
+    input_text: []const u8,
+    is_tty: bool,
+    output: test_support.Output,
+) !void {
+    var s = session.Session.init(allocator);
+    var lines = std.mem.splitScalar(u8, input_text, '\n');
+    while (true) {
+        if (is_tty) {
+            try output.writeOut("> ");
+        }
+        const line = lines.next() orelse break;
+        const text = std.mem.trim(u8, line, " \t\r\n");
+        if (text.len == 0) continue;
+        switch (session.classify(text)) {
+            .None => try s.submit(io, cfg, system_prompt, text, output),
+            .Compact => try s.compact(cfg, system_prompt, output),
+            else => |cmd| {
+                if (!try s.handleSlash(cmd, output)) break;
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ported one-for-one from Blood)
+// ---------------------------------------------------------------------------
+
+fn testConfig() config.ResolvedConfig {
+    return .{
+        .slug = "test",
+        .model_id = "test-model",
+        .model_spec = "test/test-model",
+        .protocol = "openai",
+        .base_url = "https://stub.test/v1",
+        .api_key = "sk-test",
+        .api_key_source = "env:TEST_API_KEY",
+        .headers = &.{},
+        .context_window = 131_072,
+        .max_steps = null,
+    };
+}
+
+fn requestBody(req: http_client.ClientRequest) []const u8 {
+    return req.body;
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+test "chat streams replies, clears history, and exits on /exit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    http_client.stubReset(4);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const system_prompt = "test system prompt";
+    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/clear\nsecond\n/exit\nignored\n", false, cap.output());
+    try std.testing.expectEqualStrings("Hi\nHi\n", cap.stdoutText());
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    const first = requestBody(sent[0]);
+    const second = requestBody(sent[1]);
+    try expectContains(first, "hello");
+    try expectContains(first, "\"role\":\"system\"");
+    try expectContains(first, system_prompt);
+    try expectContains(first, "\"tools\":[");
+    try expectContains(first, "\"name\":\"bash\"");
+    try std.testing.expect(std.mem.indexOf(u8, second, "hello") == null);
+    try expectContains(second, "second");
+    try expectContains(second, "\"tools\":[");
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubOpenBodyCount());
+}
+
+test "chat reports provider errors and keeps the REPL alive" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    http_client.stubReset(0);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    http_client.stubOnPost("/v1/chat/completions", 500, "server exploded");
+    const system_prompt = "test system prompt";
+    try run(a, std.testing.io, testConfig(), system_prompt, "bad\n/usage\n/exit\n", false, cap.output());
+    try std.testing.expectEqualStrings("input: 0, output: 0, cache read: 0, total: 0\n", cap.stdoutText());
+    try expectContains(cap.stderrText(), "error: provider returned HTTP 500: server exploded");
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+}
+
+test "chat tracks usage, /usage prints totals without a request, and /clear keeps them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    http_client.stubReset(5);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const system_prompt = "test system prompt";
+    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/usage\n/clear\n/usage\nsecond\n/usage\n/exit\n", false, cap.output());
+    const expected = "Hi\ninput: 60, output: 10, cache read: 40, total: 110\ninput: 60, output: 10, cache read: 40, total: 110\nHi\ninput: 120, output: 20, cache read: 80, total: 220\n";
+    try std.testing.expectEqualStrings(expected, cap.stdoutText());
+    try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubOpenBodyCount());
+}
+
+test "chat /compact with empty history reports and keeps the REPL alive" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    http_client.stubReset(0);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const system_prompt = "test system prompt";
+    try run(a, std.testing.io, testConfig(), system_prompt, "/compact\n/exit\n", false, cap.output());
+    const err = cap.stderrText();
+    try expectContains(err, "nothing to compact");
+    try std.testing.expect(std.mem.indexOf(u8, err, "error:") == null);
+    try std.testing.expectEqualStrings("", cap.stdoutText());
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
+}
+
+test "chat line-mode /compact summarizes history and updates /usage" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    http_client.stubReset(4);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const system_prompt = "test system prompt";
+    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/compact\n/usage\n/exit\n", false, cap.output());
+    try std.testing.expectEqualStrings("Hi\ninput: 120, output: 20, cache read: 80, total: 220\n", cap.stdoutText());
+    const err = cap.stderrText();
+    try expectContains(err, "compacting context:");
+    try expectContains(err, "compacted context:");
+    try std.testing.expect(std.mem.indexOf(u8, err, "error:") == null);
+    try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
+    const sent = http_client.stubRequests();
+    try std.testing.expect(std.mem.endsWith(u8, sent[0].url, "/v1/chat/completions"));
+    try std.testing.expect(std.mem.endsWith(u8, sent[1].url, "/v1/chat/completions"));
+    const first = requestBody(sent[0]);
+    const second = requestBody(sent[1]);
+    try expectContains(first, "\"tools\":[");
+    try expectContains(first, "hello");
+    try expectContains(second, "You summarize a conversation");
+    try expectContains(second, "Summarize the conversation so far");
+    try expectContains(second, "hello");
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"tools\"") == null);
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubOpenBodyCount());
+}

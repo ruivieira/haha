@@ -1,0 +1,1727 @@
+//! Agent turn loop: tool execution, compaction, overflow recovery, and step
+//! limits. Ported from the Blood `haha.agent` module.
+
+const std = @import("std");
+const config = @import("config.zig");
+const context = @import("context.zig");
+const http_client = @import("http_client.zig");
+const provider = @import("provider.zig");
+const tool = @import("tool.zig");
+
+pub const Event = union(enum) {
+    ThinkingDelta: struct { text: []const u8 },
+    Delta: struct { text: []const u8 },
+    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
+    ToolResult: struct {
+        id: []const u8,
+        name: []const u8,
+        text: []const u8,
+        output: []const u8,
+        annotation: []const u8,
+        is_error: bool,
+    },
+    AssistantStart,
+    CompactionStarted: struct { before_tokens: u64, context_window: u64 },
+    CompactionDone: struct {
+        before_tokens: u64,
+        after_tokens: u64,
+        context_window: u64,
+        summary: []const u8,
+    },
+};
+
+pub const Outcome = struct {
+    messages: []provider.Message,
+    usage: ?provider.Usage,
+    gauge: context.Gauge,
+    limit_reached: ?u64,
+};
+
+pub const Error = union(enum) {
+    Provider: provider.Error,
+    Cancelled,
+};
+
+pub fn Result(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        err: Error,
+    };
+}
+
+pub const EventCallback = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (ctx: ?*anyopaque, ev: Event) bool,
+};
+
+pub fn describe(allocator: std.mem.Allocator, err: Error) ![]u8 {
+    return switch (err) {
+        .Provider => |e| provider.describe(allocator, e),
+        .Cancelled => allocator.dupe(u8, "cancelled"),
+    };
+}
+
+pub fn limitNotice(allocator: std.mem.Allocator, limit: u64) ![]u8 {
+    return std.fmt.allocPrint(allocator, "agent stopped after {d} steps (max-steps limit)", .{limit});
+}
+
+fn oomError() Error {
+    return .{ .Provider = .{ .Request = .{ .message = "out of memory" } } };
+}
+
+const StepOutcome = enum { Done, Continue };
+
+fn wireMessages(
+    allocator: std.mem.Allocator,
+    history: []const provider.Message,
+    system_prompt: []const u8,
+) ![]provider.Message {
+    var wire: std.ArrayList(provider.Message) = .empty;
+    try wire.append(allocator, .{
+        .role = "system",
+        .content = try allocator.dupe(u8, system_prompt),
+    });
+    for (history) |message| {
+        try wire.append(allocator, try message.clone(allocator));
+    }
+    return wire.toOwnedSlice(allocator);
+}
+
+fn mergeUsage(total: ?provider.Usage, next: ?provider.Usage) ?provider.Usage {
+    const u = next orelse return total;
+    if (total) |acc| {
+        return .{
+            .input = acc.input + u.input,
+            .output = acc.output + u.output,
+            .cache_read = acc.cache_read + u.cache_read,
+        };
+    }
+    return u;
+}
+
+fn isStreamStopped(err: provider.Error) bool {
+    return switch (err) {
+        .Request => |r| std.mem.eql(u8, r.message, provider.STREAM_STOPPED_MESSAGE),
+        else => false,
+    };
+}
+
+fn toolsSize(allocator: std.mem.Allocator, tools: []const provider.ToolDef) !u64 {
+    var total: u64 = 0;
+    for (tools) |def| {
+        const encoded = try provider.encodeToolDef(allocator, def);
+        total += encoded.len;
+    }
+    return total;
+}
+
+fn compactionCut(history_len: usize, carry_len: u64) u64 {
+    const n: u64 = history_len;
+    if (carry_len > n) return 0;
+    return n - carry_len;
+}
+
+const Compacted = struct {
+    history: []provider.Message,
+    gauge: context.Gauge,
+    usage: ?provider.Usage,
+};
+
+fn compactPrefix(
+    allocator: std.mem.Allocator,
+    cfg: config.ResolvedConfig,
+    system_prompt: []const u8,
+    tools_bytes: u64,
+    history: []const provider.Message,
+    gauge: context.Gauge,
+    cut: u64,
+    append_continue: bool,
+    total_usage: ?provider.Usage,
+    on_event: EventCallback,
+) Result(Compacted) {
+    const before_tokens = context.Gauge.size(gauge);
+    if (!on_event.call(on_event.ctx, .{
+        .CompactionStarted = .{
+            .before_tokens = before_tokens,
+            .context_window = cfg.context_window,
+        },
+    })) return .{ .err = .Cancelled };
+
+    var prefix: std.ArrayList(provider.Message) = .empty;
+    const n: u64 = history.len;
+    const limit: u64 = if (cut < n) cut else n;
+    var i: u64 = 0;
+    while (i < limit) : (i += 1) {
+        prefix.append(allocator, history[@intCast(i)].clone(allocator) catch return .{ .err = oomError() }) catch
+            return .{ .err = oomError() };
+    }
+
+    const summary_res = context.summarize(allocator, cfg, prefix.items);
+    const summary = switch (summary_res) {
+        .ok => |s| s,
+        .err => |e| return .{ .err = .{ .Provider = e } },
+    };
+
+    const rebuilt = context.rebuild(allocator, history, cut, summary.text, append_continue) catch
+        return .{ .err = oomError() };
+    var next_gauge = gauge;
+    next_gauge.reset(rebuilt, system_prompt, tools_bytes);
+    const after_tokens = context.Gauge.size(next_gauge);
+    if (!on_event.call(on_event.ctx, .{
+        .CompactionDone = .{
+            .before_tokens = before_tokens,
+            .after_tokens = after_tokens,
+            .context_window = cfg.context_window,
+            .summary = allocator.dupe(u8, summary.text) catch return .{ .err = oomError() },
+        },
+    })) return .{ .err = .Cancelled };
+    return .{ .ok = .{
+        .history = rebuilt,
+        .gauge = next_gauge,
+        .usage = mergeUsage(total_usage, summary.usage),
+    } };
+}
+
+fn applyReply(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    history: *std.ArrayList(provider.Message),
+    reply: provider.Reply,
+    on_event: EventCallback,
+) Result(StepOutcome) {
+    if (reply.tool_calls.len == 0) {
+        const content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+        history.append(allocator, .{
+            .role = "assistant",
+            .content = content,
+        }) catch return .{ .err = oomError() };
+        return .{ .ok = .Done };
+    }
+
+    const calls = allocator.alloc(provider.ToolCall, reply.tool_calls.len) catch return .{ .err = oomError() };
+    for (reply.tool_calls, 0..) |call, idx| {
+        calls[idx] = call.clone(allocator) catch return .{ .err = oomError() };
+    }
+    const assistant_content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+    history.append(allocator, .{
+        .role = "assistant",
+        .content = assistant_content,
+        .tool_calls = calls,
+    }) catch return .{ .err = oomError() };
+
+    for (reply.tool_calls) |call| {
+        const info = tool.callInfo(allocator, call) catch return .{ .err = oomError() };
+        const call_event = Event{ .ToolCall = .{
+            .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
+            .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
+            .summary = allocator.dupe(u8, info.summary) catch return .{ .err = oomError() },
+        } };
+        if (!on_event.call(on_event.ctx, call_event)) return .{ .err = .Cancelled };
+
+        const outcome = tool.execute(allocator, io, call) catch return .{ .err = oomError() };
+        const result_event = Event{ .ToolResult = .{
+            .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
+            .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
+            .text = allocator.dupe(u8, outcome.text) catch return .{ .err = oomError() },
+            .output = allocator.dupe(u8, outcome.output) catch return .{ .err = oomError() },
+            .annotation = allocator.dupe(u8, outcome.annotation) catch return .{ .err = oomError() },
+            .is_error = outcome.is_error,
+        } };
+        if (!on_event.call(on_event.ctx, result_event)) return .{ .err = .Cancelled };
+
+        const tool_content = allocator.dupe(u8, outcome.text) catch return .{ .err = oomError() };
+        const tool_id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() };
+        history.append(allocator, .{
+            .role = "tool",
+            .content = tool_content,
+            .tool_call_id = tool_id,
+        }) catch return .{ .err = oomError() };
+    }
+    return .{ .ok = .Continue };
+}
+
+const StreamCtx = struct {
+    allocator: std.mem.Allocator,
+    on_event: EventCallback,
+    oom: bool = false,
+
+    fn call(raw: ?*anyopaque, kind: provider.StreamDelta, text: []const u8) bool {
+        const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
+        const copy = self.allocator.dupe(u8, text) catch {
+            self.oom = true;
+            return false;
+        };
+        const ev: Event = switch (kind) {
+            .Content => .{ .Delta = .{ .text = copy } },
+            .Reasoning => .{ .ThinkingDelta = .{ .text = copy } },
+        };
+        return self.on_event.call(self.on_event.ctx, ev);
+    }
+};
+
+pub fn runTurn(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: config.ResolvedConfig,
+    system_prompt: []const u8,
+    messages: []const provider.Message,
+    gauge: context.Gauge,
+    on_event: EventCallback,
+) Result(Outcome) {
+    var history: std.ArrayList(provider.Message) = .empty;
+    for (messages) |message| {
+        history.append(allocator, message.clone(allocator) catch return .{ .err = oomError() }) catch
+            return .{ .err = oomError() };
+    }
+    var local_gauge = gauge;
+    var total_usage: ?provider.Usage = null;
+    const tools = tool.definitions(allocator);
+    const tools_bytes = toolsSize(allocator, tools) catch return .{ .err = oomError() };
+    if (context.Gauge.empty(local_gauge)) {
+        local_gauge.reset(history.items, system_prompt, tools_bytes);
+    }
+    var carry_len: u64 = if (history.items.len > 0 and
+        std.mem.eql(u8, history.items[history.items.len - 1].role, "user")) 1 else 0;
+    var overflow_recoveries: u64 = 0;
+    var step: u64 = 0;
+    const max_steps = cfg.max_steps;
+
+    while (true) {
+        if (max_steps) |limit| {
+            if (step >= limit) {
+                const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                return .{ .ok = .{
+                    .messages = msgs,
+                    .usage = total_usage,
+                    .gauge = local_gauge,
+                    .limit_reached = limit,
+                } };
+            }
+        }
+        if (step > 0) {
+            if (!on_event.call(on_event.ctx, .AssistantStart)) return .{ .err = .Cancelled };
+        }
+        if (context.shouldCompact(local_gauge, cfg.context_window)) {
+            const cut = compactionCut(history.items.len, carry_len);
+            if (cut > 0 and context.hasProgress(cut)) {
+                const compacted_res = compactPrefix(
+                    allocator,
+                    cfg,
+                    system_prompt,
+                    tools_bytes,
+                    history.items,
+                    local_gauge,
+                    cut,
+                    cut == history.items.len,
+                    total_usage,
+                    on_event,
+                );
+                switch (compacted_res) {
+                    .err => |e| return .{ .err = e },
+                    .ok => |compacted| {
+                        history.clearRetainingCapacity();
+                        history.appendSlice(allocator, compacted.history) catch return .{ .err = oomError() };
+                        local_gauge = compacted.gauge;
+                        total_usage = compacted.usage;
+                    },
+                }
+            }
+        }
+
+        var reply_slot: ?provider.Reply = null;
+        while (reply_slot == null) {
+            const wire = wireMessages(allocator, history.items, system_prompt) catch return .{ .err = oomError() };
+            var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event };
+            const attempt = provider.streamChatWithToolsParts(
+                allocator,
+                cfg,
+                wire,
+                tools,
+                .{ .ctx = &stream_ctx, .call = StreamCtx.call },
+            );
+            switch (attempt) {
+                .ok => |reply| reply_slot = reply,
+                .err => |err| {
+                    if (stream_ctx.oom) return .{ .err = oomError() };
+                    if (isStreamStopped(err)) return .{ .err = .Cancelled };
+                    if (provider.isContextOverflow(err) and overflow_recoveries < 1) {
+                        const cut = compactionCut(history.items.len, carry_len);
+                        if (cut > 0 and context.hasProgress(cut)) {
+                            overflow_recoveries += 1;
+                            const compacted_res = compactPrefix(
+                                allocator,
+                                cfg,
+                                system_prompt,
+                                tools_bytes,
+                                history.items,
+                                local_gauge,
+                                cut,
+                                cut == history.items.len,
+                                total_usage,
+                                on_event,
+                            );
+                            switch (compacted_res) {
+                                .err => |e| return .{ .err = e },
+                                .ok => |compacted| {
+                                    history.clearRetainingCapacity();
+                                    history.appendSlice(allocator, compacted.history) catch
+                                        return .{ .err = oomError() };
+                                    local_gauge = compacted.gauge;
+                                    total_usage = compacted.usage;
+                                    continue;
+                                },
+                            }
+                        }
+                    }
+                    return .{ .err = .{ .Provider = err } };
+                },
+            }
+        }
+        const reply = reply_slot.?;
+        overflow_recoveries = 0;
+        total_usage = mergeUsage(total_usage, reply.usage);
+        if (reply.usage) |u| {
+            local_gauge.record(u.input + u.cache_read);
+        }
+        const before_len = history.items.len;
+        const outcome_res = applyReply(allocator, io, &history, reply, on_event);
+        const outcome = switch (outcome_res) {
+            .ok => |o| o,
+            .err => |e| return .{ .err = e },
+        };
+        local_gauge.append(history.items[before_len..]);
+        switch (outcome) {
+            .Done => {
+                const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                return .{ .ok = .{
+                    .messages = msgs,
+                    .usage = total_usage,
+                    .gauge = local_gauge,
+                    .limit_reached = null,
+                } };
+            },
+            .Continue => {
+                carry_len = 0;
+            },
+        }
+        step += 1;
+    }
+}
+
+pub fn compact(
+    allocator: std.mem.Allocator,
+    cfg: config.ResolvedConfig,
+    system_prompt: []const u8,
+    messages: []const provider.Message,
+    gauge: context.Gauge,
+    on_event: EventCallback,
+) Result(Outcome) {
+    if (messages.len == 0) {
+        const empty = allocator.alloc(provider.Message, 0) catch return .{ .err = oomError() };
+        return .{ .ok = .{
+            .messages = empty,
+            .usage = null,
+            .gauge = gauge,
+            .limit_reached = null,
+        } };
+    }
+    const tools = tool.definitions(allocator);
+    const tools_bytes = toolsSize(allocator, tools) catch return .{ .err = oomError() };
+    const cut: u64 = messages.len;
+    const compacted_res = compactPrefix(
+        allocator,
+        cfg,
+        system_prompt,
+        tools_bytes,
+        messages,
+        gauge,
+        cut,
+        false,
+        null,
+        on_event,
+    );
+    switch (compacted_res) {
+        .err => |e| return .{ .err = e },
+        .ok => |compacted| return .{ .ok = .{
+            .messages = compacted.history,
+            .usage = compacted.usage,
+            .gauge = compacted.gauge,
+            .limit_reached = null,
+        } },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ported one-for-one from Blood)
+// ---------------------------------------------------------------------------
+
+fn testConfig() config.ResolvedConfig {
+    return .{
+        .slug = "test",
+        .model_id = "test-model",
+        .model_spec = "test/test-model",
+        .protocol = "openai",
+        .base_url = "https://stub.test/v1",
+        .api_key = "sk-test",
+        .api_key_source = "env:TEST_API_KEY",
+        .headers = &.{},
+        .context_window = 131_072,
+        .max_steps = null,
+    };
+}
+
+fn requestBody(req: http_client.ClientRequest) []const u8 {
+    return req.body;
+}
+
+fn testCall(id: []const u8, name: []const u8, arguments: []const u8) provider.ToolCall {
+    return .{
+        .id = id,
+        .kind = "function",
+        .function = .{ .name = name, .arguments = arguments },
+    };
+}
+
+fn repeated(allocator: std.mem.Allocator, ch: []const u8, count: u64) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: u64 = 0;
+    while (i < count) : (i += 1) {
+        try out.appendSlice(allocator, ch);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+fn expectNotContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) == null);
+}
+
+fn expectOk(comptime T: type, res: Result(T)) !T {
+    return switch (res) {
+        .ok => |v| v,
+        .err => error.TestUnexpectedResult,
+    };
+}
+
+fn callbackFor(comptime Ctx: type, ctx: *Ctx) EventCallback {
+    const Impl = struct {
+        fn call(raw: ?*anyopaque, ev: Event) bool {
+            const self: *Ctx = @ptrCast(@alignCast(raw.?));
+            return self.onEvent(ev);
+        }
+    };
+    return .{ .ctx = ctx, .call = Impl.call };
+}
+
+const Recorder = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *Recorder, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *Recorder, ev: Event) bool {
+        switch (ev) {
+            .ThinkingDelta => |e| return self.push("thinking:{s}", .{e.text}),
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            .ToolCall => |e| {
+                if (std.mem.eql(u8, e.name, tool.BASH_TOOL_NAME) and
+                    !std.mem.startsWith(u8, e.summary, "{"))
+                {
+                    return self.push("call:$ {s}", .{e.summary});
+                }
+                return self.push("call:{s} {s}", .{ e.name, e.summary });
+            },
+            .ToolResult => |e| {
+                if (e.is_error) return self.push("error:{s}", .{e.text});
+                return self.push("result:{s}", .{e.text});
+            },
+            .AssistantStart => return self.push("start", .{}),
+            .CompactionStarted, .CompactionDone => return true,
+        }
+    }
+
+    fn callback(self: *Recorder) EventCallback {
+        return callbackFor(Recorder, self);
+    }
+};
+
+const IgnoreCtx = struct {
+    fn onEvent(_: *IgnoreCtx, _: Event) bool {
+        return true;
+    }
+    fn callback(self: *IgnoreCtx) EventCallback {
+        return callbackFor(IgnoreCtx, self);
+    }
+};
+
+const RejectCtx = struct {
+    fn onEvent(_: *RejectCtx, _: Event) bool {
+        return false;
+    }
+    fn callback(self: *RejectCtx) EventCallback {
+        return callbackFor(RejectCtx, self);
+    }
+};
+
+const CompactionOnlyCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *CompactionOnlyCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *CompactionOnlyCtx, ev: Event) bool {
+        switch (ev) {
+            .CompactionStarted => return self.push("started", .{}),
+            .CompactionDone => return self.push("done", .{}),
+            else => return true,
+        }
+    }
+
+    fn callback(self: *CompactionOnlyCtx) EventCallback {
+        return callbackFor(CompactionOnlyCtx, self);
+    }
+};
+
+const StructuredCtx = struct {
+    allocator: std.mem.Allocator,
+    call_id: []const u8 = "",
+    call_name: []const u8 = "",
+    call_summary: []const u8 = "",
+    result_id: []const u8 = "",
+    result_name: []const u8 = "",
+    result_text: []const u8 = "",
+    result_output: []const u8 = "",
+    result_annotation: []const u8 = "",
+    result_error: bool = true,
+
+    fn onEvent(self: *StructuredCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolCall => |e| {
+                self.call_id = self.allocator.dupe(u8, e.id) catch return false;
+                self.call_name = self.allocator.dupe(u8, e.name) catch return false;
+                self.call_summary = self.allocator.dupe(u8, e.summary) catch return false;
+            },
+            .ToolResult => |e| {
+                self.result_id = self.allocator.dupe(u8, e.id) catch return false;
+                self.result_name = self.allocator.dupe(u8, e.name) catch return false;
+                self.result_text = self.allocator.dupe(u8, e.text) catch return false;
+                self.result_output = self.allocator.dupe(u8, e.output) catch return false;
+                self.result_annotation = self.allocator.dupe(u8, e.annotation) catch return false;
+                self.result_error = e.is_error;
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn callback(self: *StructuredCtx) EventCallback {
+        return callbackFor(StructuredCtx, self);
+    }
+};
+
+const DetailedCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *DetailedCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *DetailedCtx, ev: Event) bool {
+        switch (ev) {
+            .ThinkingDelta => |e| return self.push("thinking:{s}", .{e.text}),
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            .ToolCall => |e| return self.push("call:{s}:{s}:{s}", .{ e.id, e.name, e.summary }),
+            .ToolResult => |e| return self.push("result:{s}:{s}:{s}:{s}:{s}:{}", .{
+                e.id, e.name, e.text, e.output, e.annotation, e.is_error,
+            }),
+            .AssistantStart => return self.push("start", .{}),
+            .CompactionStarted, .CompactionDone => return true,
+        }
+    }
+
+    fn callback(self: *DetailedCtx) EventCallback {
+        return callbackFor(DetailedCtx, self);
+    }
+};
+
+const RoundsCtx = struct {
+    rounds: u64 = 0,
+
+    fn onEvent(self: *RoundsCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolResult => {
+                self.rounds += 1;
+                if (self.rounds == 9) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost(
+                        "/v1/chat/completions",
+                        200,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n",
+                    );
+                }
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn callback(self: *RoundsCtx) EventCallback {
+        return callbackFor(RoundsCtx, self);
+    }
+};
+
+const SwitchCtx = struct {
+    switched: bool = false,
+
+    fn onEvent(self: *SwitchCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolResult => {
+                if (!self.switched) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost(
+                        "/v1/chat/completions",
+                        200,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n",
+                    );
+                    self.switched = true;
+                }
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn callback(self: *SwitchCtx) EventCallback {
+        return callbackFor(SwitchCtx, self);
+    }
+};
+
+const AutoCompactLongCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *AutoCompactLongCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *AutoCompactLongCtx, ev: Event) bool {
+        switch (ev) {
+            .CompactionStarted => |e| return self.push("started:{d}:{d}", .{
+                e.before_tokens, e.context_window,
+            }),
+            .CompactionDone => |e| {
+                if (!self.push("done:{d}:{d}:{d}:{s}", .{
+                    e.before_tokens, e.after_tokens, e.context_window, e.summary,
+                })) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost(
+                    "/v1/chat/completions",
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Final\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\ndata: [DONE]\n\n",
+                );
+                return true;
+            },
+            else => return true,
+        }
+    }
+
+    fn callback(self: *AutoCompactLongCtx) EventCallback {
+        return callbackFor(AutoCompactLongCtx, self);
+    }
+};
+
+const ToolRoundCompactCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *ToolRoundCompactCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *ToolRoundCompactCtx, ev: Event) bool {
+        switch (ev) {
+            .AssistantStart => return self.push("assistant_start", .{}),
+            .CompactionStarted => {
+                if (!self.push("started", .{})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost(
+                    "/v1/chat/completions",
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Summary\"}}]}\n\ndata: [DONE]\n\n",
+                );
+                return true;
+            },
+            .CompactionDone => |e| {
+                if (!self.push("done:{s}", .{e.summary})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost(
+                    "/v1/chat/completions",
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n",
+                );
+                return true;
+            },
+            else => return true,
+        }
+    }
+
+    fn callback(self: *ToolRoundCompactCtx) EventCallback {
+        return callbackFor(ToolRoundCompactCtx, self);
+    }
+};
+
+const OverflowCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+    summary_body: []const u8,
+    final_status: u16,
+    final_body: []const u8,
+
+    fn push(self: *OverflowCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *OverflowCtx, ev: Event) bool {
+        switch (ev) {
+            .CompactionStarted => {
+                if (!self.push("started", .{})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost("/v1/chat/completions", 200, self.summary_body);
+                return true;
+            },
+            .CompactionDone => |e| {
+                if (!self.push("done:{s}", .{e.summary})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost("/v1/chat/completions", self.final_status, self.final_body);
+                return true;
+            },
+            else => return true,
+        }
+    }
+
+    fn callback(self: *OverflowCtx) EventCallback {
+        return callbackFor(OverflowCtx, self);
+    }
+};
+
+const RejectCompactionCtx = struct {
+    fn onEvent(_: *RejectCompactionCtx, ev: Event) bool {
+        return switch (ev) {
+            .CompactionStarted => false,
+            else => true,
+        };
+    }
+    fn callback(self: *RejectCompactionCtx) EventCallback {
+        return callbackFor(RejectCompactionCtx, self);
+    }
+};
+
+const CompactCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *CompactCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *CompactCtx, ev: Event) bool {
+        switch (ev) {
+            .CompactionStarted => |e| return self.push("started:{d}:{d}", .{
+                e.before_tokens, e.context_window,
+            }),
+            .CompactionDone => |e| return self.push("done:{d}:{d}:{d}:{s}", .{
+                e.before_tokens, e.after_tokens, e.context_window, e.summary,
+            }),
+            else => return true,
+        }
+    }
+
+    fn callback(self: *CompactCtx) EventCallback {
+        return callbackFor(CompactCtx, self);
+    }
+};
+
+const CompactEmptyCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn onEvent(self: *CompactEmptyCtx, _: Event) bool {
+        const s = self.allocator.dupe(u8, "event") catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn callback(self: *CompactEmptyCtx) EventCallback {
+        return callbackFor(CompactEmptyCtx, self);
+    }
+};
+
+test "agent apply_reply final answer appends assistant message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var rec = Recorder{ .allocator = arena };
+    const reply = provider.Reply{ .text = "Hello", .usage = null, .tool_calls = &.{} };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    try std.testing.expectEqual(StepOutcome.Done, outcome);
+    try std.testing.expectEqual(@as(usize, 0), rec.events.items.len);
+    try std.testing.expectEqual(@as(usize, 2), history.items.len);
+    try std.testing.expectEqualStrings("assistant", history.items[1].role);
+    try std.testing.expectEqualStrings("Hello", history.items[1].content);
+    try std.testing.expectEqual(@as(usize, 0), history.items[1].tool_calls.len);
+    try std.testing.expect(history.items[1].tool_call_id == null);
+}
+
+test "agent apply_reply executes tool calls and feeds results back" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var rec = Recorder{ .allocator = arena };
+    const calls = [_]provider.ToolCall{testCall("call_1", "bash", "{\"command\":\"printf out\"}")};
+    const reply = provider.Reply{ .text = "checking", .usage = null, .tool_calls = &calls };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqual(@as(usize, 2), rec.events.items.len);
+    try std.testing.expectEqualStrings("call:$ printf out", rec.events.items[0]);
+    try std.testing.expectEqualStrings("result:out\nExit code: 0", rec.events.items[1]);
+    try std.testing.expectEqual(@as(usize, 3), history.items.len);
+    try std.testing.expectEqualStrings("assistant", history.items[1].role);
+    try std.testing.expectEqualStrings("checking", history.items[1].content);
+    try std.testing.expectEqual(@as(usize, 1), history.items[1].tool_calls.len);
+    try std.testing.expectEqualStrings("call_1", history.items[1].tool_calls[0].id);
+    try std.testing.expectEqualStrings("tool", history.items[2].role);
+    try std.testing.expectEqualStrings("out\nExit code: 0", history.items[2].content);
+    const id = history.items[2].tool_call_id orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("call_1", id);
+}
+
+test "agent apply_reply turns malformed and unknown calls into error tool results" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var rec = Recorder{ .allocator = arena };
+    const calls = [_]provider.ToolCall{
+        testCall("call_1", "bash", "{broken"),
+        testCall("call_2", "read", "{}"),
+    };
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqual(@as(usize, 4), rec.events.items.len);
+    try std.testing.expectEqualStrings("call:bash {broken", rec.events.items[0]);
+    try std.testing.expect(std.mem.startsWith(u8, rec.events.items[1], "error:invalid arguments for bash"));
+    try std.testing.expectEqualStrings("call:read {}", rec.events.items[2]);
+    try std.testing.expect(std.mem.startsWith(u8, rec.events.items[3], "error:unknown tool 'read'"));
+    try std.testing.expectEqual(@as(usize, 4), history.items.len);
+    try std.testing.expectEqualStrings("tool", history.items[2].role);
+    try expectContains(history.items[2].content, "invalid arguments for bash");
+    try std.testing.expectEqualStrings("call_1", history.items[2].tool_call_id.?);
+    try std.testing.expectEqualStrings("tool", history.items[3].role);
+    try expectContains(history.items[3].content, "unknown tool 'read'");
+    try std.testing.expectEqualStrings("call_2", history.items[3].tool_call_id.?);
+}
+
+test "agent run_turn completes after more than eight tool rounds without a default limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const tool_body =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf out\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n";
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var ctx = RoundsCtx{};
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(u64, 9), ctx.rounds);
+    try std.testing.expectEqual(@as(usize, 10), http_client.stubRequestCount());
+    try std.testing.expect(outcome.limit_reached == null);
+    try std.testing.expectEqual(@as(usize, 20), outcome.messages.len);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[19].role);
+    try std.testing.expectEqualStrings("Done", outcome.messages[19].content);
+}
+
+test "agent run_turn stops cleanly at an explicit step limit and keeps history" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const tool_body =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf out\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n";
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 2;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var ctx = IgnoreCtx{};
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
+    const limit = outcome.limit_reached orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 2), limit);
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings("tool", outcome.messages[4].role);
+    try expectContains(outcome.messages[4].content, "out");
+}
+
+test "agent merge_usage aggregates optional usage" {
+    const usage_one = provider.Usage{ .input = 1, .output = 2, .cache_read = 3 };
+    const usage_two = provider.Usage{ .input = 10, .output = 20, .cache_read = 30 };
+    const first = mergeUsage(null, usage_one).?;
+    try std.testing.expect(first.input == 1 and first.output == 2 and first.cache_read == 3);
+    const second = mergeUsage(first, usage_two).?;
+    try std.testing.expect(second.input == 11 and second.output == 22 and second.cache_read == 33);
+    const unchanged = mergeUsage(second, null).?;
+    try std.testing.expect(unchanged.input == 11 and unchanged.output == 22 and unchanged.cache_read == 33);
+}
+
+test "agent run_turn sends system prompt and tools and returns final usage" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var rec = Recorder{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        rec.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 2), outcome.messages.len);
+    try std.testing.expectEqualStrings("Hi", outcome.messages[1].content);
+    const usage = outcome.usage orelse return error.TestUnexpectedResult;
+    try std.testing.expect(usage.input == 60 and usage.output == 10 and usage.cache_read == 40);
+    try std.testing.expectEqual(@as(usize, 1), rec.events.items.len);
+    try std.testing.expectEqualStrings("delta:Hi", rec.events.items[0]);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 1), sent.len);
+    const sent_body = requestBody(sent[0]);
+    try expectContains(sent_body, "\"tools\":[");
+    try expectContains(sent_body, "\"name\":\"bash\"");
+    try expectContains(sent_body, "\"role\":\"system\"");
+    try expectContains(sent_body, system_prompt);
+}
+
+test "agent run_turn maps cancelled callback to Error.Cancelled" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = RejectCtx{};
+    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| err == .Cancelled,
+    };
+    try std.testing.expect(caught);
+}
+
+test "agent apply_reply emits structured tool call and result fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "hi" });
+    var ctx = StructuredCtx{ .allocator = arena };
+    const calls = [_]provider.ToolCall{testCall("call_1", "bash", "{\"command\":\"printf out\"}")};
+    const reply = provider.Reply{ .text = "checking", .usage = null, .tool_calls = &calls };
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, ctx.callback()));
+    try std.testing.expectEqual(StepOutcome.Continue, outcome);
+    try std.testing.expectEqualStrings("call_1", ctx.call_id);
+    try std.testing.expectEqualStrings("bash", ctx.call_name);
+    try std.testing.expectEqualStrings("printf out", ctx.call_summary);
+    try std.testing.expectEqualStrings("call_1", ctx.result_id);
+    try std.testing.expectEqualStrings("bash", ctx.result_name);
+    try std.testing.expectEqualStrings("out\nExit code: 0", ctx.result_text);
+    try std.testing.expectEqualStrings("out", ctx.result_output);
+    try std.testing.expectEqualStrings("Exit code: 0", ctx.result_annotation);
+    try std.testing.expect(!ctx.result_error);
+}
+
+test "agent run_turn emits ThinkingDelta before Delta and keeps reasoning out of history" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"reasoning_content":"let me think"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = DetailedCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 2), ctx.events.items.len);
+    try std.testing.expectEqualStrings("thinking:let me think", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("delta:Hi", ctx.events.items[1]);
+    try std.testing.expectEqual(@as(usize, 2), outcome.messages.len);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[1].role);
+    try std.testing.expectEqualStrings("Hi", outcome.messages[1].content);
+    try expectNotContains(outcome.messages[1].content, "let me think");
+}
+
+test "agent wire_messages prepends supplied system prompt before history" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const history = [_]provider.Message{
+        .{ .role = "user", .content = "first" },
+        .{ .role = "assistant", .content = "second" },
+    };
+    const wire = try wireMessages(arena, &history, "fixture system prompt");
+    try std.testing.expectEqual(@as(usize, 3), wire.len);
+    try std.testing.expectEqualStrings("system", wire[0].role);
+    try std.testing.expectEqualStrings("fixture system prompt", wire[0].content);
+    try std.testing.expectEqualStrings("user", wire[1].role);
+    try std.testing.expectEqualStrings("first", wire[1].content);
+    try std.testing.expectEqualStrings("assistant", wire[2].role);
+    try std.testing.expectEqualStrings("second", wire[2].content);
+}
+
+test "agent run_turn sends the same supplied system prompt across tool loop requests" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"content":"checking"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const cfg = testConfig();
+    const system_prompt = "fixture system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var ctx = SwitchCtx{};
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expect(ctx.switched);
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings("Done", outcome.messages[3].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    const first_body = requestBody(sent[0]);
+    const second_body = requestBody(sent[1]);
+    try expectContains(first_body, "\"role\":\"system\"");
+    try expectContains(first_body, system_prompt);
+    try expectContains(second_body, "\"role\":\"system\"");
+    try expectContains(second_body, system_prompt);
+}
+
+test "agent run_turn below threshold records measured tokens and appends reply" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = CompactionOnlyCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(u64, 100), outcome.gauge.measured);
+    const reply_message = [_]provider.Message{.{ .role = "assistant", .content = "Hi" }};
+    try std.testing.expectEqual(context.estimateMessageTokens(&reply_message), outcome.gauge.appended);
+    try std.testing.expectEqual(@as(u64, 100) + outcome.gauge.appended, context.Gauge.size(outcome.gauge));
+}
+
+test "agent run_turn auto-compacts long prior history before the first request" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, summary_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const long_reply = try repeated(arena, "a", 9000);
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "old question" },
+        .{ .role = "assistant", .content = long_reply },
+        .{ .role = "user", .content = "current question" },
+    };
+    var ctx = AutoCompactLongCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 2), ctx.events.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[0], "started:"));
+    try std.testing.expect(std.mem.endsWith(u8, ctx.events.items[0], ":4096"));
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[1], "done:"));
+    try std.testing.expect(std.mem.endsWith(u8, ctx.events.items[1], ":4096:Summary"));
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings("user", outcome.messages[0].role);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[1].role);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("user", outcome.messages[2].role);
+    try std.testing.expectEqualStrings("current question", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[3].role);
+    try std.testing.expectEqualStrings("Final", outcome.messages[3].content);
+    const usage = outcome.usage orelse return error.TestUnexpectedResult;
+    try std.testing.expect(usage.input == 125 and usage.output == 15 and usage.cache_read == 25);
+    try std.testing.expectEqual(@as(u64, 50), outcome.gauge.measured);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    const summary_sent = requestBody(sent[0]);
+    try expectContains(summary_sent, context.SUMMARY_SYSTEM);
+    try expectContains(summary_sent, context.SUMMARY_PROMPT);
+    try expectContains(summary_sent, "old question");
+    try expectContains(summary_sent, long_reply);
+    try expectNotContains(summary_sent, "\"tools\"");
+    const final_sent = requestBody(sent[1]);
+    try expectContains(final_sent, "\"tools\":[");
+    try expectContains(final_sent, "Summary");
+    try expectContains(final_sent, "current question");
+    try expectNotContains(final_sent, "old question");
+}
+
+test "agent run_turn auto-compacts after a tool round and appends a continue prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"content":"checking"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var ctx = ToolRoundCompactCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 3), ctx.events.items.len);
+    try std.testing.expectEqualStrings("assistant_start", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("started", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("done:Summary", ctx.events.items[2]);
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings("user", outcome.messages[0].role);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[1].role);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("user", outcome.messages[2].role);
+    try std.testing.expectEqualStrings(context.CONTINUE_PROMPT, outcome.messages[2].content);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[3].role);
+    try std.testing.expectEqualStrings("Done", outcome.messages[3].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, context.SUMMARY_SYSTEM);
+    try expectContains(summary_sent, context.SUMMARY_PROMPT);
+    try expectContains(summary_sent, "run");
+    try expectContains(summary_sent, "printf out");
+    try expectNotContains(summary_sent, "\"tools\"");
+    const final_sent = requestBody(sent[2]);
+    try expectContains(final_sent, "\"tools\":[");
+    try expectContains(final_sent, context.SUMMARY_QUESTION);
+    try expectContains(final_sent, "Summary");
+    try expectContains(final_sent, context.CONTINUE_PROMPT);
+}
+
+test "agent run_turn recovers once from a context overflow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 400, overflow_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "old" },
+        .{ .role = "assistant", .content = "answer" },
+        .{ .role = "user", .content = "current" },
+    };
+    var ctx = OverflowCtx{
+        .allocator = arena,
+        .summary_body = summary_body,
+        .final_status = 200,
+        .final_body = final_body,
+    };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 2), ctx.events.items.len);
+    try std.testing.expectEqualStrings("started", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("done:Summary", ctx.events.items[1]);
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("current", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[3].content);
+    const usage = outcome.usage orelse return error.TestUnexpectedResult;
+    try std.testing.expect(usage.input == 80 and usage.output == 10 and usage.cache_read == 20);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    try expectContains(requestBody(sent[0]), "old");
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, context.SUMMARY_SYSTEM);
+    try expectContains(summary_sent, context.SUMMARY_PROMPT);
+    try expectNotContains(summary_sent, "\"tools\"");
+    const retried_sent = requestBody(sent[2]);
+    try expectContains(retried_sent, "\"tools\":[");
+    try expectContains(retried_sent, "Summary");
+    try expectContains(retried_sent, "current");
+}
+
+test "agent run_turn surfaces a second context overflow as Error.Provider" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 400, overflow_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "old" },
+        .{ .role = "assistant", .content = "answer" },
+        .{ .role = "user", .content = "current" },
+    };
+    var ctx = OverflowCtx{
+        .allocator = arena,
+        .summary_body = summary_body,
+        .final_status = 400,
+        .final_body = overflow_body,
+    };
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    );
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => |pe| switch (pe) {
+                .Status => |s| s.status == 400,
+                else => false,
+            },
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 2), ctx.events.items.len);
+    try std.testing.expectEqualStrings("started", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("done:Summary", ctx.events.items[1]);
+    try std.testing.expectEqual(@as(usize, 3), http_client.stubRequestCount());
+}
+
+test "agent run_turn skips compaction when cut is zero at threshold" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const long_prompt = try repeated(arena, "x", 9000);
+    const messages = [_]provider.Message{.{ .role = "user", .content = long_prompt }};
+    var ctx = CompactionOnlyCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 2), outcome.messages.len);
+    try std.testing.expectEqualStrings(long_prompt, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[1].content);
+}
+
+test "agent run_turn fails overflow without recovery when cut is zero" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
+    http_client.stubOnPost("/v1/chat/completions", 400, overflow_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = CompactionOnlyCtx{ .allocator = arena };
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    );
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => |pe| switch (pe) {
+                .Status => |s| s.status == 400,
+                else => false,
+            },
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+}
+
+test "agent run_turn summary failure leaves supplied history and gauge unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"   "}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "old" },
+        .{ .role = "assistant", .content = "answer" },
+        .{ .role = "user", .content = "current" },
+    };
+    const gauge = context.Gauge{ .measured = 3000, .appended = 5 };
+    var ctx = CompactionOnlyCtx{ .allocator = arena };
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        gauge,
+        ctx.callback(),
+    );
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => |pe| pe == .NoContent,
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 1), ctx.events.items.len);
+    try std.testing.expectEqualStrings("started", ctx.events.items[0]);
+    try std.testing.expectEqual(@as(usize, 3), messages.len);
+    try std.testing.expectEqualStrings("old", messages[0].content);
+    try std.testing.expectEqualStrings("answer", messages[1].content);
+    try std.testing.expectEqualStrings("current", messages[2].content);
+    try std.testing.expect(gauge.measured == 3000 and gauge.appended == 5);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+}
+
+test "agent run_turn cancels when compaction callback rejects started" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "old" },
+        .{ .role = "assistant", .content = "answer" },
+        .{ .role = "user", .content = "current" },
+    };
+    const gauge = context.Gauge{ .measured = 3000, .appended = 5 };
+    var ctx = RejectCompactionCtx{};
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        gauge,
+        ctx.callback(),
+    );
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| err == .Cancelled,
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
+}
+
+test "agent compact summarizes whole history and resets gauge without continue prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Sum"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"mary"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "first topic" },
+        .{ .role = "assistant", .content = "did work" },
+    };
+    const gauge = context.Gauge{ .measured = 123, .appended = 45 };
+    var ctx = CompactCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, compact(arena, cfg, system_prompt, &messages, gauge, ctx.callback()));
+    try std.testing.expectEqual(@as(usize, 2), outcome.messages.len);
+    try std.testing.expectEqualStrings("user", outcome.messages[0].role);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("assistant", outcome.messages[1].role);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try expectNotContains(outcome.messages[1].content, context.CONTINUE_PROMPT);
+    const usage = outcome.usage orelse return error.TestUnexpectedResult;
+    try std.testing.expect(usage.input == 80 and usage.output == 10 and usage.cache_read == 20);
+    const tools = tool.definitions(arena);
+    const tools_bytes = try toolsSize(arena, tools);
+    const expected_appended = context.estimatePromptTokens(outcome.messages, system_prompt, tools_bytes);
+    try std.testing.expectEqual(@as(u64, 0), outcome.gauge.measured);
+    try std.testing.expectEqual(expected_appended, outcome.gauge.appended);
+    try std.testing.expectEqual(expected_appended, context.Gauge.size(outcome.gauge));
+    try std.testing.expectEqual(@as(usize, 2), ctx.events.items.len);
+    try std.testing.expectEqualStrings("started:168:131072", ctx.events.items[0]);
+    const expected_done = try std.fmt.allocPrint(
+        arena,
+        "done:168:{d}:131072:Summary",
+        .{expected_appended},
+    );
+    try std.testing.expectEqualStrings(expected_done, ctx.events.items[1]);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+    const sent_body = requestBody(http_client.stubRequests()[0]);
+    try expectContains(sent_body, context.SUMMARY_SYSTEM);
+    try expectContains(sent_body, context.SUMMARY_PROMPT);
+    try expectContains(sent_body, "first topic");
+    try expectContains(sent_body, "did work");
+    try expectNotContains(sent_body, "\"tools\"");
+}
+
+test "agent compact empty messages returns unchanged with no request or events" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(0);
+
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{};
+    const gauge = context.Gauge{ .measured = 7, .appended = 3 };
+    var ctx = CompactEmptyCtx{ .allocator = arena };
+    const outcome = try expectOk(Outcome, compact(arena, cfg, system_prompt, &messages, gauge, ctx.callback()));
+    try std.testing.expectEqual(@as(usize, 0), outcome.messages.len);
+    try std.testing.expect(outcome.usage == null);
+    try std.testing.expect(outcome.gauge.measured == 7 and outcome.gauge.appended == 3);
+    try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
+}

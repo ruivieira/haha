@@ -1,0 +1,386 @@
+const std = @import("std");
+
+/// Minimal output abstraction so tests can capture stdout/stderr.
+pub const Output = struct {
+    ctx: ?*anyopaque = null,
+    write_out_fn: *const fn (ctx: ?*anyopaque, data: []const u8) anyerror!void = noop,
+    write_err_fn: *const fn (ctx: ?*anyopaque, data: []const u8) anyerror!void = noop,
+
+    fn noop(_: ?*anyopaque, _: []const u8) anyerror!void {}
+
+    pub fn writeOut(self: Output, data: []const u8) !void {
+        try self.write_out_fn(self.ctx, data);
+    }
+
+    pub fn writeErr(self: Output, data: []const u8) !void {
+        try self.write_err_fn(self.ctx, data);
+    }
+
+    pub fn printlnOut(self: Output, data: []const u8) !void {
+        try self.writeOut(data);
+        try self.writeOut("\n");
+    }
+
+    pub fn printlnErr(self: Output, data: []const u8) !void {
+        try self.writeErr(data);
+        try self.writeErr("\n");
+    }
+
+    pub fn printOutAlloc(self: Output, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+        const text = try std.fmt.allocPrint(allocator, fmt, args);
+        defer allocator.free(text);
+        try self.writeOut(text);
+    }
+
+    pub fn printErrAlloc(self: Output, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+        const text = try std.fmt.allocPrint(allocator, fmt, args);
+        defer allocator.free(text);
+        try self.writeErr(text);
+    }
+
+    pub fn printlnOutAlloc(self: Output, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+        try self.printOutAlloc(allocator, fmt ++ "\n", args);
+    }
+
+    pub fn printlnErrAlloc(self: Output, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+        try self.printErrAlloc(allocator, fmt ++ "\n", args);
+    }
+};
+
+pub const Capture = struct {
+    allocator: std.mem.Allocator,
+    out: std.ArrayList(u8) = .empty,
+    err: std.ArrayList(u8) = .empty,
+    is_tty: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) Capture {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Capture) void {
+        self.out.deinit(self.allocator);
+        self.err.deinit(self.allocator);
+    }
+
+    pub fn reset(self: *Capture) void {
+        self.out.clearRetainingCapacity();
+        self.err.clearRetainingCapacity();
+    }
+
+    pub fn output(self: *Capture) Output {
+        return .{
+            .ctx = self,
+            .write_out_fn = writeOutFn,
+            .write_err_fn = writeErrFn,
+        };
+    }
+
+    fn writeOutFn(ctx: ?*anyopaque, data: []const u8) anyerror!void {
+        const self: *Capture = @ptrCast(@alignCast(ctx.?));
+        try self.out.appendSlice(self.allocator, data);
+    }
+
+    fn writeErrFn(ctx: ?*anyopaque, data: []const u8) anyerror!void {
+        const self: *Capture = @ptrCast(@alignCast(ctx.?));
+        try self.err.appendSlice(self.allocator, data);
+    }
+
+    pub fn stdoutText(self: *const Capture) []const u8 {
+        return self.out.items;
+    }
+
+    pub fn stderrText(self: *const Capture) []const u8 {
+        return self.err.items;
+    }
+};
+
+pub const ReadResult = union(enum) {
+    ok: []u8,
+    missing,
+    unreadable,
+    invalid_utf8: usize,
+};
+
+pub const Fs = struct {
+    ctx: ?*anyopaque = null,
+    exists_fn: *const fn (ctx: ?*anyopaque, path: []const u8) bool,
+    read_text_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ReadResult,
+
+    pub fn exists(self: Fs, path: []const u8) bool {
+        return self.exists_fn(self.ctx, path);
+    }
+
+    pub fn readText(self: Fs, allocator: std.mem.Allocator, path: []const u8) ReadResult {
+        return self.read_text_fn(self.ctx, allocator, path);
+    }
+};
+
+pub const HostFs = struct {
+    io: std.Io,
+
+    pub fn init(io: std.Io) HostFs {
+        return .{ .io = io };
+    }
+
+    pub fn fs(self: *HostFs) Fs {
+        return .{
+            .ctx = self,
+            .exists_fn = existsFn,
+            .read_text_fn = readTextFn,
+        };
+    }
+
+    fn existsFn(ctx: ?*anyopaque, path: []const u8) bool {
+        const self: *HostFs = @ptrCast(@alignCast(ctx.?));
+        std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
+        return true;
+    }
+
+    fn readTextFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ReadResult {
+        const self: *HostFs = @ptrCast(@alignCast(ctx.?));
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .missing,
+            else => return .unreadable,
+        };
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
+            const at = utf8ErrorOffset(bytes);
+            allocator.free(bytes);
+            return .{ .invalid_utf8 = at };
+        }
+        return .{ .ok = bytes };
+    }
+};
+
+pub fn utf8ErrorOffset(bytes: []const u8) usize {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return i;
+        if (i + n > bytes.len) return i;
+        _ = std.unicode.utf8Decode(bytes[i .. i + n]) catch return i;
+        i += n;
+    }
+    return bytes.len;
+}
+
+pub const MemFs = struct {
+    allocator: std.mem.Allocator,
+    files: std.StringHashMap([]u8),
+    dirs: std.StringHashMap(void),
+
+    pub fn init(allocator: std.mem.Allocator) MemFs {
+        return .{
+            .allocator = allocator,
+            .files = std.StringHashMap([]u8).init(allocator),
+            .dirs = std.StringHashMap(void).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *MemFs) void {
+        var it = self.files.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.files.deinit();
+        var dit = self.dirs.iterator();
+        while (dit.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.dirs.deinit();
+    }
+
+    pub fn fs(self: *MemFs) Fs {
+        return .{
+            .ctx = self,
+            .exists_fn = existsFn,
+            .read_text_fn = readTextFn,
+        };
+    }
+
+    fn normPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+        return std.fs.path.join(allocator, &.{path});
+    }
+
+    pub fn makeDirAll(self: *MemFs, path: []const u8) !void {
+        var current: []const u8 = if (path.len == 0) "/" else path;
+        while (current.len > 1 and current[current.len - 1] == '/') current = current[0 .. current.len - 1];
+        if (current.len == 0) current = "/";
+        // Add all ancestors too.
+        var buf: [4096]u8 = undefined;
+        var acc_len: usize = 0;
+        var i: usize = 0;
+        if (current.len > 0 and current[0] == '/') {
+            buf[acc_len] = '/';
+            acc_len += 1;
+            i = 1;
+        }
+        while (i <= current.len) : (i += 1) {
+            if (i == current.len or current[i] == '/') {
+                if (acc_len > 0 and !(acc_len == 1 and buf[0] == '/')) {
+                    const p = try self.allocator.dupe(u8, buf[0..acc_len]);
+                    const gop = try self.dirs.getOrPut(p);
+                    if (gop.found_existing) self.allocator.free(p);
+                }
+                if (i < current.len and acc_len < buf.len) {
+                    buf[acc_len] = '/';
+                    acc_len += 1;
+                }
+            } else if (acc_len < buf.len) {
+                buf[acc_len] = current[i];
+                acc_len += 1;
+            }
+        }
+    }
+
+    pub fn writeText(self: *MemFs, path: []const u8, text: []const u8) !void {
+        try self.write(path, text);
+    }
+
+    pub fn write(self: *MemFs, path: []const u8, bytes: []const u8) !void {
+        const p = try normPath(self.allocator, path);
+        const gop = try self.files.getOrPut(p);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+            self.allocator.free(p);
+        }
+        gop.value_ptr.* = try self.allocator.dupe(u8, bytes);
+    }
+
+    fn existsFn(ctx: ?*anyopaque, path: []const u8) bool {
+        const self: *MemFs = @ptrCast(@alignCast(ctx.?));
+        if (self.files.contains(path)) return true;
+        if (self.dirs.contains(path)) return true;
+        return false;
+    }
+
+    fn readTextFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ReadResult {
+        const self: *MemFs = @ptrCast(@alignCast(ctx.?));
+        if (self.dirs.contains(path)) return .unreadable;
+        if (self.files.get(path)) |bytes| {
+            if (!std.unicode.utf8ValidateSlice(bytes)) {
+                return .{ .invalid_utf8 = utf8ErrorOffset(bytes) };
+            }
+            return .{ .ok = allocator.dupe(u8, bytes) catch return .unreadable };
+        }
+        return .missing;
+    }
+};
+
+pub const Env = struct {
+    ctx: ?*anyopaque = null,
+    get_fn: *const fn (ctx: ?*anyopaque, key: []const u8) ?[]const u8,
+
+    pub fn get(self: Env, key: []const u8) ?[]const u8 {
+        return self.get_fn(self.ctx, key);
+    }
+};
+
+pub const EnvMap = struct {
+    allocator: std.mem.Allocator,
+    map: std.StringHashMap([]const u8),
+
+    pub fn init(allocator: std.mem.Allocator) EnvMap {
+        return .{ .allocator = allocator, .map = std.StringHashMap([]const u8).init(allocator) };
+    }
+
+    pub fn deinit(self: *EnvMap) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.map.deinit();
+    }
+
+    pub fn put(self: *EnvMap, key: []const u8, value: []const u8) !void {
+        const k = try self.allocator.dupe(u8, key);
+        const v = try self.allocator.dupe(u8, value);
+        const gop = try self.map.getOrPut(k);
+        if (gop.found_existing) {
+            self.allocator.free(k);
+            self.allocator.free(gop.value_ptr.*);
+        }
+        gop.value_ptr.* = v;
+    }
+
+    pub fn env(self: *const EnvMap) Env {
+        return .{ .ctx = @ptrCast(@constCast(self)), .get_fn = getFn };
+    }
+
+    fn getFn(ctx: ?*anyopaque, key: []const u8) ?[]const u8 {
+        const self: *EnvMap = @ptrCast(@alignCast(ctx.?));
+        return self.map.get(key);
+    }
+
+    pub fn fromPairs(allocator: std.mem.Allocator, pairs: []const [2][]const u8) !EnvMap {
+        var map = EnvMap.init(allocator);
+        errdefer map.deinit();
+        for (pairs) |p| try map.put(p[0], p[1]);
+        return map;
+    }
+};
+
+pub const HostEnv = struct {
+    environ_map: *std.process.Environ.Map,
+
+    pub fn env(self: *const HostEnv) Env {
+        return .{ .ctx = @ptrCast(@constCast(self)), .get_fn = getFn };
+    }
+
+    fn getFn(ctx: ?*anyopaque, key: []const u8) ?[]const u8 {
+        const self: *HostEnv = @ptrCast(@alignCast(ctx.?));
+        return self.environ_map.get(key);
+    }
+};
+
+pub const Clock = struct {
+    ctx: ?*anyopaque = null,
+    now_seconds_fn: *const fn (ctx: ?*anyopaque) i64,
+
+    pub fn nowSeconds(self: Clock) i64 {
+        return self.now_seconds_fn(self.ctx);
+    }
+};
+
+pub const FakeClock = struct {
+    seconds: i64 = 0,
+
+    pub fn init(seconds: i64) FakeClock {
+        return .{ .seconds = seconds };
+    }
+
+    pub fn clock(self: *FakeClock) Clock {
+        return .{ .ctx = self, .now_seconds_fn = nowFn };
+    }
+
+    pub fn advance(self: *FakeClock, ns: u64) void {
+        self.seconds += @intCast(ns / 1_000_000_000);
+    }
+
+    fn nowFn(ctx: ?*anyopaque) i64 {
+        const self: *FakeClock = @ptrCast(@alignCast(ctx.?));
+        return self.seconds;
+    }
+};
+
+pub const HostClock = struct {
+    io: std.Io,
+
+    pub fn init(io: std.Io) HostClock {
+        return .{ .io = io };
+    }
+
+    pub fn clock(self: *HostClock) Clock {
+        return .{ .ctx = self, .now_seconds_fn = nowFn };
+    }
+
+    fn nowFn(ctx: ?*anyopaque) i64 {
+        const self: *HostClock = @ptrCast(@alignCast(ctx.?));
+        const ts = std.Io.Clock.real.now(self.io);
+        return ts.toSeconds();
+    }
+};
+
+pub fn freeOptional(allocator: std.mem.Allocator, slice: ?[]const u8) void {
+    if (slice) |s| allocator.free(s);
+}
