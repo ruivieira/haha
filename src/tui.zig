@@ -83,6 +83,13 @@ pub const Style = struct {
     }
 };
 
+/// Returns `style` with only its background replaced, preserving foreground and attributes.
+pub fn withBackground(style: Style, background: Color) Style {
+    var out = style;
+    out.background = background;
+    return out;
+}
+
 pub const Tok = enum { Plain, Keyword, Type, Str, Comment, Literal };
 
 pub const Ink = union(enum) {
@@ -109,6 +116,7 @@ pub const Theme = struct {
     link: Pen = .{},
     border: Pen = .{},
     faint: Pen = .{},
+    block_bg: Color = .default,
 
     pub fn dark(depth: terminal.ColorDepth) Theme {
         const text_pen = mkPen(depth, .{ 0xde, 0xe2, 0xe7 }, 254, .default);
@@ -121,6 +129,11 @@ pub const Theme = struct {
         const ok_pen = mkPen(depth, .{ 0x7c, 0xcd, 0x8e }, 114, .{ .ansi = .{ .n = 2, .bold = true } });
         const danger_pen = mkPen(depth, .{ 0xfb, 0x98, 0x90 }, 210, .{ .ansi = .{ .n = 1, .bold = true } });
         const border_pen = Pen{ .foreground = faint_pen.foreground };
+        const block_bg: Color = switch (depth) {
+            .Truecolor => .{ .rgb = .{ .r = 0x1c, .g = 0x1f, .b = 0x26 } },
+            .Ansi256 => .{ .indexed = 235 },
+            .Ansi16, .None => .default,
+        };
         return .{
             .text = text_pen,
             .title = title_pen,
@@ -131,6 +144,7 @@ pub const Theme = struct {
             .link = link_pen,
             .border = border_pen,
             .faint = faint_pen,
+            .block_bg = block_bg,
         };
     }
 
@@ -228,6 +242,7 @@ pub const TextOptions = struct {
     dim: bool = false,
     width: Sizing = .fill,
     height: Sizing = .{ .fixed = 1 },
+    fill_background: ?Color = null,
 };
 
 pub const BorderStyle = enum { Rounded, Plain, None };
@@ -1492,6 +1507,13 @@ fn paintNode(frame: *Frame, idx: usize, screen: *Screen, clip: Clip) void {
                 if (used == 0) continue;
                 x += @intCast(@min(used, @as(u64, remaining)));
                 remaining -= @intCast(@min(used, @as(u64, remaining)));
+            }
+            if (n.text_opts.fill_background) |bg| {
+                const fill_style = Style{ .background = bg };
+                var col: u16 = 0;
+                while (col < remaining) : (col += 1) {
+                    _ = screen.putGlyph(x + @as(i32, @intCast(col)), n.y, " ", fill_style, 1, c);
+                }
             }
         },
         .spacer => {},

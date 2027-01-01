@@ -159,7 +159,10 @@ const HostState = struct {
     request: std.http.Client.Request = undefined,
     request_created: bool = false,
     reader: ?*std.Io.Reader = null,
-    transfer_buf: [64]u8 = undefined,
+    /// Buffer used by `std.http` to decode the response body framing (chunked
+    /// headers, ...). Kept large so streaming responses decode in useful
+    /// pieces instead of tiny fragments.
+    transfer_buf: [4 * 1024]u8 = undefined,
     read_buf: [16 * 1024]u8 = undefined,
     extra_headers: []const std.http.Header = &.{},
     extra_owned: bool = false,
@@ -288,24 +291,61 @@ fn openHost(allocator: std.mem.Allocator, req: *const ClientRequest) OpenResult 
     } };
 }
 
+/// Copies at most `out.len` bytes of the data that is *currently available*
+/// from `reader` into `out` and returns the copied slice.
+///
+/// Performs at most one underlying read and never waits for `out` to fill, so
+/// streaming responses (SSE) are delivered as soon as the transport has any
+/// bytes rather than only once the caller's buffer is full. An empty result
+/// means the stream ended (or the transport made no progress).
+fn readAvailable(reader: *std.Io.Reader, out: []u8) std.Io.Reader.Error![]const u8 {
+    std.debug.assert(out.len > 0);
+
+    // Already-decoded bytes buffered by the transport are returned as-is.
+    const buffered = reader.buffered();
+    if (buffered.len > 0) {
+        const n = @min(buffered.len, out.len);
+        @memcpy(out[0..n], buffered[0..n]);
+        reader.toss(n);
+        return out[0..n];
+    }
+
+    var dests: [1][]u8 = .{out};
+    const n = try reader.readVec(&dests);
+    if (n > 0) return out[0..n];
+
+    // Some readers buffer the data inside `reader` and report zero bytes.
+    const refilled = reader.buffered();
+    const m = @min(refilled.len, out.len);
+    @memcpy(out[0..m], refilled[0..m]);
+    reader.toss(m);
+    return out[0..m];
+}
+
 fn hostBodyRead(ctx: ?*anyopaque, max: usize) ReadResult {
     const state: *HostState = @ptrCast(@alignCast(ctx.?));
     if (state.done or state.closed) return .{ .chunk = .{ .data = "", .done = true } };
     const reader = state.reader orelse return .{ .chunk = .{ .data = "", .done = true } };
     if (max == 0) return .{ .chunk = .{ .data = "", .done = false } };
     const limit = @min(max, state.read_buf.len);
-    const n = reader.readSliceShort(state.read_buf[0..limit]) catch |err| {
-        state.done = true;
-        if (state.request.reader.body_err) |body_err| {
-            return .{ .err = hostFail(state.allocator, "failed to read response body: {s}", .{@errorName(body_err)}) };
-        }
-        return .{ .err = hostFail(state.allocator, "failed to read response body: {s}", .{@errorName(err)}) };
+    const chunk = readAvailable(reader, state.read_buf[0..limit]) catch |err| switch (err) {
+        error.EndOfStream => {
+            state.done = true;
+            return .{ .chunk = .{ .data = "", .done = true } };
+        },
+        error.ReadFailed => {
+            state.done = true;
+            if (state.request.reader.body_err) |body_err| {
+                return .{ .err = hostFail(state.allocator, "failed to read response body: {s}", .{@errorName(body_err)}) };
+            }
+            return .{ .err = hostFail(state.allocator, "failed to read response body: {s}", .{@errorName(err)}) };
+        },
     };
-    if (n == 0) {
+    if (chunk.len == 0) {
         state.done = true;
         return .{ .chunk = .{ .data = "", .done = true } };
     }
-    return .{ .chunk = .{ .data = state.read_buf[0..n], .done = false } };
+    return .{ .chunk = .{ .data = chunk, .done = false } };
 }
 
 fn hostBodyClose(ctx: ?*anyopaque) void {
@@ -666,6 +706,104 @@ pub const SseParser = struct {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Minimal `std.Io.Reader` whose first underlying read yields `data` and whose
+/// every later read fails (standing in for a transport that would block waiting
+/// for more bytes). Used to prove that the host body reader never issues a
+/// second underlying read to fill the caller's buffer.
+const FakeReader = struct {
+    iface: std.Io.Reader = undefined,
+    data: []const u8 = "",
+    /// When true, reads after the first return `error.ReadFailed`; otherwise
+    /// they return `error.EndOfStream`.
+    fail_after_first: bool = true,
+    reads: usize = 0,
+    buf: [32]u8 = undefined,
+
+    fn init(self: *FakeReader, data: []const u8, fail_after_first: bool) void {
+        self.data = data;
+        self.fail_after_first = fail_after_first;
+        self.reads = 0;
+        self.iface = .{
+            .vtable = &.{ .stream = stream, .discard = discard, .readVec = readVec },
+            .buffer = &self.buf,
+            .seek = 0,
+            .end = 0,
+        };
+    }
+
+    fn self_(io_r: *std.Io.Reader) *FakeReader {
+        return @alignCast(@fieldParentPtr("iface", io_r));
+    }
+
+    fn readVec(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self = self_(io_r);
+        self.reads += 1;
+        if (self.reads > 1) {
+            return if (self.fail_after_first) error.ReadFailed else error.EndOfStream;
+        }
+        const n = @min(self.data.len, data[0].len);
+        @memcpy(data[0][0..n], self.data[0..n]);
+        return n;
+    }
+
+    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        // Never exercised by the host body reader; report the stream as ended.
+        _ = io_r;
+        _ = w;
+        _ = limit;
+        return error.EndOfStream;
+    }
+
+    fn discard(io_r: *std.Io.Reader, limit: std.Io.Limit) std.Io.Reader.Error!usize {
+        _ = io_r;
+        _ = limit;
+        return error.ReadFailed;
+    }
+};
+
+test "host body read returns available bytes without filling the buffer" {
+    var fake: FakeReader = .{};
+    fake.init("data: hi\n\n", true);
+
+    const state = try std.testing.allocator.create(HostState);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{
+        .allocator = std.testing.allocator,
+        .reader = &fake.iface,
+    };
+
+    // `max == 0` never touches the transport.
+    const empty = hostBodyRead(@ptrCast(state), 0);
+    try std.testing.expectEqual(@as(usize, 0), fake.reads);
+    try std.testing.expectEqualStrings("", empty.chunk.data);
+    try std.testing.expect(!empty.chunk.done);
+
+    // A 16 KiB request must still return the few available bytes immediately,
+    // i.e. without a follow-up underlying read (the fake would fail it).
+    const first = hostBodyRead(@ptrCast(state), 16 * 1024);
+    try std.testing.expectEqual(@as(usize, 1), fake.reads);
+    try std.testing.expectEqualStrings("data: hi\n\n", first.chunk.data);
+    try std.testing.expect(!first.chunk.done);
+    try std.testing.expect(!state.done);
+}
+
+test "host body read maps end of stream to done" {
+    var fake: FakeReader = .{};
+    fake.init("", false);
+
+    const state = try std.testing.allocator.create(HostState);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{
+        .allocator = std.testing.allocator,
+        .reader = &fake.iface,
+    };
+
+    const chunk = hostBodyRead(@ptrCast(state), 16 * 1024);
+    try std.testing.expectEqualStrings("", chunk.chunk.data);
+    try std.testing.expect(chunk.chunk.done);
+    try std.testing.expect(state.done);
+}
 
 test "Headers is ordered, case-insensitive, and replaces duplicates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
