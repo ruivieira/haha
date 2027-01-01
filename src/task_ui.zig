@@ -503,7 +503,6 @@ pub fn drawTaskTab(state: *State, win: vaxis.Window, th: tui.Theme, task_id: []c
         tui.printRow(win, row, &.{.{ .text = header, .style = th.title }});
         row += 1;
         var lines: std.ArrayList(DrawLine) = .empty;
-        defer lines.deinit(state.allocator);
         var arena = std.heap.ArenaAllocator.init(state.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -620,4 +619,26 @@ test "task ui tool_skipped clears pending and marks the entry as an error" {
     try std.testing.expect(!entry.pending);
     try std.testing.expect(entry.status == .err);
     try std.testing.expectEqualStrings("Interrupted by a new message before this tool ran.", entry.annotation);
+}
+
+test "task ui draw task tab does not free arena-owned rows" {
+    const a = std.testing.allocator;
+    var state = State.init(a);
+    defer state.deinit();
+    state.onAgentEvent("t-draw", "look around", .tool_call, "c1", "bash", "ls -la", "", "", false);
+    state.onAgentEvent("t-draw", "look around", .tool_result, "c1", "bash", "out", "out", "Exit code: 0", false);
+    state.onAgentEvent("t-draw", "look around", .delta, "", "", "final answer", "", "", false);
+    const DrawCtx = struct {
+        state: *State,
+        task_id: []const u8,
+        fn draw(self: *@This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            _ = now;
+            drawTaskTab(self.state, win, th, self.task_id);
+        }
+    };
+    var app = tui.TestApp(u32).new(a, 48, 12);
+    defer app.deinit();
+    var ctx = DrawCtx{ .state = &state, .task_id = "t-draw" };
+    try app.drawWith(&ctx, DrawCtx.draw);
+    try std.testing.expect(app.row(0).len > 0);
 }
