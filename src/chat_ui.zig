@@ -1085,6 +1085,25 @@ fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
     return answer;
 }
 
+fn deliverUnread(ctx: *WorkerCtx, control: *agent.TurnControl) void {
+    const unread = control.takeUnread() catch return;
+    defer {
+        for (unread) |message| ctx.allocator.free(message);
+        if (unread.len > 0) ctx.allocator.free(unread);
+    }
+    for (unread) |message| {
+        ctx.pushClonedWake(.{ .BackgroundTaskResult = .{
+            .id = "",
+            .description = "",
+            .message = message,
+            .is_error = false,
+            .cancelled = false,
+            .user_stopped = false,
+            .deliver = true,
+        } });
+    }
+}
+
 fn workerMain(ctx: *WorkerCtx) void {
     while (true) {
         if (ctx.cancelled()) break;
@@ -1096,8 +1115,6 @@ fn workerMain(ctx: *WorkerCtx) void {
         const arena = arena_state.allocator();
         var control = agent.TurnControl.init(ctx.allocator, ctx.io);
         defer control.deinit();
-        if (ctx.turn_slot) |slot| slot.set(&control);
-        defer if (ctx.turn_slot) |slot| slot.set(null);
         const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk }, .control = &control };
         if (req.compact) {
             ctx.registry.setPlanPath(null);
@@ -1126,6 +1143,8 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
             }
         } else {
+            if (ctx.turn_slot) |slot| slot.set(&control);
+            defer if (ctx.turn_slot) |slot| slot.set(null);
             const active_system = if (req.plan_path) |p| blk: {
                 break :blk plan.withPrompt(arena, ctx.system_prompt, p) catch {
                     ctx.pushClonedWake(.{ .Failed = .{ .message = "out of memory" } });
@@ -1156,12 +1175,14 @@ fn workerMain(ctx: *WorkerCtx) void {
                         .usage = outcome.usage,
                         .gauge = outcome.gauge,
                     } });
+                    deliverUnread(ctx, &control);
                 },
                 .err => |err| {
                     if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .Failed = .{ .message = message } });
                     }
+                    if (!ctx.cancelled()) deliverUnread(ctx, &control);
                 },
             }
         }
@@ -2811,6 +2832,56 @@ test "chat ui worker injects plan prompt and clears plan path for compaction" {
     try expectContains(compact_sent[0].body, "You summarize a conversation");
     try std.testing.expect(std.mem.indexOf(u8, compact_sent[0].body, "# Plan Mode") == null);
     try std.testing.expect(registry.planPath() == null);
+    while (ui_queue.tryRecv()) |msg| {
+        var owned = msg;
+        owned.deinit(a);
+    }
+}
+
+test "chat ui compact request does not publish the turn slot" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    const CountingWaker = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    var wake_ctx: u8 = 0;
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = CountingWaker.wake };
+    var slot = ActiveTurnSlot.init(std.testing.io);
+    var sentinel = agent.TurnControl.init(a, std.testing.io);
+    defer sentinel.deinit();
+    slot.set(&sentinel);
+
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .permissions = &permission_channel,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+        .turn_slot = &slot,
+    };
+    try channel.send(.{
+        .messages = &.{},
+        .gauge = @import("context.zig").Gauge.new(),
+        .compact = true,
+    });
+    channel.close(std.testing.io);
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    worker.join();
+    try std.testing.expect(slot.control == &sentinel);
     while (ui_queue.tryRecv()) |msg| {
         var owned = msg;
         owned.deinit(a);

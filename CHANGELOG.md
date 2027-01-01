@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Registry` now shares a parent permission manager pointer instead of always initializing its own, with mutex-protected `allowAlways` and `describe` snapshots.
 - TUI quit (Esc/Ctrl+C) asks for a second press while sub-agent tasks are running, then stops them.
 
+### Fixed
+
+- Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
+
 
 ## [0.0.3] - 2027-01-01
 

@@ -771,7 +771,10 @@ pub const TaskManager = struct {
         defer self.mutex.unlock(self.io);
         const task = self.findLiveLocked(id_trim) orelse return replyErr(allocator, "unknown task '{s}'", .{id_trim});
         if (task.completed) return replyErr(allocator, "task '{s}' is not running", .{id_trim});
-        task.control.pushMessage(message, interrupt) catch return replyErr(allocator, "out of memory", .{});
+        task.control.pushMessage(message, interrupt) catch |err| switch (err) {
+            error.TurnClosed => return replyErr(allocator, "task '{s}' is finishing and no longer accepts messages", .{id_trim}),
+            else => return replyErr(allocator, "out of memory", .{}),
+        };
         return replyOk(allocator, &.{
             .{ .key = "ok", .value = .{ .bool = true } },
             .{ .key = "interrupted", .value = .{ .bool = interrupt } },
@@ -786,7 +789,10 @@ pub const TaskManager = struct {
         defer self.mutex.unlock(self.io);
         const task = self.findLiveLocked(id_trim) orelse return replyErr(allocator, "unknown task '{s}'", .{id_trim});
         if (task.completed) return replyErr(allocator, "task '{s}' is not running", .{id_trim});
-        task.control.pushMessage(message, interrupt) catch return replyErr(allocator, "out of memory", .{});
+        task.control.pushMessage(message, interrupt) catch |err| switch (err) {
+            error.TurnClosed => return replyErr(allocator, "task '{s}' is finishing and no longer accepts messages", .{id_trim}),
+            else => return replyErr(allocator, "out of memory", .{}),
+        };
         return replyOk(allocator, &.{
             .{ .key = "ok", .value = .{ .bool = true } },
             .{ .key = "interrupted", .value = .{ .bool = interrupt } },
@@ -1377,6 +1383,63 @@ fn fieldBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
         .bool => |b| b,
         else => null,
     };
+}
+
+test "task message on a finishing task returns a clear TurnClosed error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-closed", sink_state.sink());
+    defer manager.deinit();
+
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 0.2\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var reply = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"closed job","prompt":"run","background":true}
+    ));
+    defer reply.deinit();
+    const id = try a.dupe(u8, reply.value.object.get("task-id").?.string);
+
+    var closed = false;
+    var tries: usize = 0;
+    while (tries < 500 and !closed) : (tries += 1) {
+        manager.mutex.lockUncancelable(manager.io);
+        if (manager.findLiveLocked(id)) |task| {
+            if (!task.completed) {
+                task.control.close();
+                closed = true;
+            }
+        }
+        manager.mutex.unlock(manager.io);
+        if (!closed) std.Io.sleep(manager.io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(closed);
+    const err_text = try errReplyText(a, manager.sendMessage(a, id, "steer", false));
+    try expectContains(err_text, "no longer accepts messages");
+    _ = manager.handleStop(a, id);
 }
 
 test "tasks module compiles all declarations" {

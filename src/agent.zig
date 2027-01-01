@@ -69,6 +69,7 @@ pub const TurnControl = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     inbox: std.ArrayList([]u8) = .empty,
+    closed: bool = false,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -115,6 +116,11 @@ pub const TurnControl = struct {
     pub fn pushMessage(self: *TurnControl, text: []const u8, interrupt: bool) !void {
         const copy = try self.allocator.dupe(u8, text);
         self.mutex.lockUncancelable(self.io);
+        if (self.closed) {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return error.TurnClosed;
+        }
         self.inbox.append(self.allocator, copy) catch |err| {
             self.mutex.unlock(self.io);
             self.allocator.free(copy);
@@ -122,6 +128,38 @@ pub const TurnControl = struct {
         };
         self.mutex.unlock(self.io);
         if (interrupt) self.interrupt.store(true, .release);
+    }
+
+    /// Mark the turn as closed so later steering messages are rejected.
+    pub fn close(self: *TurnControl) void {
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.mutex.unlock(self.io);
+    }
+
+    /// If messages are pending, take them without closing so the turn can
+    /// continue; otherwise close the turn and return an empty slice.
+    pub fn closeOrDrain(self: *TurnControl) ![]const []u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len > 0) {
+            const messages = try self.inbox.toOwnedSlice(self.allocator);
+            self.inbox = .empty;
+            return messages;
+        }
+        self.closed = true;
+        return &.{};
+    }
+
+    /// Close the turn and return any unread steering messages still queued.
+    pub fn takeUnread(self: *TurnControl) ![]const []u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.closed = true;
+        if (self.inbox.items.len == 0) return &.{};
+        const messages = try self.inbox.toOwnedSlice(self.allocator);
+        self.inbox = .empty;
+        return messages;
     }
 
     pub fn hasMessages(self: *TurnControl) bool {
@@ -282,6 +320,51 @@ fn compactPrefix(
     } };
 }
 
+fn appendUserSteering(
+    allocator: std.mem.Allocator,
+    msg: []u8,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+) Result(void) {
+    const user_role = allocator.dupe(u8, "user") catch {
+        allocator.free(msg);
+        return .{ .err = oomError() };
+    };
+    history.append(allocator, .{ .role = user_role, .content = msg }) catch {
+        allocator.free(user_role);
+        allocator.free(msg);
+        return .{ .err = oomError() };
+    };
+    const added = [_]provider.Message{.{ .role = "user", .content = msg }};
+    gauge.append(&added);
+    return .{ .ok = {} };
+}
+
+fn injectDrained(
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    messages: []const []u8,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+) Result(void) {
+    var failed = false;
+    for (messages) |msg| {
+        defer control.allocator.free(msg);
+        if (failed) continue;
+        const copy = allocator.dupe(u8, msg) catch {
+            failed = true;
+            continue;
+        };
+        switch (appendUserSteering(allocator, copy, history, gauge)) {
+            .ok => {},
+            .err => failed = true,
+        }
+    }
+    control.allocator.free(messages);
+    if (failed) return .{ .err = oomError() };
+    return .{ .ok = {} };
+}
+
 fn drainControl(
     allocator: std.mem.Allocator,
     control: ?*TurnControl,
@@ -293,17 +376,10 @@ fn drainControl(
     _ = ctl.takeInterrupt();
     var changed = false;
     while (ctl.popMessage(allocator)) |msg| {
-        const user_role = allocator.dupe(u8, "user") catch {
-            allocator.free(msg);
-            return .{ .err = oomError() };
-        };
-        history.append(allocator, .{ .role = user_role, .content = msg }) catch {
-            allocator.free(user_role);
-            allocator.free(msg);
-            return .{ .err = oomError() };
-        };
-        const added = [_]provider.Message{.{ .role = "user", .content = msg }};
-        gauge.append(&added);
+        switch (appendUserSteering(allocator, msg, history, gauge)) {
+            .ok => {},
+            .err => |e| return .{ .err = e },
+        }
         changed = true;
     }
     return .{ .ok = changed };
@@ -593,6 +669,7 @@ pub fn runTurn(
     const previous_token = registry.cancel_token;
     if (on_event.control) |ctl| registry.setCancelToken(ctl.cancelToken());
     defer registry.setCancelToken(previous_token);
+    defer if (on_event.control) |ctl| ctl.close();
 
     outer: while (true) {
         switch (drainControl(allocator, on_event.control, &history, &local_gauge)) {
@@ -730,6 +807,18 @@ pub fn runTurn(
         }
         switch (outcome) {
             .Done => {
+                if (on_event.control) |ctl| {
+                    const drained = ctl.closeOrDrain() catch return .{ .err = oomError() };
+                    if (drained.len > 0) {
+                        switch (injectDrained(allocator, ctl, drained, &history, &local_gauge)) {
+                            .ok => {},
+                            .err => |e| return .{ .err = e },
+                        }
+                        carry_len = 1;
+                        restart = true;
+                        continue :outer;
+                    }
+                }
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
                 return .{ .ok = .{
                     .messages = msgs,
@@ -2169,6 +2258,70 @@ const PendingCtx = struct {
         return callbackFor(PendingCtx, self);
     }
 };
+
+test "agent run_turn drains messages queued during the final stream and closes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"second"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, second_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    const Ctx = struct {
+        control: *TurnControl,
+        fn onEvent(self: *@This(), ev: Event) bool {
+            if (ev == .Delta and std.mem.eql(u8, ev.Delta.text, "first")) {
+                self.control.pushMessage("follow up", false) catch return false;
+            }
+            return true;
+        }
+    };
+    var ctx = Ctx{ .control = &control };
+    const cb = EventCallback{
+        .ctx = &ctx,
+        .call = struct {
+            fn call(raw: ?*anyopaque, ev: Event) bool {
+                const self: *Ctx = @ptrCast(@alignCast(raw.?));
+                return self.onEvent(ev);
+            }
+        }.call,
+        .control = &control,
+    };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings("first", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("follow up", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("second", outcome.messages[3].content);
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
 
 test "agent run_turn emits ToolPending before ToolCall" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
