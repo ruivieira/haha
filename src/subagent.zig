@@ -355,6 +355,15 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
             .ok => |outcome| {
                 gauge = outcome.gauge;
                 try replaceHistory(allocator, &history, outcome.messages);
+                if (outcome.limit_reached) |limit| {
+                    error_text = try std.fmt.allocPrint(
+                        allocator,
+                        "subagent stopped after {d} steps (max-steps limit) before finishing",
+                        .{limit},
+                    );
+                    final_text = null;
+                    break;
+                }
                 const last = lastAssistantText(history.items);
                 if (capture_ptr) |c| {
                     if (c.value_json) |value_json| {
@@ -1037,6 +1046,74 @@ test "subagent cancels a busy Janet tool handler promptly" {
     const out = result orelse return error.TestUnexpectedResult;
     try std.testing.expect(out.is_error);
     try std.testing.expect(out.cancelled);
+}
+
+test "subagent max-steps limit returns an error before accepting output" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    te.ctx.parent_cfg.max_steps = 1;
+    const model_cfg = try te.modelCfg();
+    const ckpt_path = try checkpoint.recordPath(a, base, "chat", "t-limit");
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-limit",
+        .description = "limited",
+        .prompt = "work",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .checkpoint_path = ckpt_path,
+        .control = &control,
+    });
+    try std.testing.expect(outcome.is_error);
+    try expectContains(outcome.text, "max-steps limit");
+    try std.testing.expect((try checkpoint.load(a, std.testing.io, ckpt_path)) != null);
+
+    // Same with an output_schema: captured structured output is not accepted.
+    var te2 = try TestEnv.init(a, base);
+    te2.ctx.parent_cfg.max_steps = 1;
+    const ckpt2 = try checkpoint.recordPath(a, base, "chat", "t-limit-schema");
+    http_client.stubReset(0);
+    const structured_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"structured_output","arguments":"{\"value\":7}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, structured_body);
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    var control2 = agent.TurnControl.init(a, std.testing.io);
+    defer control2.deinit();
+    const outcome2 = try run(&te2.ctx, a, .{
+        .task_id = "t-limit-schema",
+        .description = "limited schema",
+        .prompt = "work",
+        .kind = .research,
+        .model_cfg = try te2.modelCfg(),
+        .output_schema_json = schema_json,
+        .checkpoint_path = ckpt2,
+        .control = &control2,
+    });
+    try std.testing.expect(outcome2.is_error);
+    try expectContains(outcome2.text, "max-steps limit");
+    try std.testing.expect((try checkpoint.load(a, std.testing.io, ckpt2)) != null);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
