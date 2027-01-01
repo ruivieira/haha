@@ -264,8 +264,8 @@ pub const Runtime = struct {
         self.depth -= 1;
         if (self.depth > 0) return;
         self.owner_thread = null;
-        if (self.active) shim.jshim_vm_store(self.snapshot);
         self.setActiveHandle(0);
+        if (self.active) shim.jshim_vm_store(self.snapshot);
         self.unlockSpin();
     }
 
@@ -855,6 +855,54 @@ test "janet core restrictions block exit and subprocess helpers" {
     const ok = rt.eval("(+ 2 2)", "test.janet");
     switch (ok) {
         .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
+        .err => return error.TestUnexpectedResult,
+    }
+}
+
+test "janet idle exit then interrupt is delivered on next enter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    switch (rt.eval("(+ 1 1)", "test.janet")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    rt.interrupt();
+    const res = rt.eval("(while true nil)", "test.janet");
+    switch (res) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try std.testing.expectEqualStrings("interrupted", message),
+    }
+}
+
+test "janet interrupt and eval race keeps the worker interrupted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    const Worker = struct {
+        fn run(runtime: *Runtime, out: *EvalResult) void {
+            out.* = runtime.eval("(while true nil)", "test.janet");
+        }
+    };
+    var iter: usize = 0;
+    while (iter < 20) : (iter += 1) {
+        var result: EvalResult = .{ .ok = 0 };
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{ &rt, &result });
+        rt.interrupt();
+        thread.join();
+        switch (result) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |message| try std.testing.expectEqualStrings("interrupted", message),
+        }
+    }
+    switch (rt.eval("(+ 2 2)", "test.janet")) {
+        .ok => {},
         .err => return error.TestUnexpectedResult,
     }
 }
