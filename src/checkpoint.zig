@@ -95,46 +95,49 @@ fn putOptStr(obj: *std.json.ObjectMap, allocator: std.mem.Allocator, key: []cons
 }
 
 pub fn encode(allocator: std.mem.Allocator, record: Record) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
     var obj: std.json.ObjectMap = .empty;
-    try putStr(&obj, allocator, "task_id", record.task_id);
-    try putStr(&obj, allocator, "owner", record.owner);
-    try putStr(&obj, allocator, "description", record.description);
-    try putStr(&obj, allocator, "prompt", record.prompt);
-    try putStr(&obj, allocator, "subagent_type", record.subagent_type);
-    try putStr(&obj, allocator, "model_spec", record.model_spec);
-    try putOptStr(&obj, allocator, "output_schema_json", record.output_schema_json);
-    try putOptStr(&obj, allocator, "structured_value_json", record.structured_value_json);
-    try obj.put(allocator, "created_at", .{ .integer = record.created_at });
-    try obj.put(allocator, "updated_at", .{ .integer = record.updated_at });
-    try obj.put(allocator, "turns", .{ .integer = @intCast(record.turns) });
-    try obj.put(allocator, "tool_calls", .{ .integer = @intCast(record.tool_calls) });
-    try obj.put(allocator, "failed_tool_calls", .{ .integer = @intCast(record.failed_tool_calls) });
+    try putStr(&obj, a, "task_id", record.task_id);
+    try putStr(&obj, a, "owner", record.owner);
+    try putStr(&obj, a, "description", record.description);
+    try putStr(&obj, a, "prompt", record.prompt);
+    try putStr(&obj, a, "subagent_type", record.subagent_type);
+    try putStr(&obj, a, "model_spec", record.model_spec);
+    try putOptStr(&obj, a, "output_schema_json", record.output_schema_json);
+    try putOptStr(&obj, a, "structured_value_json", record.structured_value_json);
+    try obj.put(a, "created_at", .{ .integer = record.created_at });
+    try obj.put(a, "updated_at", .{ .integer = record.updated_at });
+    try obj.put(a, "turns", .{ .integer = @intCast(record.turns) });
+    try obj.put(a, "tool_calls", .{ .integer = @intCast(record.tool_calls) });
+    try obj.put(a, "failed_tool_calls", .{ .integer = @intCast(record.failed_tool_calls) });
 
-    var history = std.json.Array.init(allocator);
+    var history = std.json.Array.init(a);
     for (record.history) |message| {
         var m: std.json.ObjectMap = .empty;
-        try putStr(&m, allocator, "role", message.role);
-        try putStr(&m, allocator, "content", message.content);
+        try putStr(&m, a, "role", message.role);
+        try putStr(&m, a, "content", message.content);
         if (message.tool_call_id) |id| {
-            try putStr(&m, allocator, "tool_call_id", id);
+            try putStr(&m, a, "tool_call_id", id);
         } else {
-            try m.put(allocator, "tool_call_id", .null);
+            try m.put(a, "tool_call_id", .null);
         }
-        var calls = std.json.Array.init(allocator);
+        var calls = std.json.Array.init(a);
         for (message.tool_calls) |call| {
             var c: std.json.ObjectMap = .empty;
-            try putStr(&c, allocator, "id", call.id);
-            try putStr(&c, allocator, "kind", call.kind);
+            try putStr(&c, a, "id", call.id);
+            try putStr(&c, a, "kind", call.kind);
             var f: std.json.ObjectMap = .empty;
-            try putStr(&f, allocator, "name", call.function.name);
-            try putStr(&f, allocator, "arguments", call.function.arguments);
-            try c.put(allocator, "function", .{ .object = f });
+            try putStr(&f, a, "name", call.function.name);
+            try putStr(&f, a, "arguments", call.function.arguments);
+            try c.put(a, "function", .{ .object = f });
             try calls.append(.{ .object = c });
         }
-        try m.put(allocator, "tool_calls", .{ .array = calls });
+        try m.put(a, "tool_calls", .{ .array = calls });
         try history.append(.{ .object = m });
     }
-    try obj.put(allocator, "history", .{ .array = history });
+    try obj.put(a, "history", .{ .array = history });
 
     return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = obj }, .{});
 }
@@ -426,4 +429,20 @@ test "checkpoint safe filenames and atomic save/load/delete" {
     try std.testing.expect((try load(a, io, path)) == null);
     var ignored = loaded;
     _ = &ignored;
+}
+
+test "checkpoint encode frees scratch json containers under leak detection" {
+    const a = std.testing.allocator;
+    const record = Record{
+        .task_id = "t-mem",
+        .owner = "main",
+        .description = "d",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "test/model",
+        .history = &.{},
+    };
+    const text = try encode(a, record);
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"t-mem\"") != null);
 }
