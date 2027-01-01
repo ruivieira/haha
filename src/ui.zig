@@ -14,6 +14,8 @@ const todo = @import("todo.zig");
 const todo_ui = @import("todo_ui.zig");
 const permissions = @import("permissions.zig");
 const permission_ui = @import("permission_ui.zig");
+const plan = @import("plan.zig");
+const plan_ui = @import("plan_ui.zig");
 
 // ============================================================================
 // Public types
@@ -22,6 +24,7 @@ const permission_ui = @import("permission_ui.zig");
 pub const EntryKind = enum {
     User,
     Assistant,
+    Plan,
     Thinking,
     Tool,
     System,
@@ -52,6 +55,7 @@ pub const Entry = struct {
 pub const LineKind = enum {
     User,
     Assistant,
+    Plan,
     System,
     Error,
     Pending,
@@ -78,9 +82,11 @@ pub const ChatRequest = struct {
     messages: []const provider.Message,
     gauge: context.Gauge,
     compact: bool,
+    plan_path: ?[]const u8 = null,
 
     pub fn deinit(self: ChatRequest, allocator: std.mem.Allocator) void {
         provider.freeMessages(allocator, self.messages);
+        if (self.plan_path) |path| allocator.free(path);
     }
 };
 
@@ -257,23 +263,48 @@ pub const UiState = struct {
     todos_hidden: bool = false,
     permission: ?permission_ui.PermissionPrompt = null,
     permissions: ?*permissions.Manager = null,
+    mode: plan.Mode = .build,
+    plan: plan.State,
+    plan_form: plan_ui.PlanForm = .{},
+    plan_io: ?std.Io = null,
+    state_dir: ?[]const u8 = null,
     line_arena: std.heap.ArenaAllocator,
     quit: bool = false,
     repaint: bool = false,
 
+    pub const PlanConfig = struct {
+        io: ?std.Io = null,
+        state_dir: ?[]const u8 = null,
+        initial_mode: plan.Mode = .build,
+    };
+
     pub fn new(allocator: std.mem.Allocator, model_spec: []const u8) UiState {
+        return newWithPlan(allocator, model_spec, .{});
+    }
+
+    pub fn newWithPlan(allocator: std.mem.Allocator, model_spec: []const u8, cfg: PlanConfig) UiState {
         var sess = session.Session.init(allocator);
         const model_copy = dupeString(allocator, model_spec);
         const hint = buildPromptHint(allocator, model_copy, &sess);
         defer allocator.free(hint);
-        return .{
+        const state_dir_copy: ?[]const u8 = if (cfg.state_dir) |d| dupeString(allocator, d) else null;
+        var state = UiState{
             .allocator = allocator,
             .session = sess,
             .prompt = prompt.PromptState.new(allocator, hint),
             .model_spec = model_copy,
             .todos = todo.List.init(allocator),
+            .mode = cfg.initial_mode,
+            .plan = plan.State.init(allocator),
+            .plan_io = cfg.io,
+            .state_dir = state_dir_copy,
             .line_arena = std.heap.ArenaAllocator.init(allocator),
         };
+        if (state.mode == .plan) {
+            state.plan.allocatePath(state.plan_io, state.state_dir);
+            state.refreshHint();
+        }
+        return state;
     }
 
     pub fn deinit(self: *UiState) void {
@@ -283,6 +314,9 @@ pub const UiState = struct {
         self.prompt.deinit();
         self.session.deinit();
         self.todos.deinit();
+        self.plan.deinit();
+        if (self.state_dir) |dir| self.allocator.free(dir);
+        self.state_dir = null;
         if (self.permission) |*perm| perm.deinit();
         self.permission = null;
         self.allocator.free(self.model_spec);
@@ -296,6 +330,7 @@ pub const UiState = struct {
         const base = buildPromptHint(self.allocator, self.model_spec, &self.session);
         defer self.allocator.free(base);
         const yolo = if (self.permissions) |mgr| mgr.isYolo() else false;
+        const plan_mode = self.mode == .plan;
         const todos_part = if (self.todos_hidden and self.todos.items.len > 0)
             fmtAlloc(self.allocator, "todos {d}/{d} · Ctrl+T · ", .{
                 self.todos.countDone(),
@@ -304,13 +339,19 @@ pub const UiState = struct {
         else
             dupeString(self.allocator, "");
         defer self.allocator.free(todos_part);
-        const hint = if (yolo)
-            fmtAlloc(self.allocator, "yolo · {s}{s}", .{ todos_part, base })
-        else
-            fmtAlloc(self.allocator, "{s}{s}", .{ todos_part, base });
+        const yolo_part: []const u8 = if (yolo) "yolo · " else "";
+        const plan_part: []const u8 = if (plan_mode) "plan · " else "";
+        const hint = fmtAlloc(self.allocator, "{s}{s}{s}{s}", .{
+            yolo_part,
+            plan_part,
+            todos_part,
+            base,
+        });
         defer self.allocator.free(hint);
         if (yolo) {
             self.prompt.setHintWithPrefix(hint, "yolo".len) catch {};
+        } else if (plan_mode) {
+            self.prompt.setHintWithPlanPrefix(hint, "plan".len) catch {};
         } else {
             self.prompt.setHint(hint) catch {};
         }
@@ -387,10 +428,18 @@ pub const UiState = struct {
         self.prompt.locked = true;
         self.follow_tail = true;
         self.refreshHint();
+        if (self.mode == .plan and self.plan.path() == null) {
+            self.plan.allocatePath(self.plan_io, self.state_dir);
+        }
+        const active_plan: ?[]const u8 = if (self.mode == .plan)
+            if (self.plan.path()) |p| dupeString(self.allocator, p) else null
+        else
+            null;
         return .{
             .messages = cloneMessages(self.allocator, self.session.history.items),
             .gauge = self.session.gauge,
             .compact = false,
+            .plan_path = active_plan,
         };
     }
 
@@ -663,6 +712,7 @@ pub const UiState = struct {
         self.lines_dirty = true;
         self.retireFinishedTodos();
         self.refreshHint();
+        _ = self.offerPlanRevision();
     }
 
     pub fn onCompacted(
@@ -762,8 +812,76 @@ pub const UiState = struct {
         self.follow_tail = true;
         self.todos.clear();
         self.todos_hidden = false;
+        self.plan_form.reset();
+        self.plan.reset();
+        if (self.mode == .plan) self.plan.allocatePath(self.plan_io, self.state_dir);
         _ = self.pushEntry(.System, "Conversation history cleared.");
         self.refreshHint();
+    }
+
+    /// Toggle build and plan modes. Switching to build keeps the plan path
+    /// and revision but stops injecting the plan prompt and hides the form.
+    pub fn togglePlanMode(self: *UiState) void {
+        if (self.mode == .plan) {
+            self.mode = .build;
+            self.plan_form.reset();
+            self.refreshHint();
+            self.onNotice(plan.PLAN_ENDED);
+        } else {
+            self.mode = .plan;
+            self.plan.allocatePath(self.plan_io, self.state_dir);
+            self.refreshHint();
+            if (self.plan.path()) |path| {
+                const line = fmtAlloc(self.allocator, "plan mode on ({s})", .{path});
+                defer self.allocator.free(line);
+                self.onNotice(line);
+            }
+        }
+        self.repaint = true;
+    }
+
+    pub fn activePlanPath(self: *const UiState) ?[]const u8 {
+        if (self.mode != .plan) return null;
+        return self.plan.path();
+    }
+
+    pub fn dismissPlanForm(self: *UiState) void {
+        if (!self.plan_form.hide()) return;
+        self.onNotice("Plan · Ctrl+G");
+        self.repaint = true;
+    }
+
+    pub fn togglePlanForm(self: *UiState) bool {
+        if (!self.plan.isReady()) return false;
+        if (self.plan_form.isVisible()) {
+            self.dismissPlanForm();
+        } else {
+            self.plan_form.onPlanReady();
+            self.repaint = true;
+        }
+        return true;
+    }
+
+    /// Read the plan file after a successful turn and offer a new revision.
+    pub fn offerPlanRevision(self: *UiState) bool {
+        if (self.mode != .plan) return false;
+        const path = self.plan.path() orelse return false;
+        const io = self.plan_io orelse return false;
+        const content = plan.readFile(self.allocator, io, path) catch return false;
+        defer self.allocator.free(content);
+        if (!self.plan.offer(content)) return false;
+        const shown_path = self.plan.path() orelse "";
+        const entry = Entry{
+            .kind = .Plan,
+            .text = dupeString(self.allocator, content),
+            .name = dupeString(self.allocator, shown_path),
+        };
+        self.entries.append(self.allocator, entry) catch @panic("out of memory");
+        self.lines_dirty = true;
+        self.repaint = true;
+        self.follow_tail = true;
+        self.plan_form.onPlanReady();
+        return true;
     }
 
     pub fn scrollBy(self: *UiState, delta: i64) void {
@@ -1054,6 +1172,11 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
                     appendAssistant(la, &s.lines, entry.text, w, method);
                 }
             },
+            .Plan => {
+                if (entry.text.len != 0) {
+                    appendMarkdownEntry(la, &s.lines, .Plan, "plan> ", entry.text, w, method);
+                }
+            },
             .Thinking => {
                 const total = appendThinkingBlock(
                     la,
@@ -1168,7 +1291,18 @@ fn appendAssistant(
     width: u64,
     method: textlib.WidthMethod,
 ) void {
-    const label = "● ";
+    appendMarkdownEntry(allocator, lines, .Assistant, "● ", src, width, method);
+}
+
+fn appendMarkdownEntry(
+    allocator: std.mem.Allocator,
+    lines: *std.ArrayList(Line),
+    kind: LineKind,
+    label: []const u8,
+    src: []const u8,
+    width: u64,
+    method: textlib.WidthMethod,
+) void {
     const label_w = textlib.strWidthWith(label, method);
     const content_w: u64 = if (width > label_w) width - label_w else 1;
     const indent = spaces(allocator, label_w);
@@ -1177,7 +1311,7 @@ fn appendAssistant(
     if (md_lines.len == 0) {
         const row_md = markdown.Line.blank();
         lines.append(allocator, .{
-            .kind = .Assistant,
+            .kind = kind,
             .prefix = label,
             .text = "",
             .md = row_md,
@@ -1188,7 +1322,7 @@ fn appendAssistant(
     if (!inline_first) {
         const leader_md = markdown.Line.blank();
         lines.append(allocator, .{
-            .kind = .Assistant,
+            .kind = kind,
             .prefix = label,
             .text = "",
             .md = leader_md,
@@ -1198,7 +1332,7 @@ fn appendAssistant(
         const prefix: []const u8 = if (i == 0 and inline_first) label else indent;
         const plain = markdown.plainText(allocator, md_line) catch @panic("out of memory");
         lines.append(allocator, .{
-            .kind = .Assistant,
+            .kind = kind,
             .prefix = prefix,
             .text = plain,
             .md = md_line,
@@ -1513,8 +1647,9 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
     const rows = win.height;
     const prompt_h = prompt.panelHeight(&s.prompt, rows);
     const perm_h: u16 = if (s.permission) |*perm| permission_ui.panelHeight(perm, cols, rows) else 0;
-    const todo_h = todo_ui.panelHeight(s.todos.items, s.todos_hidden, rows, prompt_h +| perm_h);
-    const view_h: u16 = rows -| prompt_h -| todo_h -| perm_h;
+    const form_h = plan_ui.panelHeight(&s.plan_form, rows, prompt_h +| perm_h);
+    const todo_h = todo_ui.panelHeight(s.todos.items, s.todos_hidden, rows, prompt_h +| perm_h +| form_h);
+    const view_h: u16 = rows -| prompt_h -| form_h -| todo_h -| perm_h;
     const wrap_w: u16 = if (cols > 2) cols - 2 else 1;
     ensureLines(s, wrap_w, tui.widthMethodFor(win.screen.width_method));
     updateScroll(s, view_h);
@@ -1541,9 +1676,10 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
         const row: u16 = @intCast(i - start);
         drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
     }
-    if (todo_h > 0) todo_ui.draw(s.todos.items, win, th, view_h, todo_h);
-    if (s.permission) |*perm| permission_ui.draw(perm, win, th, view_h + todo_h, perm_h);
-    prompt.drawAt(&s.prompt, win, th, view_h + todo_h + perm_h);
+    if (form_h > 0) plan_ui.draw(&s.plan_form, win, th, view_h, form_h);
+    if (todo_h > 0) todo_ui.draw(s.todos.items, win, th, view_h + form_h, todo_h);
+    if (s.permission) |*perm| permission_ui.draw(perm, win, th, view_h + form_h + todo_h, perm_h);
+    prompt.drawAt(&s.prompt, win, th, view_h + form_h + todo_h + perm_h);
 }
 
 fn blockIsFocused(line: Line, focused: ?u64) bool {
@@ -1619,6 +1755,16 @@ fn drawLine(
                 drawMarkdownLine(segs, allocator, transcript, row, line.prefix, md, base, prefix_style, null, th);
             } else {
                 drawRoleLine(segs, allocator, transcript, row, line, th.ok.fg, th.text.fg);
+            }
+        },
+        .Plan => {
+            if (line.md) |md| {
+                const base = vaxis.Style{ .fg = th.text.fg };
+                var prefix_style = th.mode_plan;
+                prefix_style.bold = true;
+                drawMarkdownLine(segs, allocator, transcript, row, line.prefix, md, base, prefix_style, null, th);
+            } else {
+                drawRoleLine(segs, allocator, transcript, row, line, th.mode_plan.fg, th.text.fg);
             }
         },
         .System => tui.printRow(transcript, row, &.{.{ .text = line.text, .style = .{
@@ -3226,6 +3372,154 @@ test "ui permission panel sits between todos and prompt and handles tiny screens
     try std.testing.expect(hint_row < prompt_row);
 
     // Narrow and short terminals do not underflow or overlap the prompt.
+    const sizes = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 40, .rows = 14 },
+        .{ .cols = 30, .rows = 10 },
+        .{ .cols = 20, .rows = 6 },
+        .{ .cols = 8, .rows = 3 },
+        .{ .cols = 2, .rows = 2 },
+    };
+    for (sizes) |size| {
+        app.resize(size.cols, size.rows);
+        try app.drawWith(&s, draw);
+    }
+}
+
+test "ui plan mode toggles hint allocates path and emits ended notice" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+    });
+    defer s.deinit();
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "plan") == null);
+
+    s.togglePlanMode();
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(s.plan.path() != null);
+    try std.testing.expect(std.mem.startsWith(u8, s.plan.path().?, base));
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "plan · test/test-model"));
+    try std.testing.expectEqual(@as(usize, 4), s.prompt.hint_prefix_len);
+    try std.testing.expect(s.prompt.hint_prefix_plan);
+    try std.testing.expect(std.mem.startsWith(u8, s.entries.items[s.entries.items.len - 1].text, "plan mode on ("));
+
+    const saved_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(saved_path);
+    s.togglePlanMode();
+    try std.testing.expectEqual(plan.Mode.build, s.mode);
+    try std.testing.expectEqualStrings(saved_path, s.plan.path().?);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "plan") == null);
+    try std.testing.expect(!s.prompt.hint_prefix_plan);
+    try std.testing.expectEqualStrings(plan.PLAN_ENDED, s.entries.items[s.entries.items.len - 1].text);
+}
+
+test "ui plan revision offer appends markdown entry opens form and ignores unchanged or failed turns" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    var s = UiState.newWithPlan(a, "test/test-model", .{
+        .io = std.testing.io,
+        .state_dir = base,
+        .initial_mode = .plan,
+    });
+    defer s.deinit();
+    try std.testing.expect(s.plan.path() != null);
+    try std.testing.expect(std.mem.startsWith(u8, s.prompt.hint, "plan · "));
+
+    const no_messages = [_]provider.Message{};
+
+    // Missing plan file is a no-op.
+    var req = s.startTurn("draft");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expect(!s.plan.isReady());
+    try std.testing.expect(!s.plan_form.isVisible());
+
+    // Failed turns never offer even when the file exists.
+    req = s.startTurn("draft again");
+    req.deinit(a);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = s.plan.path().?,
+        .data = "# First plan\n\nbody\n",
+    });
+    s.onFailed("provider down");
+    try std.testing.expect(!s.plan.isReady());
+    try std.testing.expect(!s.plan_form.isVisible());
+
+    // A successful turn offers the new revision once and opens the form.
+    req = s.startTurn("draft once more");
+    req.deinit(a);
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expect(s.plan.isReady());
+    try std.testing.expect(s.plan_form.isVisible());
+    try std.testing.expectEqual(EntryKind.Plan, s.entries.items[s.entries.items.len - 1].kind);
+    try std.testing.expectEqualStrings("# First plan\n\nbody\n", s.entries.items[s.entries.items.len - 1].text);
+    try std.testing.expectEqualStrings(s.plan.path().?, s.entries.items[s.entries.items.len - 1].name);
+    // Same content does nothing, even after dismissing the form.
+    s.dismissPlanForm();
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expectEqualStrings("Plan · Ctrl+G", s.entries.items[s.entries.items.len - 1].text);
+    try std.testing.expect(s.plan_form.isDismissed());
+    const count_before_same = s.entries.items.len;
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expectEqual(count_before_same, s.entries.items.len);
+    try std.testing.expect(!s.plan_form.isVisible());
+
+    // Changed content appends another plan entry and reopens the form.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = s.plan.path().?,
+        .data = "# Second plan\n",
+    });
+    s.onDone(&no_messages, null, .{});
+    try std.testing.expectEqual(count_before_same + 1, s.entries.items.len);
+    try std.testing.expectEqualStrings("# Second plan\n", s.entries.items[s.entries.items.len - 1].text);
+    try std.testing.expect(s.plan_form.isVisible());
+
+    // /clear resets plan state and allocates a fresh draft path in plan mode.
+    const old_path = try a.dupe(u8, s.plan.path().?);
+    defer a.free(old_path);
+    s.clearConversation();
+    try std.testing.expect(!s.plan.isReady());
+    try std.testing.expect(s.plan.path() != null);
+    try std.testing.expect(!s.plan_form.isVisible());
+    try std.testing.expectEqual(plan.Mode.plan, s.mode);
+    try std.testing.expect(std.mem.indexOf(u8, s.entries.items[s.entries.items.len - 1].text, "Conversation history cleared") != null);
+}
+
+test "ui plan entry renders with plan label and plan form layout sits above todos and prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.pushEntry(.Plan, "# Ship plan\n\n- item one\n- item two\n");
+    _ = s.onMsg(.{ .TodoList = .{ .items = &.{.{ .content = "todo one", .status = .pending }} } });
+    s.plan_form.onPlanReady();
+
+    var app = tui.TestApp(UiMsg).new(a, 60, 24);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("plan>"));
+    try std.testing.expect(app.contains("Ship plan"));
+    const form_row = try testFindRow(&app, "Plan complete");
+    const todo_row = try testFindRow(&app, "todo one");
+    const prompt_row = try testFindRow(&app, "Message haha...");
+    try std.testing.expect(form_row < todo_row);
+    try std.testing.expect(todo_row < prompt_row);
+    try std.testing.expect(app.contains("Refine plan"));
+    try std.testing.expect(app.contains("↑↓ select · Enter confirm · Esc dismiss"));
+
     const sizes = [_]struct { cols: u16, rows: u16 }{
         .{ .cols = 40, .rows = 14 },
         .{ .cols = 30, .rows = 10 },

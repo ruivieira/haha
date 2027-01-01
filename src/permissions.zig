@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const permissions_config = @import("permissions_config.zig");
+const plan = @import("plan.zig");
 
 pub const Effect = enum { allow, deny };
 pub const DefaultEffect = enum { allow, deny, prompt };
@@ -62,6 +63,7 @@ pub const ORIGIN_BUILTIN = "the built-in defaults";
 const builtin_rules = [_]Rule{
     .{ .tool = "skill", .scope = null, .effect = .allow },
     .{ .tool = "todo_write", .scope = null, .effect = .allow },
+    .{ .tool = "plan_write", .scope = null, .effect = .allow },
 };
 
 const shell_keywords = [_][]const u8{
@@ -554,17 +556,38 @@ pub const Manager = struct {
     }
 
     pub fn check(self: *Manager, tool: []const u8, call_scopes: CallScopes) Check {
-        return self.checkInner(tool, call_scopes) catch |err| switch (err) {
+        return self.checkWithPlan(tool, call_scopes, null, true);
+    }
+
+    /// Plan-aware permission check. User tools (builtin == false) are opaque
+    /// in plan mode: only an exact tool-name allow rule covers them, while
+    /// wildcard allows, default allow and yolo still prompt.
+    pub fn checkWithPlan(
+        self: *Manager,
+        tool: []const u8,
+        call_scopes: CallScopes,
+        plan_path: ?[]const u8,
+        builtin: bool,
+    ) Check {
+        return self.checkInner(tool, call_scopes, plan_path, builtin) catch |err| switch (err) {
             error.OutOfMemory => .{ .denied = "out of memory while checking permissions" },
         };
     }
 
-    fn checkInner(self: *Manager, tool: []const u8, call_scopes: CallScopes) !Check {
+    fn checkInner(
+        self: *Manager,
+        tool: []const u8,
+        call_scopes: CallScopes,
+        plan_path: ?[]const u8,
+        builtin: bool,
+    ) !Check {
         self.session_mutex.lockUncancelable(self.io);
         defer self.session_mutex.unlock(self.io);
 
         const session = self.session_rules.items;
         const whole_tool = call_scopes.scopes.len == 0;
+        const plan_mode = plan_path != null;
+        const opaque_in_plan = plan_mode and !builtin;
 
         var pending: std.ArrayList([]const u8) = .empty;
         defer pending.deinit(self.allocator);
@@ -597,7 +620,10 @@ pub const Manager = struct {
                     switch (rule.effect) {
                         .deny => return .{ .denied = try self.denyReason(rule, origin) },
                         .allow => {
-                            if (!deny_only and !call_scopes.force_prompt) has_allow = true;
+                            const exact_tool_rule = std.mem.eql(u8, rule.tool, tool);
+                            if (!deny_only and !call_scopes.force_prompt and (!opaque_in_plan or exact_tool_rule)) {
+                                has_allow = true;
+                            }
                         },
                     }
                 }
@@ -612,7 +638,7 @@ pub const Manager = struct {
             }
         }
 
-        if (self.isYolo()) return .allowed;
+        if (!opaque_in_plan and self.isYolo()) return .allowed;
 
         var needs_prompt = pending_whole;
         if (call_scopes.force_prompt) {
@@ -629,6 +655,27 @@ pub const Manager = struct {
             needs_prompt = true;
         }
         if (!needs_prompt) return .allowed;
+
+        if (plan_mode and builtin and !call_scopes.force_prompt) {
+            if (std.mem.eql(u8, tool, "plan_write")) return .allowed;
+            if (!std.mem.eql(u8, tool, "bash") and call_scopes.scopes.len > 0) {
+                var all_match = true;
+                for (call_scopes.scopes) |scope| {
+                    if (!plan.samePlanPath(self.allocator, self.io, self.cwd, scope, plan_path.?)) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (all_match) return .allowed;
+            }
+        }
+
+        if (opaque_in_plan) {
+            return .{ .needs_prompt = .{
+                .tool = try self.allocator.dupe(u8, tool),
+                .scopes = try pending.toOwnedSlice(self.allocator),
+            } };
+        }
 
         const tool_default = self.toolDefaultFor(tool);
         const effect = tool_default orelse self.default;
@@ -1170,4 +1217,110 @@ test "manager describe and denialMessage" {
 
     const whole = try denialMessage(a, "custom", &.{}, "no");
     try std.testing.expect(std.mem.indexOf(u8, whole, "`custom`:") != null);
+}
+
+test "plan mode makes user tools opaque to wildcard default allow and yolo" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan_file = "/state/plans/test.md";
+    const scopes = CallScopes{ .scopes = &.{"read repo"} };
+
+    const wildcard_rules = [_]Rule{.{ .tool = "*", .scope = "*", .effect = .allow }};
+    {
+        var manager = try Manager.init(a, std.testing.io, .{ .rules = &wildcard_rules }, "/tmp", null, false);
+        defer manager.deinit();
+        // Outside plan mode the wildcard allow stands.
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, null, false) == .allowed);
+        // In plan mode a user tool is opaque and needs a prompt.
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, plan_file, false) == .needs_prompt);
+        try std.testing.expect(manager.checkWithPlan("mytool", .{}, plan_file, false) == .needs_prompt);
+    }
+
+    {
+        var manager = try Manager.init(a, std.testing.io, .{ .default = .allow }, "/tmp", null, false);
+        defer manager.deinit();
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, null, false) == .allowed);
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, plan_file, false) == .needs_prompt);
+        try std.testing.expect(manager.checkWithPlan("mytool", .{}, plan_file, false) == .needs_prompt);
+    }
+
+    {
+        var manager = try Manager.init(a, std.testing.io, .{}, "/tmp", null, false);
+        defer manager.deinit();
+        manager.setYolo(true);
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, null, false) == .allowed);
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, plan_file, false) == .needs_prompt);
+        try std.testing.expect(manager.checkWithPlan("mytool", .{}, plan_file, false) == .needs_prompt);
+    }
+}
+
+test "plan mode exact tool allow rule and deny rules decide for user tools" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan_file = "/state/plans/test.md";
+    const scopes = CallScopes{ .scopes = &.{"read repo"} };
+
+    const exact_rules = [_]Rule{.{ .tool = "mytool", .scope = null, .effect = .allow }};
+    {
+        var manager = try Manager.init(a, std.testing.io, .{ .rules = &exact_rules }, "/tmp", null, false);
+        defer manager.deinit();
+        try std.testing.expect(manager.checkWithPlan("mytool", scopes, plan_file, false) == .allowed);
+        try std.testing.expect(manager.checkWithPlan("mytool", .{}, plan_file, false) == .allowed);
+        // Another tool is not covered by the exact rule.
+        try std.testing.expect(manager.checkWithPlan("othertool", scopes, plan_file, false) == .needs_prompt);
+    }
+
+    const deny_rules = [_]Rule{
+        .{ .tool = "mytool", .scope = null, .effect = .allow },
+        .{ .tool = "*", .scope = "*", .effect = .deny },
+    };
+    {
+        var manager = try Manager.init(a, std.testing.io, .{ .rules = &deny_rules }, "/tmp", null, false);
+        defer manager.deinit();
+        switch (manager.checkWithPlan("mytool", scopes, plan_file, false)) {
+            .denied => |reason| try std.testing.expect(std.mem.indexOf(u8, reason, "deny rule") != null),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "plan mode keeps builtin flow and auto allows plan file writes" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan_file = "/state/plans/test.md";
+
+    const allow_bash = [_]Rule{.{ .tool = "bash", .scope = "git status", .effect = .allow }};
+    var manager = try Manager.init(a, std.testing.io, .{ .rules = &allow_bash }, "/tmp", null, false);
+    defer manager.deinit();
+    try std.testing.expect(manager.checkWithPlan("bash", .{ .scopes = &.{"git status"} }, plan_file, true) == .allowed);
+    try std.testing.expect(manager.checkWithPlan("bash", .{ .scopes = &.{"touch x"} }, plan_file, true) == .needs_prompt);
+    try std.testing.expect(manager.checkWithPlan("plan_write", .{}, plan_file, true) == .allowed);
+    try std.testing.expect(manager.checkWithPlan("skill", .{}, plan_file, true) == .allowed);
+    try std.testing.expect(manager.checkWithPlan("todo_write", .{}, plan_file, true) == .allowed);
+
+    // A builtin file tool scoped to the plan path is auto-allowed in plan mode.
+    try std.testing.expect(manager.checkWithPlan("write", .{ .scopes = &.{plan_file} }, plan_file, true) == .allowed);
+    try std.testing.expect(manager.checkWithPlan("write", .{ .scopes = &.{"/tmp/other.md"} }, plan_file, true) == .needs_prompt);
+
+    // Yolo still applies to builtins in plan mode.
+    manager.setYolo(true);
+    try std.testing.expect(manager.checkWithPlan("bash", .{ .scopes = &.{"touch x"} }, plan_file, true) == .allowed);
+    // ...but not to opaque user tools.
+    try std.testing.expect(manager.checkWithPlan("mytool", .{ .scopes = &.{"x"} }, plan_file, false) == .needs_prompt);
+
+    // A deny rule still blocks plan_write and the plan file write path.
+    const deny_plan = [_]Rule{
+        .{ .tool = "plan_write", .scope = null, .effect = .deny },
+        .{ .tool = "write", .scope = "*", .effect = .deny },
+    };
+    var denied = try Manager.init(a, std.testing.io, .{ .rules = &deny_plan }, "/tmp", null, false);
+    defer denied.deinit();
+    try std.testing.expect(denied.checkWithPlan("plan_write", .{}, plan_file, true) == .denied);
+    try std.testing.expect(denied.checkWithPlan("write", .{ .scopes = &.{plan_file} }, plan_file, true) == .denied);
 }

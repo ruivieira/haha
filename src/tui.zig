@@ -51,6 +51,8 @@ pub const Theme = struct {
     keybind_key: Style = .{},
     keybind_desc: Style = .{},
     yolo: Style = .{},
+    mode_build: Style = .{},
+    mode_plan: Style = .{},
     block_bg: Color = .default,
 
     pub fn dark(depth: ColorDepth) Theme {
@@ -101,6 +103,8 @@ pub const Theme = struct {
             .keybind_key = keybind_key_style,
             .keybind_desc = keybind_desc_style,
             .yolo = yolo_style,
+            .mode_build = quiet_style,
+            .mode_plan = ok_style,
             .block_bg = block_bg,
         };
     }

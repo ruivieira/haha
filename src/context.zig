@@ -232,11 +232,11 @@ pub fn rebuild(
 ) ![]provider.Message {
     var out: std.ArrayList(provider.Message) = .empty;
     try out.append(allocator, .{
-        .role = "user",
+        .role = try allocator.dupe(u8, "user"),
         .content = try allocator.dupe(u8, SUMMARY_QUESTION),
     });
     try out.append(allocator, .{
-        .role = "assistant",
+        .role = try allocator.dupe(u8, "assistant"),
         .content = try allocator.dupe(u8, summary),
     });
     const n: u64 = messages.len;
@@ -247,7 +247,7 @@ pub fn rebuild(
     }
     if (append_continue) {
         try out.append(allocator, .{
-            .role = "user",
+            .role = try allocator.dupe(u8, "user"),
             .content = try allocator.dupe(u8, CONTINUE_PROMPT),
         });
     }

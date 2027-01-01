@@ -15,6 +15,8 @@ test {
     _ = @import("permissions.zig");
     _ = @import("permissions_config.zig");
     _ = @import("permission_ui.zig");
+    _ = @import("plan.zig");
+    _ = @import("plan_ui.zig");
     _ = @import("prompt.zig");
     _ = @import("provider.zig");
     _ = @import("session.zig");

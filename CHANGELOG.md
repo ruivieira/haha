@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Plan mode (`Ctrl+P`, `/plan`, and `--plan`) with a per-session plan file under `<state-dir>/plans/` (`<adj>-<adj>-<noun>.md`), a build/plan prompt-hint segment, and persistent plan state across build/plan switches.
+- Plan-mode prompt injection appended to each non-compaction request (so it survives compaction and `/compact`) with a plan-file-only workflow adapted to haha's tools.
+- Embedded `plan_write` tool and `haha/plan/write` host function, plus plan-mode host filesystem guards that allow writes/appends only to the canonical active plan path and block `mkdir`/`remove`/`rename` with `write restricted to plan file in plan mode`.
+- Plan-mode permissions: deny rules always win, `plan_write` and built-in plan-file writes are auto-allowed, built-in tools keep their existing flow, and user Janet tools become opaque (requiring an exact tool-name allow rule; wildcard/default-allow/yolo do not bypass).
+- Plan revision display (`plan>` markdown entries) after successful plan-mode turns and a docked TUI plan review form (` Plan complete `) with **Refine plan**, **Clear context and implement**, and **Implement plan**, `Up`/`Down`/`Enter`/`Esc`/`Ctrl+G`/`Ctrl+C` handling, a `Plan · Ctrl+G` dismissed hint, and automatic reopening on new revisions.
 - Embedded `todo_write` tool, prompt hint, and `haha/todo/update` host function for structured multi-step todo lists (replace-all semantics, status aliases, sanitized item content, summary output, and `N todos` call headers).
 - TUI todo panel docked above the prompt with status-styled markers, a `Ctrl+T` hide/show toggle, a compact leading `todos done/total · Ctrl+T` segment in the prompt hint while hidden, automatic hiding for empty lists, and retirement of finished lists only after a normally completed turn; `/clear` also clears the list.
 - Compaction prompts now preserve the todo list: the summary repeats it with each item's status and the continuation restores it with `todo_write`.
@@ -19,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- TUI colors now come from semantic theme styles: tool headers render the tool name and argument in separate colors, tool success and error indicators use dedicated indicator colors, permission prompt keys and descriptions use distinct colors, and the active `yolo` hint prefix is red while the rest of the hint stays dim.
+- TUI colors now come from semantic theme styles: tool headers render the tool name and argument in separate colors, tool success and error indicators use dedicated indicator colors, permission prompt keys and descriptions use distinct colors, the active `yolo` hint prefix is red while the rest of the hint stays dim, and plan mode uses a `mode_plan` hint/panel style.
+- Line mode `/plan` toggles plan mode and reports `plan mode on (<path>)` / `plan mode off`; `/clear` resets plan state and allocates a fresh plan path while plan mode remains active.
+- The embedded tool list now includes `plan_write` after `todo_write`; existing embedded-tool ordering/count tests were updated accordingly.
 
 ## [0.0.2] - 2027-01-01
 

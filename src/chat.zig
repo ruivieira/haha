@@ -6,9 +6,15 @@ const std = @import("std");
 const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const permissions = @import("permissions.zig");
+const plan = @import("plan.zig");
 const session = @import("session.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
+
+pub const RunOptions = struct {
+    state_dir: ?[]const u8 = null,
+    initial_mode: plan.Mode = .build,
+};
 
 pub fn run(
     allocator: std.mem.Allocator,
@@ -20,7 +26,23 @@ pub fn run(
     is_tty: bool,
     output: test_support.Output,
 ) !void {
+    return runWithOptions(allocator, io, registry, cfg, system_prompt, input_text, is_tty, output, .{});
+}
+
+pub fn runWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    registry: *tool.Registry,
+    cfg: config.ResolvedConfig,
+    system_prompt: []const u8,
+    input_text: []const u8,
+    is_tty: bool,
+    output: test_support.Output,
+    options: RunOptions,
+) !void {
     var s = session.Session.init(allocator);
+    defer s.deinit();
+    s.configurePlan(io, options.state_dir, options.initial_mode);
     var lines = std.mem.splitScalar(u8, input_text, '\n');
     while (true) {
         if (is_tty) {
@@ -277,4 +299,105 @@ test "chat line mode yolo seed runs bash without prompt" {
     cfg.max_steps = 1;
     try run(a, std.testing.io, registry, cfg, "test system prompt", "run\n/exit\n", false, cap.output());
     try expectContains(cap.stderrText(), "out\nExit code: 0");
+}
+
+test "chat line mode /plan injects prompt and compaction uses base prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    http_client.stubReset(8);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const system_prompt = "test system prompt";
+    try runWithOptions(
+        a,
+        std.testing.io,
+        registry,
+        testConfig(),
+        system_prompt,
+        "/plan\nhello\n/compact\nagain\n/exit\n",
+        false,
+        cap.output(),
+        .{ .state_dir = base },
+    );
+    const out = cap.stdoutText();
+    try expectContains(out, "plan mode on (");
+    try expectContains(out, base);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const first = requestBody(sent[0]);
+    const second = requestBody(sent[1]);
+    const third = requestBody(sent[2]);
+    try expectContains(first, "test system prompt");
+    try expectContains(first, "# Plan Mode");
+    try expectContains(first, base);
+    try expectContains(first, "plan_write");
+    try expectContains(second, "You summarize a conversation");
+    try std.testing.expect(std.mem.indexOf(u8, second, "# Plan Mode") == null);
+    try expectContains(third, "# Plan Mode");
+    try std.testing.expect(registry.planPath() == null);
+}
+
+test "chat line mode plan_write tool writes the active plan file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    http_client.stubReset(8);
+    var cap = test_support.Capture.init(a);
+    defer cap.deinit();
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"plan_write","arguments":"{\"content\":\"# Ship it\\n\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.max_steps = 1;
+    try runWithOptions(
+        a,
+        std.testing.io,
+        registry,
+        cfg,
+        "test system prompt",
+        "/plan\ndraft\n/exit\n",
+        false,
+        cap.output(),
+        .{ .state_dir = base },
+    );
+    const out = cap.stdoutText();
+    const marker = "plan mode on (";
+    const start = std.mem.indexOf(u8, out, marker) orelse return error.TestUnexpectedResult;
+    const rest = out[start + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, ')') orelse return error.TestUnexpectedResult;
+    const plan_path = rest[0..end];
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, plan_path, a, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings("# Ship it\n", written);
 }

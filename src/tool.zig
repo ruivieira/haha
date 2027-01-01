@@ -5,6 +5,7 @@
 const std = @import("std");
 const janet = @import("janet.zig");
 const permissions = @import("permissions.zig");
+const plan = @import("plan.zig");
 const provider = @import("provider.zig");
 const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
@@ -64,6 +65,11 @@ const embedded_tools = [_]EmbeddedTool{
         .source_name = "<embedded>/todo_write.janet",
         .source = @embedFile("tool_engine/tools/todo_write.janet"),
     },
+    .{
+        .name = "plan_write",
+        .source_name = "<embedded>/plan_write.janet",
+        .source = @embedFile("tool_engine/tools/plan_write.janet"),
+    },
 };
 
 const RegisteredTool = struct {
@@ -86,6 +92,7 @@ const ActiveContext = struct {
     tool_name: []const u8,
     cwd: []const u8,
     timeout_seconds: ?f64,
+    plan_path: ?[]const u8 = null,
 };
 
 const HostIndex = struct {
@@ -113,6 +120,7 @@ const HostIndex = struct {
     const skills_search: i32 = 21;
     const skills_load: i32 = 22;
     const todo_update: i32 = 23;
+    const plan_write: i32 = 24;
 };
 
 const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
@@ -140,6 +148,7 @@ const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
     .{ .name = "haha/skills/search", .index = HostIndex.skills_search },
     .{ .name = "haha/skills/load", .index = HostIndex.skills_load },
     .{ .name = "haha/todo/update", .index = HostIndex.todo_update },
+    .{ .name = "haha/plan/write", .index = HostIndex.plan_write },
 };
 
 pub const Registry = struct {
@@ -160,6 +169,7 @@ pub const Registry = struct {
     loading_builtin: bool = false,
     current_source: []const u8 = "",
     pending_todo: ?todo.List = null,
+    plan_path: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Registry {
         const runtime = try janet.Runtime.init(allocator);
@@ -208,6 +218,7 @@ pub const Registry = struct {
         self.tool_defs.clearRetainingCapacity();
         self.tools.clearRetainingCapacity();
         self.hints.clearRetainingCapacity();
+        self.plan_path = null;
         self.permissions.deinit();
         self.runtime.deinit();
     }
@@ -365,6 +376,21 @@ pub const Registry = struct {
         return pending;
     }
 
+    /// Set the active turn's plan path. The slice is borrowed for the
+    /// duration of the turn; callers clear it when the turn ends.
+    pub fn setPlanPath(self: *Registry, path: ?[]const u8) void {
+        self.plan_path = path;
+    }
+
+    pub fn planPath(self: *const Registry) ?[]const u8 {
+        return self.plan_path;
+    }
+
+    pub fn isBuiltin(self: *Registry, name: []const u8) bool {
+        if (self.findTool(name)) |tool| return tool.builtin;
+        return false;
+    }
+
     fn findTool(self: *Registry, name: []const u8) ?*RegisteredTool {
         for (self.tools.items) |*tool| {
             if (std.mem.eql(u8, tool.name, name)) return tool;
@@ -406,6 +432,7 @@ pub const Registry = struct {
             .tool_name = tool.name,
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
+            .plan_path = self.plan_path,
         };
         self.active = &active;
         defer self.active = previous_active;
@@ -450,6 +477,7 @@ pub const Registry = struct {
             .tool_name = tool.name,
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
+            .plan_path = self.plan_path,
         };
         self.active = &active;
         defer self.active = previous_active;
@@ -516,6 +544,7 @@ pub const Registry = struct {
             .tool_name = tool.name,
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
+            .plan_path = self.plan_path,
         };
         const previous_active = self.active;
         self.active = &active;
@@ -564,6 +593,7 @@ pub const Registry = struct {
             HostIndex.skills_search => self.hostSkillsSearch(args, errbuf),
             HostIndex.skills_load => self.hostSkillsLoad(args, errbuf),
             HostIndex.todo_update => self.hostTodoUpdate(args, errbuf),
+            HostIndex.plan_write => self.hostPlanWrite(args, errbuf),
             else => blk: {
                 setErr(errbuf, "unknown host function index {d}", .{index});
                 break :blk null;
@@ -1053,6 +1083,7 @@ pub const Registry = struct {
         }
         const path = janet.bytes(args[0]);
         const data = janet.bytes(args[1]);
+        if (!self.planWriteAllowed(path, errbuf)) return null;
         std.Io.Dir.cwd().writeFile(self.ioFor(), .{ .sub_path = path, .data = data }) catch |err| {
             setErr(errbuf, "failed to write '{s}': {s}", .{ path, @errorName(err) });
             return null;
@@ -1076,6 +1107,7 @@ pub const Registry = struct {
         }
         const path = janet.bytes(args[0]);
         const data = janet.bytes(args[1]);
+        if (!self.planWriteAllowed(path, errbuf)) return null;
         const io = self.ioFor();
         var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
             setErr(errbuf, "failed to append '{s}': {s}", .{ path, @errorName(err) });
@@ -1188,6 +1220,7 @@ pub const Registry = struct {
             return null;
         }
         const path = janet.bytes(args[0]);
+        if (self.planMutationBlocked(errbuf)) return null;
         std.Io.Dir.cwd().createDirPath(self.ioFor(), path) catch |err| {
             setErr(errbuf, "failed to create directory '{s}': {s}", .{ path, @errorName(err) });
             return null;
@@ -1201,6 +1234,7 @@ pub const Registry = struct {
             return null;
         }
         const path = janet.bytes(args[0]);
+        if (self.planMutationBlocked(errbuf)) return null;
         const io = self.ioFor();
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
             setErr(errbuf, "failed to remove '{s}': {s}", .{ path, @errorName(err) });
@@ -1227,6 +1261,7 @@ pub const Registry = struct {
         }
         const old_path = janet.bytes(args[0]);
         const new_path = janet.bytes(args[1]);
+        if (self.planMutationBlocked(errbuf)) return null;
         const io = self.ioFor();
         const cwd = std.Io.Dir.cwd();
         cwd.rename(old_path, cwd, new_path, io) catch |err| {
@@ -1234,6 +1269,61 @@ pub const Registry = struct {
             return null;
         };
         return shim.jshim_nil();
+    }
+
+    fn activePlanPath(self: *Registry) ?[]const u8 {
+        if (self.active) |active| {
+            if (active.plan_path) |p| return p;
+        }
+        return self.plan_path;
+    }
+
+    fn activeCwd(self: *Registry) []const u8 {
+        if (self.active) |active| return active.cwd;
+        return self.cwd;
+    }
+
+    fn planWriteAllowed(self: *Registry, path: []const u8, errbuf: []u8) bool {
+        const plan_path = self.activePlanPath() orelse return true;
+        if (plan.samePlanPath(self.allocatorFor(), self.ioFor(), self.activeCwd(), path, plan_path)) return true;
+        setErr(errbuf, "{s}", .{plan.PLAN_WRITE_RESTRICTED});
+        return false;
+    }
+
+    fn planMutationBlocked(self: *Registry, errbuf: []u8) bool {
+        if (self.activePlanPath() == null) return false;
+        setErr(errbuf, "{s}", .{plan.PLAN_WRITE_RESTRICTED});
+        return true;
+    }
+
+    fn hostPlanWrite(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/plan/write expects plan content as a string", .{});
+            return null;
+        }
+        const plan_path = self.activePlanPath() orelse {
+            setErr(errbuf, "plan mode is not active", .{});
+            return null;
+        };
+        if (!self.planWriteAllowed(plan_path, errbuf)) return null;
+        const content = janet.bytes(args[0]);
+        const io = self.ioFor();
+        if (std.fs.path.dirname(plan_path)) |parent| {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch |err| {
+                setErr(errbuf, "failed to create plan directory: {s}", .{@errorName(err)});
+                return null;
+            };
+        }
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = plan_path, .data = content }) catch |err| {
+            setErr(errbuf, "failed to write plan '{s}': {s}", .{ plan_path, @errorName(err) });
+            return null;
+        };
+        const allocator = self.allocatorFor();
+        const text = std.fmt.allocPrint(allocator, "Plan written to {s} ({d} chars)", .{ plan_path, content.len }) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return janet.string(text);
     }
 
     fn hostEnvCwd(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
@@ -1831,8 +1921,9 @@ test "tool definitions describe the embedded bash function schema" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 3), defs.len);
+    try std.testing.expectEqual(@as(usize, 4), defs.len);
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
+    try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
     const def = defs[0];
     try std.testing.expectEqualStrings("function", def.kind);
     try std.testing.expectEqualStrings(BASH_TOOL_NAME, def.function.name);
@@ -2340,7 +2431,7 @@ test "user tools directory loads valid tools and skips missing directories" {
     {
         var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
         defer reg.deinit();
-        try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
+        try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
     }
 
     try tmp.dir.createDirPath(std.testing.io, "tools");
@@ -2362,7 +2453,7 @@ test "user tools directory loads valid tools and skips missing directories" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("bash") != null);
     try std.testing.expect(reg.findTool("skill") != null);
     try std.testing.expect(reg.findTool("valid") != null);
@@ -2407,7 +2498,7 @@ test "user tools directory warns and rolls back syntax and runtime errors" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("valid") != null);
     try std.testing.expect(reg.findTool("broken") == null);
     try std.testing.expect(reg.findTool("partial") == null);
@@ -2465,7 +2556,7 @@ test "user tools directory warns on duplicate tools and preserves the winner" {
         bash.description,
     );
     try std.testing.expect(reg.findTool("other") == null);
-    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
     const warnings = cap.stderrText();
     try expectContains(warnings, "duplicate tool 'winner'");
     try expectContains(warnings, "b_second.janet");
@@ -2507,10 +2598,11 @@ test "embedded skill tool definition and schema vary by preset" {
         var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
         defer reg.deinit();
         const defs = reg.definitions(arena);
-        try std.testing.expectEqual(@as(usize, 3), defs.len);
+        try std.testing.expectEqual(@as(usize, 4), defs.len);
         try std.testing.expectEqualStrings("bash", defs[0].function.name);
         try std.testing.expectEqualStrings("skill", defs[1].function.name);
         try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
+        try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
         const def = defs[1];
         try expectContains(def.function.description, "Load a skill that provides instructions and workflows for specific tasks.");
         if (case.preset == .catalog) {
@@ -2608,9 +2700,10 @@ test "registry without skills service exposes empty catalog defaults" {
     var reg = try Registry.init(arena, std.testing.io, .{});
     defer reg.deinit();
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 3), defs.len);
+    try std.testing.expectEqual(@as(usize, 4), defs.len);
     try expectContains(defs[1].function.description, "No skills available.");
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
+    try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
 
     const missing = try reg.execute(arena, std.testing.io, testCall("skill", "{\"name\":\"anything\"}"));
     try std.testing.expect(missing.is_error);
@@ -2648,7 +2741,7 @@ test "embedded todo_write tool definition schema description and prompt hint" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 3), defs.len);
+    try std.testing.expectEqual(@as(usize, 4), defs.len);
     const def = defs[2];
     try std.testing.expectEqualStrings("todo_write", def.function.name);
     try expectContains(def.function.description, "Create or update a structured todo list to track tasks.");
@@ -3055,4 +3148,155 @@ test "callScopes handles custom scope return types and failures" {
     const mixed = (try reg.callScopes(arena, testCall("scope_mixed", "{}"))).?;
     try std.testing.expect(mixed.force_prompt);
     try std.testing.expectEqual(@as(usize, 0), mixed.scopes.len);
+}
+
+test "embedded plan_write tool definition header and host errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const defs = reg.definitions(arena);
+    try std.testing.expectEqual(@as(usize, 4), defs.len);
+    const def = defs[3];
+    try std.testing.expectEqualStrings("plan_write", def.function.name);
+    try expectContains(def.function.description, "plan mode");
+    try expectContains(def.function.description, "plan file");
+    try expectContains(def.function.parameters_json, "\"required\":[\"content\"]");
+
+    const info = try reg.callInfo(arena, testCall("plan_write", "{\"content\":\"# Plan\\nbody\"}"));
+    try std.testing.expectEqualStrings("plan_write", info.name);
+    try std.testing.expectEqualStrings("plan (11 chars)", info.summary);
+    const fallback = try reg.callInfo(arena, testCall("plan_write", "{}"));
+    try std.testing.expectEqualStrings("{}", fallback.summary);
+
+    // Build mode has no active plan path.
+    const build = try reg.execute(arena, std.testing.io, testCall("plan_write", "{\"content\":\"x\"}"));
+    try std.testing.expect(build.is_error);
+    try expectContains(build.text, "plan mode is not active");
+
+    const invalid = try reg.execute(arena, std.testing.io, testCall("plan_write", "{}"));
+    try std.testing.expect(invalid.is_error);
+    try expectContains(invalid.text, "invalid arguments for plan_write");
+}
+
+test "plan_write writes the active plan file and host fs guard blocks other mutations" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    try tmp.dir.createDirPath(io, "plans");
+    try tmp.dir.createDirPath(io, "decoy");
+    const plan_path = try std.fs.path.join(arena, &.{ base, "plans", "plan.md" });
+    const other_path = try std.fs.path.join(arena, &.{ base, "other.md" });
+    const alias_path = try std.fs.path.join(arena, &.{ base, "alias" });
+    const traversal_path = try std.fs.path.join(arena, &.{ base, "plans", "escape", "..", "..", "plans", "plan.md" });
+    const sub_path = try std.fs.path.join(arena, &.{ base, "sub" });
+    try tmp.dir.symLink(io, "plans/plan.md", "alias", .{});
+    try tmp.dir.symLink(io, "../decoy", "plans/escape", .{});
+
+    var reg = try Registry.init(arena, io, .{ .cwd = base });
+    defer reg.deinit();
+    reg.setPlanPath(plan_path);
+
+    const written = try reg.execute(arena, io, testCall("plan_write", "{\"content\":\"# Plan\\nbody\"}"));
+    try std.testing.expect(!written.is_error);
+    try expectContains(written.text, "Plan written to");
+    var file_buf: [256]u8 = undefined;
+    const file_data = try tmp.dir.readFile(io, "plans/plan.md", &file_buf);
+    try std.testing.expectEqualStrings("# Plan\nbody", file_data);
+    try std.testing.expect(reg.isBuiltin("plan_write"));
+    try std.testing.expect(!reg.isBuiltin("nope"));
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "fs_probe"
+        \\   :description "Probe host fs guards"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input]
+        \\     (def op (get input :op))
+        \\     (def path (get input :path))
+        \\     (def data (or (get input :data) ""))
+        \\     (def ok {:text "ok" :output "ok" :annotation "" :is-error false})
+        \\     (try
+        \\       (cond
+        \\         (= op "write") (do (haha/fs/write-file path data) ok)
+        \\         (= op "append") (do (haha/fs/append-file path data) ok)
+        \\         (= op "mkdir") (do (haha/fs/mkdir path) ok)
+        \\         (= op "remove") (do (haha/fs/remove path) ok)
+        \\         (= op "rename") (do (haha/fs/rename path (get input :to)) ok)
+        \\         (= op "read") (do (haha/fs/read-file path) ok)
+        \\         (error "unknown op"))
+        \\       ([err] (let [msg (string err)]
+        \\                {:text msg :output msg :annotation "" :is-error true}))))})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("fs probe error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const blocked_args = try std.fmt.allocPrint(arena, "{{\"op\":\"write\",\"path\":\"{s}\",\"data\":\"x\"}}", .{other_path});
+    const blocked = try reg.execute(arena, io, testCall("fs_probe", blocked_args));
+    try std.testing.expect(blocked.is_error);
+    try expectContains(blocked.text, "write restricted to plan file in plan mode");
+
+    const alias_args = try std.fmt.allocPrint(arena, "{{\"op\":\"write\",\"path\":\"{s}\",\"data\":\"via alias\"}}", .{alias_path});
+    const alias_write = try reg.execute(arena, io, testCall("fs_probe", alias_args));
+    try std.testing.expect(!alias_write.is_error);
+    const after_alias = try tmp.dir.readFile(io, "plans/plan.md", &file_buf);
+    try std.testing.expectEqualStrings("via alias", after_alias);
+
+    const append_blocked_args = try std.fmt.allocPrint(arena, "{{\"op\":\"append\",\"path\":\"{s}\",\"data\":\"x\"}}", .{other_path});
+    const append_blocked = try reg.execute(arena, io, testCall("fs_probe", append_blocked_args));
+    try std.testing.expect(append_blocked.is_error);
+    try expectContains(append_blocked.text, "write restricted to plan file in plan mode");
+
+    const append_plan_args = try std.fmt.allocPrint(arena, "{{\"op\":\"append\",\"path\":\"{s}\",\"data\":\"!\"}}", .{plan_path});
+    const append_plan = try reg.execute(arena, io, testCall("fs_probe", append_plan_args));
+    try std.testing.expect(!append_plan.is_error);
+    const after_append = try tmp.dir.readFile(io, "plans/plan.md", &file_buf);
+    try std.testing.expectEqualStrings("via alias!", after_append);
+
+    // A symlinked traversal that lands outside the plan file is rejected even
+    // when lexical normalization would look like the plan path.
+    const traversal_args = try std.fmt.allocPrint(arena, "{{\"op\":\"write\",\"path\":\"{s}\",\"data\":\"bad\"}}", .{traversal_path});
+    const traversal = try reg.execute(arena, io, testCall("fs_probe", traversal_args));
+    try std.testing.expect(traversal.is_error);
+    try expectContains(traversal.text, "write restricted to plan file in plan mode");
+
+    // Reads stay unrestricted.
+    const read_args = try std.fmt.allocPrint(arena, "{{\"op\":\"read\",\"path\":\"{s}\"}}", .{other_path});
+    const unreadable = try reg.execute(arena, io, testCall("fs_probe", read_args));
+    // Missing file errors are plain fs errors, not the plan restriction.
+    try std.testing.expect(unreadable.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, unreadable.text, "write restricted") == null);
+
+    const mkdir_args = try std.fmt.allocPrint(arena, "{{\"op\":\"mkdir\",\"path\":\"{s}\"}}", .{sub_path});
+    const mkdir_blocked = try reg.execute(arena, io, testCall("fs_probe", mkdir_args));
+    try std.testing.expect(mkdir_blocked.is_error);
+    try expectContains(mkdir_blocked.text, "write restricted to plan file in plan mode");
+    const remove_args = try std.fmt.allocPrint(arena, "{{\"op\":\"remove\",\"path\":\"{s}\"}}", .{plan_path});
+    const remove_blocked = try reg.execute(arena, io, testCall("fs_probe", remove_args));
+    try std.testing.expect(remove_blocked.is_error);
+    try expectContains(remove_blocked.text, "write restricted to plan file in plan mode");
+    const rename_args = try std.fmt.allocPrint(arena, "{{\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"{s}\"}}", .{ plan_path, other_path });
+    const rename_blocked = try reg.execute(arena, io, testCall("fs_probe", rename_args));
+    try std.testing.expect(rename_blocked.is_error);
+    try expectContains(rename_blocked.text, "write restricted to plan file in plan mode");
+
+    // Clearing the plan path restores normal host fs behavior.
+    reg.setPlanPath(null);
+    const allowed_other = try reg.execute(arena, io, testCall("fs_probe", blocked_args));
+    try std.testing.expect(!allowed_other.is_error);
 }

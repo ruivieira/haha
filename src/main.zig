@@ -9,6 +9,7 @@ const chat_ui = @import("chat_ui.zig");
 const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const instructions = @import("instructions.zig");
+const plan = @import("plan.zig");
 const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
@@ -20,10 +21,11 @@ pub const CliArgs = struct {
     model: ?[]const u8 = null,
     max_steps: ?u64 = null,
     yolo: bool = false,
+    plan: bool = false,
     help: bool = false,
 };
 
-pub const USAGE = "usage: haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [chat]\n       haha config [--model SPEC] [-m SPEC]\n       haha --help | -h";
+pub const USAGE = "usage: haha [--model SPEC] [-m SPEC] [--max-steps N] [--yolo] [--plan] [chat]\n       haha config [--model SPEC] [-m SPEC]\n       haha --help | -h";
 
 var parse_err_buf: [512]u8 = undefined;
 
@@ -37,6 +39,7 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
     var model: ?[]const u8 = null;
     var max_steps: ?u64 = null;
     var yolo = false;
+    var plan_mode = false;
     var help = false;
     var i: usize = 0;
     while (i < args.len) {
@@ -56,6 +59,11 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
         }
         if (std.mem.eql(u8, arg, "--yolo")) {
             yolo = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--plan")) {
+            plan_mode = true;
             i += 1;
             continue;
         }
@@ -90,6 +98,7 @@ pub fn parseArgs(args: []const []const u8) union(enum) { ok: CliArgs, err: []con
         .model = model,
         .max_steps = max_steps,
         .yolo = yolo,
+        .plan = plan_mode,
         .help = help,
     } };
 }
@@ -191,6 +200,15 @@ pub fn main(init: std.process.Init) u8 {
         printErr(arena, out, "warning: permissions.toml: {s}\n", .{fault});
     }
 
+    const paths = switch (config.resolve_paths(arena, env)) {
+        .ok => |p| p,
+        .err => |message| {
+            printErr(arena, out, "error: {s}\n", .{message});
+            return 1;
+        },
+    };
+    const initial_mode: plan.Mode = if (cli.plan) .plan else .build;
+
     http_client.initHost(io);
 
     const cwd_owned: ?[:0]u8 = std.process.currentPathAlloc(io, arena) catch null;
@@ -235,7 +253,7 @@ pub fn main(init: std.process.Init) u8 {
 
     const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
-        chat_ui.run(init.gpa, io, init.environ_map, &registry, cfg, system_prompt) catch |err| {
+        chat_ui.run(init.gpa, io, init.environ_map, &registry, cfg, system_prompt, paths.state_dir, initial_mode) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -244,7 +262,10 @@ pub fn main(init: std.process.Init) u8 {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
-        chat.run(arena, io, &registry, cfg, system_prompt, input, false, out) catch |err| {
+        chat.runWithOptions(arena, io, &registry, cfg, system_prompt, input, false, out, .{
+            .state_dir = paths.state_dir,
+            .initial_mode = initial_mode,
+        }) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -292,6 +313,11 @@ test "parse_args parses chat, config, model, max steps and help" {
     const f = try expectOk(parseArgs(&.{ "--max-steps", "12", "chat" }));
     try std.testing.expectEqualStrings("chat", f.command);
     try std.testing.expect(f.max_steps != null and f.max_steps.? == 12);
+
+    const plan_arg = try expectOk(parseArgs(&.{ "--plan", "chat" }));
+    try std.testing.expect(plan_arg.plan);
+    try std.testing.expectEqualStrings("chat", plan_arg.command);
+    try std.testing.expect(!a.plan);
 
     const e = try expectErr(parseArgs(&.{"--model"}));
     try std.testing.expect(std.mem.indexOf(u8, e, "missing value") != null);
