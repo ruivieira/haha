@@ -95,8 +95,9 @@ pub fn draw(todos: []const todo.Item, win: vaxis.Window, th: tui.Theme, y_off: u
             }
             const gw_u = textlib.strWidthWith(glyph, wm);
             if (gw_u == 0) continue;
+            const remaining: u64 = box.width -| col;
+            if (gw_u > remaining) break;
             const gw: u16 = @intCast(gw_u);
-            if (col + gw > box.width) break;
             box.writeCell(col, row, .{
                 .char = .{ .grapheme = glyph, .width = @intCast(gw) },
                 .style = style,
@@ -109,6 +110,33 @@ pub fn draw(todos: []const todo.Item, win: vaxis.Window, th: tui.Theme, y_off: u
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "todo panel clips oversized grapheme widths before narrowing" {
+    const allocator = std.testing.allocator;
+    const count = 32768;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.ensureTotalCapacity(allocator, count * 4 + (count - 1) * 3);
+    for (0..count) |idx| {
+        if (idx != 0) buf.appendSliceAssumeCapacity("\u{200D}");
+        buf.appendSliceAssumeCapacity("\u{1F468}");
+    }
+    const items = [_]todo.Item{.{ .content = buf.items, .status = .pending }};
+    const Ctx = struct {
+        items: []const todo.Item,
+        fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            _ = now;
+            draw(ctx.items, win, th, 0, 3);
+        }
+    };
+    const ctx = Ctx{ .items = &items };
+    var app = tui.TestApp(u32).new(allocator, 20, 4);
+    defer app.deinit();
+    app.screen.width_method = .wcwidth;
+    try app.drawWith(&ctx, Ctx.render);
+    try std.testing.expect(std.mem.startsWith(u8, app.row(1), "│[ ]"));
+    try std.testing.expect(std.mem.endsWith(u8, app.row(1), "│"));
+}
 
 test "todo panel height hides empties and clamps to available rows" {
     const items = [_]todo.Item{
