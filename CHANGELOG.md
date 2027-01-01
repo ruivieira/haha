@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `haha/run`/`haha/exec` shell execution through the same `/bin/sh -c` primitive with working-directory and timeout options.
 - Streaming tool calls now emit a pending event as soon as the tool name streams, so the TUI shows the tool block before its arguments finish. Providers that omit tool-call ids get synthetic ids, and unnamed calls get a placeholder name.
 - Retryable provider failures (`429` and `5xx`) are retried with bounded exponential backoff when nothing has streamed yet, configured per provider with `max_retries`, `retry_base_ms`, and `retry_max_ms`.
+- Skills support: `SKILL.md` discovery from user, home compatibility, and project roots (`.haha`, `.claude`, `.opencode`, `.agents`), minimal YAML frontmatter parsing, and a standalone Zig skills engine with replaceable discovery/index/retriever/renderer/loader policies, `catalog`/`on_demand`/`lexical` presets, deterministic catalog renderers, and lexical BM25F retrieval with trigram fallback.
+- Embedded `skill` tool and `haha/skills/{info,catalog,search,load}` host functions, with the routing preset configured through `[skills] preset` in `providers.toml` (default `catalog`; unknown preset values are rejected).
 
 ### Changed
 

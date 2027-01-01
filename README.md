@@ -38,7 +38,7 @@ haha --help | -h
 
 `chat` is the default command. With a TTY on stdin, it starts the full-screen [TUI](#tui); when stdin is piped or redirected, it uses the line-oriented reader (one message per line) and prints replies to stdout. Each message is sent with the accumulated conversation history, and the streamed reply is rendered live.
 
-- `config` prints the resolved configuration (model spec, provider, protocol, base URL, masked API key, key source, custom header names) and exits.
+- `config` prints the resolved configuration (model spec, provider, protocol, base URL, masked API key, key source, skills preset, custom header names) and exits.
 - `--model` / `-m` selects a model for this run as `<provider>/<model>`.
 - `--max-steps N` caps the model calls in a single turn; without it the tool loop has no step limit.
 - `--help` / `-h` prints usage.
@@ -52,7 +52,7 @@ haha --help | -h
 
 ### Agent tool loop
 
-The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash` tool (whose only argument is `command`, a required string) plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash` and `skill` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
 
 `bash` is implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`). Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
 
@@ -72,7 +72,7 @@ Provider errors are shown in the transcript in the TUI or printed to stderr in l
 
 ## Janet tools
 
-Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (currently `bash`), followed by user tools from the global configuration directory:
+Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`), followed by user tools from the global configuration directory:
 
 - `<config-dir>/tools/*.janet`, where `<config-dir>` follows the XDG config rules below (`$XDG_CONFIG_HOME/haha` or `~/.config/haha`).
 - Only top-level regular `*.janet` files are read, sorted lexicographically. A missing `tools` directory is fine; files larger than 1 MiB are rejected.
@@ -136,6 +136,7 @@ Host functions are exposed as `haha/...` globals:
 - `haha/fs`: `read-file`, `write-file`, `append-file`, `exists?`, `stat`, `list-dir`, `mkdir`, `remove`, and `rename` under `haha/fs/...`, throwing descriptive errors on failure.
 - `haha/env`: `haha/env/cwd` and `haha/env/get`.
 - `haha/json`: `haha/json/encode` and `haha/json/decode`, using the same value conversion as tool arguments and results; encoding emits deterministic canonical key ordering.
+- `haha/skills/info` returns `{:preset "catalog"|"on_demand"|"lexical" :supports-query bool :catalog string}` for the active skill preset, `haha/skills/catalog` returns the current catalog string, `haha/skills/search` takes a query and returns hit structs with `:name`, `:description`, `:score`, and `:matched-fields`, and `haha/skills/load` takes a skill name and returns `{:location :body}` or `nil` when missing.
 - `haha/register-tool`, `haha/register-prompt-hint`, and `haha/context`.
 
 For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`, and `os/execute`, `os/shell`, and `os/spawn` are disabled in favor of `haha/run` (which provides timeout and working-directory control).
@@ -146,6 +147,7 @@ For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`
 - Only the global config tools directory is loaded; project-local tools are not discovered.
 - Permission declarations/approval prompts and per-tool trust are not implemented.
 - Rich interactive tool buffers, click hooks, and persisted-session restore callbacks are not implemented; tool blocks remain text-based with a header hook and result annotation.
+- There are no runtime plugin slot hooks for skills (catalog/render/select); skill policies are replaceable in Zig, not at runtime from user tools, and no builtin skill content is bundled yet.
 
 
 ## TUI
@@ -191,7 +193,7 @@ Both must be resolvable (`HOME` or the respective XDG variable set).
 
 ### `providers.toml`
 
-Located at `<config-dir>/providers.toml`. Every top-level table is examined; tables with provider fields are providers, and unrelated tables are ignored.
+Located at `<config-dir>/providers.toml`. Every top-level table is examined; tables with provider fields are providers, and unrelated tables are ignored (so a `[skills]` table never becomes a provider or affects model selection).
 
 | Field | Description |
 | --- | --- |
@@ -210,6 +212,19 @@ Located at `<config-dir>/providers.toml`. Every top-level table is examined; tab
 A custom `Authorization` header replaces the built-in `Bearer <api_key>` header.
 
 The base URL can be overridden per run with `<UPPER_SLUG>_BASE_URL` (for example `OPENCODE_GO_BASE_URL`); a blank value falls back to `base_url` in the config file.
+
+### Skills preset
+
+A top-level `[skills]` table in `providers.toml` selects how skills are rendered and searched:
+
+| Field | Description |
+| --- | --- |
+| `preset` | Skill routing preset: `catalog` (default), `on_demand`, or `lexical`. Any other value is rejected with an error listing the expected values. |
+
+```toml
+[skills]
+preset = "catalog"
+```
 
 ### Model selection
 
@@ -274,6 +289,54 @@ Instruction discovery:
 4. After all project/local blocks, `<config-dir>/AGENTS.md` is loaded last as global instructions when the config directory is resolvable.
 
 A normalized absolute path is loaded at most once, so overlapping global/worktree locations are not duplicated. Missing, unreadable, or invalid UTF-8 instruction files are skipped without failing the chat. Instruction contents are appended verbatim and are not template-rendered (literal placeholders like `{cwd}` or `{model}` in an instruction file stay literal). `/clear` resets conversation history but keeps the session system prompt.
+
+## Skills
+
+Skills are reusable instruction and workflow packs stored as `SKILL.md` files. A skill is the directory holding a `SKILL.md`; nested directories are scanned up to depth 16. The file has optional YAML frontmatter in the small subset haha parses:
+
+```markdown
+---
+name: release
+description: Cut a tagged release
+tags: [git, release]
+requires:
+  - changelog
+---
+Run the release checklist...
+```
+
+Recognized keys are `name`, `description`, `tags`, and `requires`; unknown keys and non-string values are ignored. `tags` and `requires` accept a single string or a list (block or inline). A missing `name` falls back to the skill directory name, a missing `description` is empty, and files whose body is empty after trimming are skipped. Discovery ignores missing/unreadable roots, invalid UTF-8 files, and symlinks.
+
+### Discovery roots and precedence
+
+Skills are discovered in this order; later records win on a name collision:
+
+1. The reserved builtin/static layer (no builtin skill content is bundled in this version).
+2. `<config-dir>/skills/` (`user`).
+3. Home compatibility roots: `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/` (`user`).
+4. Project roots: walk from the working directory up to the closest ancestor with a `.git` entry (file or directory). Each ancestor is searched nearest-first (the git root last, so the root wins over deeper directories) and at each ancestor these directories are checked in order: `.haha/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/` (`project`).
+
+`.haha` is haha's project directory alongside the compatible `.claude`, `.opencode`, and `.agents` directories. Duplicate normalized directories are skipped.
+
+Project skills record `scope: project` and `trust: untrusted` metadata, while user skills record `user` and `trusted`. In this version trust is recorded for callers and retrieval filters but is not enforced as a permission check.
+
+### The `skill` tool
+
+The embedded `skill` tool description includes the rendered catalog for the active preset. Its behavior depends on the `[skills] preset` setting in `providers.toml`:
+
+| Preset | Catalog rendering | Search |
+| --- | --- | --- |
+| `catalog` (default) | Full `<available_skills>` block with `- name: description` lines, sorted by name | No; the tool schema requires `name` |
+| `on_demand` | Compact name listing with tags and a search guidance line | Lexical search; schema accepts `name` or `query` |
+| `lexical` | Clipped descriptions (whitespace collapsed, 80 characters with `...`) fitted to an 800-character budget | Lexical search; schema accepts `name` or `query` |
+
+Calling the tool with `name` loads the skill and returns its location followed by its body. When the skill is missing, the tool returns an error containing `skill not found: <name>` and the current catalog. In the query presets, calling with `query` searches and returns `- name: description` lines followed by `Loading by name uses the current catalog. Search again if skill files changed.`; no matches returns `no skills matched: <query>` plus the current catalog without marking the call as an error. Each call re-discovers skill files, so new or changed `SKILL.md` files are visible on the next tool call.
+
+### Limitations
+
+- There are no runtime plugin slot hooks for skills; preset policies are replaceable in Zig but not from user Janet tools.
+- No builtin skill content is bundled yet.
+- Trust/permission enforcement for project skills and trust-gated retrieval filters are not surfaced in configuration yet.
 
 ## Security
 

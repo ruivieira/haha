@@ -5,6 +5,7 @@
 const std = @import("std");
 const janet = @import("janet.zig");
 const provider = @import("provider.zig");
+const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
 const text_mod = @import("text.zig");
 
@@ -34,6 +35,7 @@ pub const Options = struct {
     env: ?test_support.Env = null,
     cwd: ?[]const u8 = null,
     output: ?test_support.Output = null,
+    skills: ?*skills.Service = null,
 };
 
 const EmbeddedTool = struct {
@@ -42,11 +44,18 @@ const EmbeddedTool = struct {
     source: []const u8,
 };
 
-const embedded_tools = [_]EmbeddedTool{.{
-    .name = BASH_TOOL_NAME,
-    .source_name = "<embedded>/bash.janet",
-    .source = @embedFile("tool_engine/tools/bash.janet"),
-}};
+const embedded_tools = [_]EmbeddedTool{
+    .{
+        .name = BASH_TOOL_NAME,
+        .source_name = "<embedded>/bash.janet",
+        .source = @embedFile("tool_engine/tools/bash.janet"),
+    },
+    .{
+        .name = "skill",
+        .source_name = "<embedded>/skill.janet",
+        .source = @embedFile("tool_engine/tools/skill.janet"),
+    },
+};
 
 const RegisteredTool = struct {
     name: []const u8,
@@ -89,6 +98,10 @@ const HostIndex = struct {
     const env_get: i32 = 16;
     const json_encode: i32 = 17;
     const json_decode: i32 = 18;
+    const skills_info: i32 = 19;
+    const skills_catalog: i32 = 20;
+    const skills_search: i32 = 21;
+    const skills_load: i32 = 22;
 };
 
 const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
@@ -111,6 +124,10 @@ const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
     .{ .name = "haha/env/get", .index = HostIndex.env_get },
     .{ .name = "haha/json/encode", .index = HostIndex.json_encode },
     .{ .name = "haha/json/decode", .index = HostIndex.json_decode },
+    .{ .name = "haha/skills/info", .index = HostIndex.skills_info },
+    .{ .name = "haha/skills/catalog", .index = HostIndex.skills_catalog },
+    .{ .name = "haha/skills/search", .index = HostIndex.skills_search },
+    .{ .name = "haha/skills/load", .index = HostIndex.skills_load },
 };
 
 pub const Registry = struct {
@@ -125,6 +142,7 @@ pub const Registry = struct {
     cwd: []const u8,
     env: ?test_support.Env = null,
     output: ?test_support.Output = null,
+    skills: ?*skills.Service = null,
     active: ?*ActiveContext = null,
     loading_builtin: bool = false,
     current_source: []const u8 = "",
@@ -149,6 +167,7 @@ pub const Registry = struct {
         registry.config_dir = if (options.config_dir) |d| try allocator.dupe(u8, d) else null;
         registry.env = options.env;
         registry.output = options.output;
+        registry.skills = options.skills;
         registry.installHostFunctions();
         registry.loadEmbedded() catch return error.EmbeddedToolLoadFailed;
         registry.loadUserTools();
@@ -429,6 +448,10 @@ pub const Registry = struct {
             HostIndex.env_get => self.hostEnvGet(args, errbuf),
             HostIndex.json_encode => self.hostJsonEncode(args, errbuf),
             HostIndex.json_decode => self.hostJsonDecode(args, errbuf),
+            HostIndex.skills_info => self.hostSkillsInfo(args, errbuf),
+            HostIndex.skills_catalog => self.hostSkillsCatalog(args, errbuf),
+            HostIndex.skills_search => self.hostSkillsSearch(args, errbuf),
+            HostIndex.skills_load => self.hostSkillsLoad(args, errbuf),
             else => blk: {
                 setErr(errbuf, "unknown host function index {d}", .{index});
                 break :blk null;
@@ -1142,6 +1165,122 @@ pub const Registry = struct {
             return null;
         };
     }
+
+    fn hostSkillsInfo(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        _ = args;
+        const allocator = self.allocatorFor();
+        var preset_text: []const u8 = "catalog";
+        var supports_query = false;
+        var catalog_text: []const u8 = skills.render.EMPTY_CATALOG_TEXT;
+        if (self.skills) |service| {
+            const info = service.info(allocator) catch |err| {
+                setErr(errbuf, "failed to load skill info: {s}", .{@errorName(err)});
+                return null;
+            };
+            preset_text = info.preset.asStr();
+            supports_query = info.supports_query;
+            catalog_text = info.catalog;
+        }
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "preset", .value = janet.string(preset_text) },
+            .{ .key = "supports-query", .value = janet.boolean(supports_query) },
+            .{ .key = "catalog", .value = janet.string(catalog_text) },
+        };
+        return makeStructRaw(allocator, &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
+
+    fn hostSkillsCatalog(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        _ = args;
+        if (self.skills) |service| {
+            const text = service.renderCatalog(self.allocatorFor()) catch |err| {
+                setErr(errbuf, "failed to render skill catalog: {s}", .{@errorName(err)});
+                return null;
+            };
+            return janet.string(text);
+        }
+        return janet.string(skills.render.EMPTY_CATALOG_TEXT);
+    }
+
+    fn hostSkillsSearch(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/skills/search expects a query string", .{});
+            return null;
+        }
+        const query = janet.bytes(args[0]);
+        const allocator = self.allocatorFor();
+        var hits: []const skills.SkillHit = &.{};
+        var descriptions = std.StringHashMap([]const u8).init(allocator);
+        if (self.skills) |service| {
+            hits = service.search(allocator, query) catch |err| {
+                setErr(errbuf, "failed to search skills: {s}", .{@errorName(err)});
+                return null;
+            };
+            const records = service.discover(allocator) catch |err| {
+                setErr(errbuf, "failed to discover skills: {s}", .{@errorName(err)});
+                return null;
+            };
+            for (records) |record| {
+                descriptions.put(record.name, record.description) catch {
+                    setErr(errbuf, "out of memory", .{});
+                    return null;
+                };
+            }
+        }
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const arr = shim.jshim_array_new(@intCast(hits.len));
+        for (hits) |hit| {
+            const field_arr = shim.jshim_array_new(@intCast(hit.matched_fields.len));
+            for (hit.matched_fields) |field| {
+                _ = shim.jshim_array_push(field_arr, janet.string(field.asStr()));
+            }
+            const fields = [_]Field{
+                .{ .key = "name", .value = janet.string(hit.name) },
+                .{ .key = "description", .value = janet.string(descriptions.get(hit.name) orelse "") },
+                .{ .key = "score", .value = janet.number(hit.score) },
+                .{ .key = "matched-fields", .value = field_arr },
+            };
+            const entry = makeStructRaw(allocator, &fields) catch {
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+            _ = shim.jshim_array_push(arr, entry);
+        }
+        return arr;
+    }
+
+    fn hostSkillsLoad(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/skills/load expects a skill name", .{});
+            return null;
+        }
+        const name = janet.bytes(args[0]);
+        const service = self.skills orelse return shim.jshim_nil();
+        const allocator = self.allocatorFor();
+        const loaded = service.load(allocator, name) catch |err| {
+            switch (err) {
+                error.ContentHashMismatch => setErr(errbuf, "content hash mismatch for skill '{s}'", .{name}),
+                else => setErr(errbuf, "failed to load skill '{s}': {s}", .{ name, @errorName(err) }),
+            }
+            return null;
+        };
+        const skill = loaded orelse return shim.jshim_nil();
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "location", .value = janet.string(skill.record.location) },
+            .{ .key = "body", .value = janet.string(skill.body) },
+        };
+        return makeStructRaw(allocator, &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
 };
 
 const Field = struct {
@@ -1506,7 +1645,7 @@ test "tool definitions describe the embedded bash function schema" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 1), defs.len);
+    try std.testing.expectEqual(@as(usize, 2), defs.len);
     const def = defs[0];
     try std.testing.expectEqualStrings("function", def.kind);
     try std.testing.expectEqualStrings(BASH_TOOL_NAME, def.function.name);
@@ -2013,7 +2152,7 @@ test "user tools directory loads valid tools and skips missing directories" {
     {
         var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
         defer reg.deinit();
-        try std.testing.expectEqual(@as(usize, 1), reg.definitions(arena).len);
+        try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
     }
 
     try tmp.dir.createDirPath(std.testing.io, "tools");
@@ -2035,8 +2174,9 @@ test "user tools directory loads valid tools and skips missing directories" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("bash") != null);
+    try std.testing.expect(reg.findTool("skill") != null);
     try std.testing.expect(reg.findTool("valid") != null);
     const tool = reg.findTool("valid").?;
     try std.testing.expect(!tool.builtin);
@@ -2078,7 +2218,7 @@ test "user tools directory warns and rolls back syntax and runtime errors" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("valid") != null);
     try std.testing.expect(reg.findTool("broken") == null);
     try std.testing.expect(reg.findTool("partial") == null);
@@ -2135,10 +2275,175 @@ test "user tools directory warns on duplicate tools and preserves the winner" {
         bash.description,
     );
     try std.testing.expect(reg.findTool("other") == null);
-    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
     const warnings = cap.stderrText();
     try expectContains(warnings, "duplicate tool 'winner'");
     try expectContains(warnings, "b_second.janet");
     try expectContains(warnings, "duplicate tool 'bash'");
     try expectContains(warnings, "c_conflict.janet");
+}
+
+fn writeTestSkill(memfs: *test_support.MemFs, path: []const u8, name: []const u8, desc: []const u8) !void {
+    const content = try std.fmt.allocPrint(
+        memfs.allocator,
+        "---\nname: {s}\ndescription: {s}\ntags: [git]\n---\nbody for {s}\n",
+        .{ name, desc, name },
+    );
+    try memfs.writeText(path, content);
+}
+
+test "embedded skill tool definition and schema vary by preset" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var memfs = test_support.MemFs.init(arena);
+    try writeTestSkill(&memfs, "/cfg/skills/release/SKILL.md", "release", "Cut a tagged release");
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", "/home/u" }});
+    const env = env_map.env();
+    const fs = memfs.fs();
+    const presets = [_]struct { preset: skills.Preset, query: bool }{
+        .{ .preset = .catalog, .query = false },
+        .{ .preset = .on_demand, .query = true },
+        .{ .preset = .lexical, .query = true },
+    };
+    for (presets) |case| {
+        var service = skills.Service{
+            .fs = fs,
+            .env = env,
+            .cwd = "/work",
+            .config_dir = "/cfg",
+            .preset = case.preset,
+        };
+        var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
+        defer reg.deinit();
+        const defs = reg.definitions(arena);
+        try std.testing.expectEqual(@as(usize, 2), defs.len);
+        try std.testing.expectEqualStrings("bash", defs[0].function.name);
+        const def = defs[1];
+        try std.testing.expectEqualStrings("skill", def.function.name);
+        try expectContains(def.function.description, "Load a skill that provides instructions and workflows for specific tasks.");
+        if (case.preset == .catalog) {
+            try expectContains(def.function.description, "- release: Cut a tagged release");
+            try std.testing.expectEqualStrings(
+                "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Name of the skill to load\"}},\"required\":[\"name\"]}",
+                def.function.parameters_json,
+            );
+        } else {
+            try expectContains(def.function.description, "- release");
+            try expectContains(def.function.parameters_json, "\"query\"");
+            try std.testing.expect(std.mem.indexOf(u8, def.function.parameters_json, "\"required\"") == null);
+        }
+        const info = try reg.callInfo(arena, testCall("skill", "{\"name\":\"release\"}"));
+        try std.testing.expectEqualStrings("release", info.summary);
+        const query_info = try reg.callInfo(arena, testCall("skill", "{\"query\":\"tagged\"}"));
+        if (case.query) {
+            try std.testing.expectEqualStrings("tagged", query_info.summary);
+        }
+    }
+}
+
+test "skill tool loads skills and reports missing or invalid calls" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var memfs = test_support.MemFs.init(arena);
+    try writeTestSkill(&memfs, "/cfg/skills/release/SKILL.md", "release", "Cut a tagged release");
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", "/home/u" }});
+    const env = env_map.env();
+    const fs = memfs.fs();
+    var service = skills.Service{ .fs = fs, .env = env, .cwd = "/work", .config_dir = "/cfg", .preset = .catalog };
+    var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
+    defer reg.deinit();
+    const io = std.testing.io;
+
+    const loaded = try reg.execute(arena, io, testCall("skill", "{\"name\":\"release\"}"));
+    try std.testing.expect(!loaded.is_error);
+    try std.testing.expectEqualStrings("/cfg/skills/release/SKILL.md\nbody for release", loaded.text);
+
+    const missing = try reg.execute(arena, io, testCall("skill", "{\"name\":\"missing\"}"));
+    try std.testing.expect(missing.is_error);
+    try expectContains(missing.text, "skill not found: missing");
+    try expectContains(missing.text, "\n\n<available_skills>");
+    try expectContains(missing.text, "- release: Cut a tagged release");
+
+    const no_name = try reg.execute(arena, io, testCall("skill", "{}"));
+    try std.testing.expect(no_name.is_error);
+    try std.testing.expectEqualStrings("error: name is required", no_name.text);
+}
+
+test "skill tool query presets search and miss and require query" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var memfs = test_support.MemFs.init(arena);
+    try writeTestSkill(&memfs, "/cfg/skills/release/SKILL.md", "release", "Cut a tagged release");
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", "/home/u" }});
+    const env = env_map.env();
+    const fs = memfs.fs();
+    for ([_]skills.Preset{ .on_demand, .lexical }) |preset| {
+        var service = skills.Service{ .fs = fs, .env = env, .cwd = "/work", .config_dir = "/cfg", .preset = preset };
+        var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
+        defer reg.deinit();
+        const io = std.testing.io;
+
+        const hits = try reg.execute(arena, io, testCall("skill", "{\"query\":\"tagged release\"}"));
+        try std.testing.expect(!hits.is_error);
+        try expectContains(hits.text, "- release: Cut a tagged release");
+        try expectContains(hits.text, "Loading by name uses the current catalog. Search again if skill files changed.");
+
+        const miss = try reg.execute(arena, io, testCall("skill", "{\"query\":\"zzzz\"}"));
+        try std.testing.expect(!miss.is_error);
+        try expectContains(miss.text, "no skills matched: zzzz");
+        try expectContains(miss.text, "\n\n<available_skills>");
+
+        const no_name_or_query = try reg.execute(arena, io, testCall("skill", "{}"));
+        try std.testing.expect(no_name_or_query.is_error);
+        try std.testing.expectEqualStrings("error: name or query is required", no_name_or_query.text);
+
+        const blank_query = try reg.execute(arena, io, testCall("skill", "{\"query\":\"   \"}"));
+        try std.testing.expect(blank_query.is_error);
+        try std.testing.expectEqualStrings("error: query is required", blank_query.text);
+
+        const by_name = try reg.execute(arena, io, testCall("skill", "{\"name\":\"release\"}"));
+        try std.testing.expect(!by_name.is_error);
+        try expectContains(by_name.text, "body for release");
+    }
+}
+
+test "registry without skills service exposes empty catalog defaults" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+    const defs = reg.definitions(arena);
+    try std.testing.expectEqual(@as(usize, 2), defs.len);
+    try expectContains(defs[1].function.description, "No skills available.");
+
+    const missing = try reg.execute(arena, std.testing.io, testCall("skill", "{\"name\":\"anything\"}"));
+    try std.testing.expect(missing.is_error);
+    try expectContains(missing.text, "skill not found: anything");
+    try expectContains(missing.text, "No skills available.");
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "skills_probe"
+        \\   :description "Probe skill host defaults"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input]
+        \\     (def hits (haha/skills/search "anything"))
+        \\     {:text (string (haha/skills/catalog) "|" (length hits) "|" (if (nil? (haha/skills/load "anything")) "nil" "set"))})})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("skills probe error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const probe = try reg.execute(arena, std.testing.io, testCall("skills_probe", "{}"));
+    try std.testing.expect(!probe.is_error);
+    try expectContains(probe.text, "No skills available.");
+    try expectContains(probe.text, "|0|nil");
 }

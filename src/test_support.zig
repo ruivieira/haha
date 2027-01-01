@@ -101,10 +101,24 @@ pub const ReadResult = union(enum) {
     invalid_utf8: usize,
 };
 
+pub const EntryKind = enum { file, directory, other };
+
+pub const DirEntry = struct {
+    name: []const u8,
+    kind: EntryKind,
+};
+
+pub const ListResult = union(enum) {
+    ok: []DirEntry,
+    missing,
+    unreadable,
+};
+
 pub const Fs = struct {
     ctx: ?*anyopaque = null,
     exists_fn: *const fn (ctx: ?*anyopaque, path: []const u8) bool,
     read_text_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ReadResult,
+    list_dir_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ListResult,
 
     pub fn exists(self: Fs, path: []const u8) bool {
         return self.exists_fn(self.ctx, path);
@@ -112,6 +126,10 @@ pub const Fs = struct {
 
     pub fn readText(self: Fs, allocator: std.mem.Allocator, path: []const u8) ReadResult {
         return self.read_text_fn(self.ctx, allocator, path);
+    }
+
+    pub fn listDir(self: Fs, allocator: std.mem.Allocator, path: []const u8) ListResult {
+        return self.list_dir_fn(self.ctx, allocator, path);
     }
 };
 
@@ -127,6 +145,7 @@ pub const HostFs = struct {
             .ctx = self,
             .exists_fn = existsFn,
             .read_text_fn = readTextFn,
+            .list_dir_fn = listDirFn,
         };
     }
 
@@ -149,7 +168,41 @@ pub const HostFs = struct {
         }
         return .{ .ok = bytes };
     }
+
+    fn listDirFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ListResult {
+        const self: *HostFs = @ptrCast(@alignCast(ctx.?));
+        var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return .missing,
+            error.NotDir => return .unreadable,
+            else => return .unreadable,
+        };
+        defer dir.close(self.io);
+        var entries: std.ArrayList(DirEntry) = .empty;
+        var iterator = dir.iterate();
+        while (iterator.next(self.io) catch return .unreadable) |entry| {
+            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            const kind: EntryKind = switch (entry.kind) {
+                .file => .file,
+                .directory => .directory,
+                else => .other,
+            };
+            const name = allocator.dupe(u8, entry.name) catch return .unreadable;
+            entries.append(allocator, .{ .name = name, .kind = kind }) catch return .unreadable;
+        }
+        sortDirEntries(allocator, entries.items);
+        const slice = entries.toOwnedSlice(allocator) catch return .unreadable;
+        return .{ .ok = slice };
+    }
 };
+
+fn sortDirEntries(allocator: std.mem.Allocator, entries: []DirEntry) void {
+    _ = allocator;
+    std.mem.sort(DirEntry, entries, {}, struct {
+        fn lessThan(_: void, a: DirEntry, b: DirEntry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+}
 
 pub fn utf8ErrorOffset(bytes: []const u8) usize {
     var i: usize = 0;
@@ -194,6 +247,7 @@ pub const MemFs = struct {
             .ctx = self,
             .exists_fn = existsFn,
             .read_text_fn = readTextFn,
+            .list_dir_fn = listDirFn,
         };
     }
 
@@ -264,7 +318,65 @@ pub const MemFs = struct {
         }
         return .missing;
     }
+
+    fn listDirFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ListResult {
+        const self: *MemFs = @ptrCast(@alignCast(ctx.?));
+        var dir = path;
+        if (dir.len == 0) dir = "/";
+        while (dir.len > 1 and dir[dir.len - 1] == '/') dir = dir[0 .. dir.len - 1];
+        if (self.files.contains(dir) and !self.dirs.contains(dir)) return .unreadable;
+
+        var prefix_buf: [4096]u8 = undefined;
+        const prefix: []const u8 = if (dir.len == 1 and dir[0] == '/')
+            "/"
+        else blk: {
+            if (dir.len + 1 > prefix_buf.len) return .unreadable;
+            @memcpy(prefix_buf[0..dir.len], dir);
+            prefix_buf[dir.len] = '/';
+            break :blk prefix_buf[0 .. dir.len + 1];
+        };
+
+        var names: std.StringHashMap(EntryKind) = std.StringHashMap(EntryKind).init(allocator);
+        var found_dir = self.dirs.contains(dir);
+        var fit = self.files.iterator();
+        while (fit.next()) |entry| {
+            const child = directChild(prefix, entry.key_ptr.*) orelse continue;
+            found_dir = true;
+            if (child.kind == .file) {
+                names.put(child.name, .file) catch return .unreadable;
+            } else {
+                names.put(child.name, .directory) catch return .unreadable;
+            }
+        }
+        var dit = self.dirs.iterator();
+        while (dit.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, dir)) continue;
+            const child = directChild(prefix, entry.key_ptr.*) orelse continue;
+            found_dir = true;
+            const gop = names.getOrPut(child.name) catch return .unreadable;
+            if (!gop.found_existing) gop.value_ptr.* = .directory;
+        }
+        if (!found_dir) return .missing;
+        var entries: std.ArrayList(DirEntry) = .empty;
+        var nit = names.iterator();
+        while (nit.next()) |entry| {
+            const name = allocator.dupe(u8, entry.key_ptr.*) catch return .unreadable;
+            entries.append(allocator, .{ .name = name, .kind = entry.value_ptr.* }) catch return .unreadable;
+        }
+        sortDirEntries(allocator, entries.items);
+        const slice = entries.toOwnedSlice(allocator) catch return .unreadable;
+        return .{ .ok = slice };
+    }
 };
+
+fn directChild(prefix: []const u8, path: []const u8) ?struct { name: []const u8, kind: EntryKind } {
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    const rest = path[prefix.len..];
+    if (rest.len == 0) return null;
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return .{ .name = rest, .kind = .file };
+    if (slash == 0) return null;
+    return .{ .name = rest[0..slash], .kind = .directory };
+}
 
 pub const Env = struct {
     ctx: ?*anyopaque = null,

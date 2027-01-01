@@ -14,6 +14,7 @@ test {
     _ = @import("prompt.zig");
     _ = @import("provider.zig");
     _ = @import("session.zig");
+    _ = @import("skills.zig");
     _ = @import("syntax.zig");
     _ = @import("template.zig");
     _ = @import("terminal.zig");
