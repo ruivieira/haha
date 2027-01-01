@@ -100,7 +100,16 @@ pub const State = struct {
         self.freeSnapshot();
         self.snapshot = infos;
         sortSnapshot(self.snapshot);
-        if (self.selected >= self.snapshot.len) self.selected = if (self.snapshot.len > 0) self.snapshot.len - 1 else 0;
+        self.clampSelection();
+    }
+
+    pub fn clampSelection(self: *State) void {
+        const count = self.visibleCount();
+        if (count == 0) {
+            self.selected = 0;
+            return;
+        }
+        if (self.selected >= count) self.selected = count - 1;
     }
 
     fn visibleAt(self: *State, index: usize) ?tasks.TaskInfo {
@@ -131,9 +140,10 @@ pub const State = struct {
     }
 
     pub fn openPicker(self: *State) void {
-        self.refresh();
         self.running_only = false;
+        self.refresh();
         self.selected = 0;
+        self.clampSelection();
         self.picker_open = true;
         self.closeTab();
     }
@@ -287,6 +297,7 @@ pub const State = struct {
         view.duration_ns = info.duration_ns;
         view.is_error = info.is_error;
         if (self.picker_open) self.refresh();
+        self.clampSelection();
     }
 
     pub fn onAgentEvent(
@@ -729,4 +740,42 @@ test "task ui picker snapshot sorts running tasks first" {
     var reversed = [_]tasks.TaskInfo{ make("running", .running, 10), make("done", .done, 100) };
     sortSnapshot(&reversed);
     try std.testing.expectEqualStrings("running", reversed[0].id);
+}
+
+test "task ui clamps selection after filtering shrinks visible rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var state = State.init(a);
+    defer state.deinit();
+    const infos = try a.alloc(tasks.TaskInfo, 2);
+    for (infos, 0..) |*info, i| {
+        info.* = .{
+            .id = try std.fmt.allocPrint(a, "t-{d}", .{i}),
+            .description = "running",
+            .subagent_type = "research",
+            .model_spec = "p/m",
+            .status = .running,
+            .background = false,
+            .movable = false,
+            .stats = .{},
+            .created_at = @intCast(i),
+            .started_at = 1,
+            .finished_at = null,
+            .duration_ns = 0,
+            .result_text = null,
+            .is_error = false,
+            .saved = false,
+        };
+    }
+    state.snapshot = infos;
+    state.running_only = true;
+    state.selected = 1;
+    try std.testing.expect(state.selectedInfo() != null);
+    state.snapshot[1].status = .done;
+    state.clampSelection();
+    try std.testing.expectEqual(@as(usize, 0), state.selected);
+    try std.testing.expect(state.selectedInfo() != null);
+    try std.testing.expectEqualStrings("t-0", state.selectedInfo().?.id);
+    state.snapshot = &.{};
 }

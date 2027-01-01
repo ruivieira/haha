@@ -619,7 +619,7 @@ pub fn handleEventWithPermission(
                 }
                 if (key.matches('r', .{ .ctrl = true })) {
                     s.task_ui.running_only = !s.task_ui.running_only;
-                    s.task_ui.selected = 0;
+                    s.task_ui.clampSelection();
                     return .Redraw;
                 }
                 if (key.matches('s', .{ .ctrl = true })) {
