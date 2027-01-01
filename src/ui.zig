@@ -560,8 +560,9 @@ pub const UiState = struct {
             self.repaint = true;
         }
         if (self.pending_permissions.items.len > 0) {
-            const next = self.pending_permissions.orderedRemove(0);
+            var next = self.pending_permissions.orderedRemove(0);
             self.installPermission(next.tool, next.scopes, next.label, next.id);
+            next.deinit(self.allocator);
         }
     }
 
@@ -3896,4 +3897,21 @@ test "ui background task result starts a turn when idle and injects when busy" {
         .deliver = true,
     } });
     try std.testing.expectEqual(@as(usize, 1), s.pending_background.items.len);
+}
+
+test "ui frees promoted permission requests once installed" {
+    const a = std.testing.allocator;
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    const scopes = [_][]const u8{"a"};
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes, .id = 1, .label = "one" } });
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes, .id = 2, .label = "two" } });
+    _ = s.onMsg(.{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes, .id = 3, .label = "three" } });
+    try std.testing.expectEqual(@as(u64, 1), s.permission_id);
+    s.clearPermission();
+    try std.testing.expectEqual(@as(u64, 2), s.permission_id);
+    s.clearPermission();
+    try std.testing.expectEqual(@as(u64, 3), s.permission_id);
+    s.clearPermission();
+    try std.testing.expect(!s.permissionPending());
 }
