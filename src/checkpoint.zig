@@ -159,12 +159,18 @@ fn optString(arena: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8)
     };
 }
 
-fn optInt(obj: std.json.ObjectMap, key: []const u8) i64 {
+fn optInt(obj: std.json.ObjectMap, key: []const u8) !i64 {
     const value = obj.get(key) orelse return 0;
     return switch (value) {
         .integer => |i| i,
-        .float => |f| @intFromFloat(f),
-        else => 0,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or f != @trunc(f)) return error.InvalidField;
+            const two_63: f64 = 9223372036854775808.0;
+            if (f < -two_63 or f >= two_63) return error.InvalidField;
+            break :blk @intFromFloat(f);
+        },
+        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return error.InvalidField,
+        else => error.InvalidField,
     };
 }
 
@@ -186,11 +192,11 @@ pub fn decode(allocator: std.mem.Allocator, text: []const u8) !Record {
     record.model_spec = try reqString(allocator, root, "model_spec");
     record.output_schema_json = try optString(allocator, root, "output_schema_json");
     record.structured_value_json = try optString(allocator, root, "structured_value_json");
-    record.created_at = optInt(root, "created_at");
-    record.updated_at = optInt(root, "updated_at");
-    record.turns = @intCast(@max(optInt(root, "turns"), 0));
-    record.tool_calls = @intCast(@max(optInt(root, "tool_calls"), 0));
-    record.failed_tool_calls = @intCast(@max(optInt(root, "failed_tool_calls"), 0));
+    record.created_at = try optInt(root, "created_at");
+    record.updated_at = try optInt(root, "updated_at");
+    record.turns = @intCast(@max(try optInt(root, "turns"), 0));
+    record.tool_calls = @intCast(@max(try optInt(root, "tool_calls"), 0));
+    record.failed_tool_calls = @intCast(@max(try optInt(root, "failed_tool_calls"), 0));
 
     var history: std.ArrayList(provider.Message) = .empty;
     errdefer {
@@ -445,4 +451,19 @@ test "checkpoint encode frees scratch json containers under leak detection" {
     const text = try encode(a, record);
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"t-mem\"") != null);
+}
+
+test "checkpoint decode rejects out-of-range numeric metadata" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const prefix = "{\"task_id\":\"t-1\",\"owner\":\"main\",\"description\":\"d\",\"prompt\":\"p\",\"subagent_type\":\"research\",\"model_spec\":\"test/model\",\"turns\":";
+    const suffix = "}";
+    for ([_][]const u8{ "1e100", "9223372036854775808", "1.5" }) |bad| {
+        const text = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, bad, suffix });
+        try std.testing.expectError(error.InvalidField, decode(a, text));
+    }
+    const ok = try std.fmt.allocPrint(a, "{s}2{s}", .{ prefix, suffix });
+    const decoded = try decode(a, ok);
+    try std.testing.expectEqual(@as(u64, 2), decoded.turns);
 }
