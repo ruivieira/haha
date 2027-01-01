@@ -42,7 +42,25 @@ pub const Message = struct {
             .tool_call_id = tool_call_id,
         };
     }
+
+    pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
+        allocator.free(self.role);
+        allocator.free(self.content);
+        for (self.tool_calls) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.kind);
+            allocator.free(tc.function.name);
+            allocator.free(tc.function.arguments);
+        }
+        allocator.free(self.tool_calls);
+        if (self.tool_call_id) |id| allocator.free(id);
+    }
 };
+
+pub fn freeMessages(allocator: std.mem.Allocator, messages: []const Message) void {
+    for (messages) |message| message.deinit(allocator);
+    allocator.free(messages);
+}
 
 pub const ToolCall = struct {
     id: []const u8,

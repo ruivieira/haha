@@ -36,8 +36,19 @@ pub const Session = struct {
         return .{ .allocator = allocator };
     }
 
-    pub fn clear(self: *Session) void {
+    fn freeHistory(self: *Session) void {
+        for (self.history.items) |message| message.deinit(self.allocator);
         self.history.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Session) void {
+        self.freeHistory();
+        self.history.deinit(self.allocator);
+        self.history = .empty;
+    }
+
+    pub fn clear(self: *Session) void {
+        self.freeHistory();
         self.gauge = context.Gauge.new();
     }
 
@@ -48,9 +59,11 @@ pub const Session = struct {
     pub fn beginUser(self: *Session, text: []const u8) !void {
         const message = provider.Message{
             .role = "user",
-            .content = try self.allocator.dupe(u8, text),
+            .content = text,
         };
-        try self.history.append(self.allocator, try message.clone(self.allocator));
+        const cloned = try message.clone(self.allocator);
+        errdefer cloned.deinit(self.allocator);
+        try self.history.append(self.allocator, cloned);
         const added = [_]provider.Message{message};
         self.gauge.append(&added);
     }
@@ -58,14 +71,16 @@ pub const Session = struct {
     pub fn rollbackUser(self: *Session) void {
         const n = self.history.items.len;
         if (n > 0 and std.mem.eql(u8, self.history.items[n - 1].role, "user")) {
-            const removed = [_]provider.Message{self.history.items[n - 1]};
-            const estimate = context.estimateMessageTokens(&removed);
+            const removed = self.history.items[n - 1];
+            const slice = [_]provider.Message{removed};
+            const estimate = context.estimateMessageTokens(&slice);
             if (estimate >= self.gauge.appended) {
                 self.gauge.appended = 0;
             } else {
                 self.gauge.appended = self.gauge.appended - estimate;
             }
             _ = self.history.pop();
+            removed.deinit(self.allocator);
         }
     }
 
@@ -83,10 +98,19 @@ pub const Session = struct {
         usage: ?provider.Usage,
         gauge: context.Gauge,
     ) !void {
-        self.history.clearRetainingCapacity();
-        for (messages) |message| {
-            try self.history.append(self.allocator, try message.clone(self.allocator));
+        var next: std.ArrayList(provider.Message) = .empty;
+        errdefer {
+            for (next.items) |message| message.deinit(self.allocator);
+            next.deinit(self.allocator);
         }
+        try next.ensureTotalCapacity(self.allocator, messages.len);
+        for (messages) |message| {
+            const cloned = try message.clone(self.allocator);
+            next.appendAssumeCapacity(cloned);
+        }
+        self.freeHistory();
+        self.history.deinit(self.allocator);
+        self.history = next;
         if (usage) |u| {
             self.addUsage(u);
         }
@@ -193,7 +217,7 @@ pub const Session = struct {
         );
         switch (result) {
             .ok => |outcome| {
-                self.history.clearRetainingCapacity();
+                self.freeHistory();
                 try self.history.appendSlice(self.allocator, outcome.messages);
                 if (outcome.usage) |u| {
                     self.addUsage(u);
@@ -391,6 +415,10 @@ test "slash command classification and shared session state" {
     try std.testing.expectEqual(SlashCommand.None, classify("/compact "));
 }
 
+fn appendOwned(s: *Session, message: provider.Message) !void {
+    try s.history.append(s.allocator, try message.clone(s.allocator));
+}
+
 test "session slash handlers update history and report usage" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -400,7 +428,7 @@ test "session slash handlers update history and report usage" {
     const out = capture.output();
 
     var s = Session.init(arena);
-    try s.history.append(arena, .{ .role = "user", .content = "hi" });
+    try appendOwned(&s, .{ .role = "user", .content = "hi" });
     s.usage = .{ .input = 10, .output = 5, .cache_read = 2 };
     s.gauge = .{ .measured = 42, .appended = 7 };
     try std.testing.expect(try s.handleSlash(.Usage, out));
@@ -497,8 +525,8 @@ test "session submit failure preserves existing history and gauge" {
     http_client.stubOnPost("/v1/chat/completions", 500, "boom");
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.history.append(arena, .{ .role = "user", .content = "prior question" });
-    try s.history.append(arena, .{ .role = "assistant", .content = "prior answer" });
+    try appendOwned(&s, .{ .role = "user", .content = "prior question" });
+    try appendOwned(&s, .{ .role = "assistant", .content = "prior answer" });
     s.gauge = .{ .measured = 123, .appended = 45 };
     try s.submit(std.testing.io, registry, testConfig(), system_prompt, "bad", out);
     try std.testing.expectEqual(@as(usize, 2), s.history.items.len);
@@ -533,8 +561,8 @@ test "session submit auto-compacts, reports notices, and persists gauge" {
     cfg.context_window = 8192;
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.history.append(arena, .{ .role = "user", .content = "old question" });
-    try s.history.append(arena, .{ .role = "assistant", .content = "old answer" });
+    try appendOwned(&s, .{ .role = "user", .content = "old question" });
+    try appendOwned(&s, .{ .role = "assistant", .content = "old answer" });
     s.gauge = .{ .measured = 5000, .appended = 0 };
     try s.submit(std.testing.io, registry, cfg, system_prompt, "current question", out);
     const current_user = [_]provider.Message{.{ .role = "user", .content = "current question" }};
@@ -663,8 +691,8 @@ test "session manual compact summarizes history and replaces state" {
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.history.append(arena, .{ .role = "user", .content = "first topic" });
-    try s.history.append(arena, .{ .role = "assistant", .content = "did work" });
+    try appendOwned(&s, .{ .role = "user", .content = "first topic" });
+    try appendOwned(&s, .{ .role = "assistant", .content = "did work" });
     s.usage = .{ .input = 5, .output = 3, .cache_read = 1 };
     s.gauge = .{ .measured = 900, .appended = 10 };
     try s.compact(registry, testConfig(), system_prompt, out);
@@ -710,8 +738,8 @@ test "session manual compact failure preserves state" {
     http_client.stubOnPost("/v1/chat/completions", 500, "boom");
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.history.append(arena, .{ .role = "user", .content = "first topic" });
-    try s.history.append(arena, .{ .role = "assistant", .content = "did work" });
+    try appendOwned(&s, .{ .role = "user", .content = "first topic" });
+    try appendOwned(&s, .{ .role = "assistant", .content = "did work" });
     s.usage = .{ .input = 5, .output = 3, .cache_read = 1 };
     s.gauge = .{ .measured = 900, .appended = 10 };
     try s.compact(registry, testConfig(), system_prompt, out);
@@ -753,4 +781,44 @@ fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
     const registry = try allocator.create(tool.Registry);
     registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
     return registry;
+}
+
+test "session owns history messages through begin finish clear and deinit" {
+    const a = std.testing.allocator;
+    var s = Session.init(a);
+    defer s.deinit();
+
+    try s.beginUser("hello");
+    try std.testing.expectEqual(@as(usize, 1), s.history.items.len);
+    try std.testing.expectEqualStrings("hello", s.history.items[0].content);
+    s.rollbackUser();
+    try std.testing.expectEqual(@as(usize, 0), s.history.items.len);
+
+    try s.beginUser("again");
+    const tool_calls = [_]provider.ToolCall{.{
+        .id = "c1",
+        .kind = "function",
+        .function = .{ .name = "bash", .arguments = "{\"command\":\"ls\"}" },
+    }};
+    const messages = [_]provider.Message{
+        .{ .role = "user", .content = "hi" },
+        .{
+            .role = "assistant",
+            .content = "done",
+            .tool_calls = tool_calls[0..],
+            .tool_call_id = "call-1",
+        },
+    };
+    try s.finishTurn(messages[0..], .{ .input = 3, .output = 2, .cache_read = 1 }, .{ .measured = 10, .appended = 4 });
+    try std.testing.expectEqual(@as(usize, 2), s.history.items.len);
+    try std.testing.expectEqualStrings("call-1", s.history.items[1].tool_call_id.?);
+    try std.testing.expectEqual(@as(usize, 1), s.history.items[1].tool_calls.len);
+    try std.testing.expectEqualStrings("bash", s.history.items[1].tool_calls[0].function.name);
+
+    try s.finishTurn(messages[0..1], null, .{});
+    try std.testing.expectEqual(@as(usize, 1), s.history.items.len);
+
+    s.clear();
+    try std.testing.expectEqual(@as(usize, 0), s.history.items.len);
+    try s.beginUser("tail");
 }
