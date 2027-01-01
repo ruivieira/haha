@@ -113,6 +113,10 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
     return switch (ev) {
         .ThinkingDelta => |e| .{ .ThinkingDelta = .{ .text = e.text } },
         .Delta => |e| .{ .Delta = .{ .text = e.text } },
+        .ToolPending => |e| .{ .ToolPending = .{
+            .id = e.id,
+            .name = e.name,
+        } },
         .ToolCall => |e| .{ .ToolCall = .{
             .id = e.id,
             .name = e.name,
@@ -462,6 +466,7 @@ fn testConfig() config.ResolvedConfig {
         .headers = &.{},
         .context_window = 131_072,
         .max_steps = null,
+        .max_retries = 0,
     };
 }
 

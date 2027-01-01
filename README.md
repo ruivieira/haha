@@ -99,7 +99,7 @@ Prompt history is kept in memory only for the current run and is not written to 
 
 ### Tool and thinking blocks
 
-Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a collapsed body viewport capped at three wrapped rows. A tool body shows its first three rows; a thinking body defaults to the last three and keeps following the tail while reasoning streams.
+Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a collapsed body viewport capped at three wrapped rows. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. A tool body shows its first three rows; a thinking body defaults to the last three and keeps following the tail while reasoning streams.
 
 Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · wheel scrolls · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
 
@@ -125,6 +125,9 @@ Located at `<config-dir>/providers.toml`. Every top-level table is examined; tab
 | `default_model` | Fallback model selection, as `<provider>/<model>` or similar model spec. |
 | `models` | Array of tables with `id` and optional `tier` (`strong`, `medium`, ...; defaults to `medium`). |
 | `context_window` | Context window in tokens. Accepted on the provider entry and on each `models` entry; a matching model entry overrides the provider entry. Unset (or non-positive, which is ignored and treated as unset) defaults to `131072` (128k) tokens. |
+| `max_retries` | Retries for a retryable failure (`429` or `5xx`) when nothing has streamed yet. Default `5`; `0` disables retries. |
+| `retry_base_ms` | Base delay between retries in milliseconds; doubles per attempt. Default `2000`. |
+| `retry_max_ms` | Cap on the retry delay in milliseconds. Default `60000`. |
 | `headers` | Sub-table of extra HTTP headers. Values may reference environment variables as `${VAR}`. Duplicate header names (case-insensitive) are rejected. |
 
 A custom `Authorization` header replaces the built-in `Bearer <api_key>` header.
@@ -158,13 +161,17 @@ The `config` command reports which source was used (`env:<NAME>`, `auth:<path>`,
 
 Each model request sends a `POST <base_url>/chat/completions` with `Authorization: Bearer <api_key>`, any configured headers, and the JSON body `{ "model": "<model>", "messages": [...], "stream": true, "stream_options": { "include_usage": true }, "tools": [...] }`. The messages include a transient system prompt and, inside an agentic turn, assistant messages with `tool_calls` plus `role: "tool"` result messages carrying `tool_call_id`. Non-2xx responses are reported with the status code and up to 4 KiB of the response body.
 
-The SSE stream is parsed incrementally:
+The SSE stream is parsed incrementally (events end on `LF`, `CRLF`, or a lone `CR`):
 
-- `choices[0].delta.content` chunks are rendered into the TUI transcript as they arrive (or written to stdout in line mode).
+- `choices[0].delta.content` (or `choices[0].message` when a provider sends no delta) chunks are rendered into the TUI transcript as they arrive (or written to stdout in line mode). Leading whitespace on the first non-empty text delta is trimmed.
+- Content may be a string or an array of `text` and `thinking` parts.
 - `choices[0].delta.reasoning_content` (or `delta.reasoning`) chunks are rendered as display-only thinking blocks.
-- `choices[0].delta.tool_calls` fragments are accumulated by index (merging non-empty `id` and `function.name`, appending `function.arguments`) and sorted into tool calls.
+- `choices[0].delta.tool_calls` fragments are accumulated by index (merging non-empty `id` and `function.name`, appending `function.arguments`) and sorted into tool calls. Providers that omit a call id get a synthetic one, and a call is announced to the TUI as soon as its name streams so the block appears before the arguments finish.
+- Malformed JSON chunks are skipped instead of failing the turn. An in-stream `data: {"error": ...}` frame becomes a provider error, with the status inferred from the error's `code`, `type`, or `metadata.error_type`.
 
-A response that contains neither text nor any tool call is reported as an error. Usage reported in SSE `usage` chunks is accumulated for the session (including cached prompt tokens from `prompt_tokens_details.cached_tokens` or DeepSeek's `prompt_cache_hit_tokens`) and summed across every model request in a tool turn before being shown by `/usage`; providers that ignore `stream_options` simply report no usage.
+A response that contains neither text nor any tool call is reported as an error. The latest SSE `usage` chunk wins (including cached prompt tokens from `prompt_tokens_details.cached_tokens` or DeepSeek's `prompt_cache_hit_tokens`) and request usage is summed across every model request in a tool turn before being shown by `/usage`; providers that ignore `stream_options` simply report no usage.
+
+Retryable failures (`429` and `5xx`) are retried with bounded exponential backoff only when nothing has streamed for that attempt (`max_retries`, `retry_base_ms`, `retry_max_ms` on the provider entry); once any delta, reasoning, or tool-start event has gone out, the attempt is not replayed.
 
 ### System prompt and instruction files
 

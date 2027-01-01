@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Streaming tool calls now emit a pending event as soon as the tool name streams, so the TUI shows the tool block before its arguments finish. Providers that omit tool-call ids get synthetic ids, and unnamed calls get a placeholder name.
+- Retryable provider failures (`429` and `5xx`) are retried with bounded exponential backoff when nothing has streamed yet, configured per provider with `max_retries`, `retry_base_ms`, and `retry_max_ms`.
+
+### Changed
+
+- SSE streaming now matches nigiri's behaviour: lone `CR`, `LF`, and `CRLF` line endings, tolerant skipping of malformed JSON chunks, in-stream `{"error": ...}` frames surfaced as provider errors with inferred statuses, `choices[0].message` as a `delta` fallback, content arrays with `text`/`thinking` parts, leading whitespace trimmed from the first text delta, and the latest usage chunk winning over earlier cumulative ones.
+
 ## [0.0.1] - 2027-01-01
 
 ### Added

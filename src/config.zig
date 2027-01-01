@@ -10,6 +10,9 @@ const test_support = @import("test_support.zig");
 const toml = @import("toml.zig");
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 131_072;
+pub const DEFAULT_MAX_RETRIES: u32 = 5;
+pub const DEFAULT_RETRY_BASE_MS: u64 = 2_000;
+pub const DEFAULT_RETRY_MAX_MS: u64 = 60_000;
 
 pub const Header = struct {
     name: []const u8,
@@ -32,6 +35,9 @@ pub const ProviderEntry = struct {
     headers: []const Header,
     models: []const ModelEntry,
     context_window: u64,
+    max_retries: u32 = DEFAULT_MAX_RETRIES,
+    retry_base_ms: u64 = DEFAULT_RETRY_BASE_MS,
+    retry_max_ms: u64 = DEFAULT_RETRY_MAX_MS,
 };
 
 pub const ResolvedConfig = struct {
@@ -45,6 +51,9 @@ pub const ResolvedConfig = struct {
     headers: []const Header,
     context_window: u64,
     max_steps: ?u64,
+    max_retries: u32 = DEFAULT_MAX_RETRIES,
+    retry_base_ms: u64 = DEFAULT_RETRY_BASE_MS,
+    retry_max_ms: u64 = DEFAULT_RETRY_MAX_MS,
 };
 
 pub const KeyResolution = struct {
@@ -100,6 +109,20 @@ fn parse_context_window(raw: ?i64) u64 {
         if (n > 0) return @intCast(n);
     }
     return 0;
+}
+
+fn parse_nonneg_u32(raw: ?i64, default: u32) u32 {
+    if (raw) |n| {
+        if (n >= 0) return std.math.cast(u32, n) orelse default;
+    }
+    return default;
+}
+
+fn parse_nonneg_u64(raw: ?i64, default: u64) u64 {
+    if (raw) |n| {
+        if (n >= 0) return @intCast(n);
+    }
+    return default;
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +200,9 @@ pub fn parse_providers(allocator: std.mem.Allocator, text: []const u8) Result([]
             .err => |e| return .{ .err = e },
         };
         const context_window = parse_context_window(val.getInt("context_window"));
+        const max_retries = parse_nonneg_u32(val.getInt("max_retries"), DEFAULT_MAX_RETRIES);
+        const retry_base_ms = parse_nonneg_u64(val.getInt("retry_base_ms"), DEFAULT_RETRY_BASE_MS);
+        const retry_max_ms = parse_nonneg_u64(val.getInt("retry_max_ms"), DEFAULT_RETRY_MAX_MS);
         providers.append(allocator, .{
             .slug = entry.key,
             .protocol = val.getStr("protocol") orelse "",
@@ -187,6 +213,9 @@ pub fn parse_providers(allocator: std.mem.Allocator, text: []const u8) Result([]
             .headers = headers,
             .models = models,
             .context_window = context_window,
+            .max_retries = max_retries,
+            .retry_base_ms = retry_base_ms,
+            .retry_max_ms = retry_max_ms,
         }) catch return .{ .err = "out of memory" };
     }
     if (providers.items.len == 0) return .{ .ok = &[_]ProviderEntry{} };
@@ -747,6 +776,9 @@ pub fn resolve(
         .headers = headers,
         .context_window = context_window,
         .max_steps = max_steps,
+        .max_retries = provider.max_retries,
+        .retry_base_ms = provider.retry_base_ms,
+        .retry_max_ms = provider.retry_max_ms,
     } };
 }
 
@@ -1437,4 +1469,32 @@ test "header expansion rejects unset variables and duplicate header names case-i
     try std.testing.expectEqualStrings("Bearer secret-token", resolved[0].value);
     try std.testing.expectEqualStrings("X-Other", resolved[1].name);
     try std.testing.expectEqualStrings("plain", resolved[1].value);
+}
+
+test "providers.toml parses retry settings with defaults" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text =
+        \\[one]
+        \\protocol = "openai"
+        \\base_url = "https://one.test/v1"
+        \\max_retries = 2
+        \\retry_base_ms = 10
+        \\retry_max_ms = 50
+        \\
+        \\[two]
+        \\protocol = "openai"
+        \\base_url = "https://two.test/v1"
+        \\
+    ;
+    const providers = try unwrapOk([]const ProviderEntry, parse_providers(arena, text));
+    try std.testing.expectEqual(@as(usize, 2), providers.len);
+    try std.testing.expectEqual(@as(u32, 2), providers[0].max_retries);
+    try std.testing.expectEqual(@as(u64, 10), providers[0].retry_base_ms);
+    try std.testing.expectEqual(@as(u64, 50), providers[0].retry_max_ms);
+    try std.testing.expectEqual(DEFAULT_MAX_RETRIES, providers[1].max_retries);
+    try std.testing.expectEqual(DEFAULT_RETRY_BASE_MS, providers[1].retry_base_ms);
+    try std.testing.expectEqual(DEFAULT_RETRY_MAX_MS, providers[1].retry_max_ms);
 }
