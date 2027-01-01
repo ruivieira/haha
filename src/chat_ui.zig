@@ -460,16 +460,32 @@ pub fn run(
     var ui_queue = UiQueue.init(allocator, io);
     defer ui_queue.deinit();
 
+    var tty_live = true;
+    var vx_live = true;
+    var loop_live = true;
+    var resize_live = true;
+    var ticker_live = true;
+    var worker_live = true;
+
     var tty_buffer: [8192]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buffer);
-    defer tty.deinit();
+    errdefer if (tty_live) {
+        tty_live = false;
+        tty.deinit();
+    };
 
     var vx = try vaxis.init(io, allocator, env_map, .{});
-    defer vx.deinit(allocator, tty.writer());
+    errdefer if (vx_live) {
+        vx_live = false;
+        vx.deinit(allocator, tty.writer());
+    };
 
     var loop = tui.Loop.init(io, &tty, &vx);
     try loop.start();
-    defer loop.stop();
+    errdefer if (loop_live) {
+        loop_live = false;
+        loop.stop();
+    };
 
     try vx.enterAltScreen(tty.writer());
     vx.setPasteAllocator(allocator);
@@ -477,7 +493,10 @@ pub fn run(
     try vx.setMouseMode(tty.writer(), true);
     try vx.setTitle(tty.writer(), "haha");
     try loop.installResizeHandler();
-    defer loop.uninstallResizeHandler();
+    errdefer if (resize_live) {
+        resize_live = false;
+        loop.uninstallResizeHandler();
+    };
     try vx.queryTerminal(tty.writer(), std.Io.Duration.fromSeconds(1));
 
     const theme = tui.Theme.dark(colorDepthFor(env_map, &vx));
@@ -495,21 +514,56 @@ pub fn run(
         .ui_queue = &ui_queue,
         .wake = waker,
     };
+
+    var tick_stop = std.atomic.Value(bool).init(false);
+    var ticker_ctx = Ticker{ .io = io, .loop = &loop, .stop = &tick_stop };
+    const ticker = try std.Thread.spawn(.{}, Ticker.run, .{&ticker_ctx});
+    errdefer if (ticker_live) {
+        ticker_live = false;
+        tick_stop.store(true, .release);
+        ticker.join();
+    };
+
     const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
-    defer {
+    errdefer if (worker_live) {
+        worker_live = false;
         ctx.stop.store(true, .release);
         channel.close(io);
         waker.wake();
         janet.interrupt();
         worker.join();
-    }
+    };
 
-    var tick_stop = std.atomic.Value(bool).init(false);
-    var ticker_ctx = Ticker{ .io = io, .loop = &loop, .stop = &tick_stop };
-    const ticker = try std.Thread.spawn(.{}, Ticker.run, .{&ticker_ctx});
     defer {
-        tick_stop.store(true, .release);
-        ticker.join();
+        if (ticker_live) {
+            ticker_live = false;
+            tick_stop.store(true, .release);
+            ticker.join();
+        }
+        if (resize_live) {
+            resize_live = false;
+            loop.uninstallResizeHandler();
+        }
+        if (loop_live) {
+            loop_live = false;
+            loop.stop();
+        }
+        if (vx_live) {
+            vx_live = false;
+            vx.deinit(allocator, tty.writer());
+        }
+        if (tty_live) {
+            tty_live = false;
+            tty.deinit();
+        }
+        if (worker_live) {
+            worker_live = false;
+            ctx.stop.store(true, .release);
+            channel.close(io);
+            waker.wake();
+            janet.interrupt();
+            worker.join();
+        }
     }
 
     var running = true;
