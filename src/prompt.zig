@@ -87,8 +87,10 @@ pub fn panelHeight(s: *const PromptState, rows: u16) u16 {
     return boxHeight(s, rows) + 2;
 }
 
-fn skipColumns(line: []const u8, skip: u64, wm: vaxis.gwidth.Method) []const u8 {
-    if (skip == 0) return line;
+const SkipResult = struct { text: []const u8, pad: u64 };
+
+fn skipColumns(line: []const u8, skip: u64, wm: vaxis.gwidth.Method) SkipResult {
+    if (skip == 0) return .{ .text = line, .pad = 0 };
     var consumed: usize = 0;
     var col: u64 = 0;
     var it = vaxis.unicode.graphemeIterator(line);
@@ -97,10 +99,11 @@ fn skipColumns(line: []const u8, skip: u64, wm: vaxis.gwidth.Method) []const u8 
         const bytes = g.bytes(line);
         const raw = input.graphemeWidth(bytes, wm);
         const gw: u64 = if (raw == 0) 1 else raw;
-        consumed += bytes.len;
+        consumed = g.start + g.len;
         col += gw;
     }
-    return line[consumed..];
+    const pad: u64 = if (col > skip) col - skip else 0;
+    return .{ .text = line[consumed..], .pad = pad };
 }
 
 pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
@@ -150,9 +153,18 @@ pub fn draw(state: *PromptState, win: vaxis.Window, th: tui.Theme) void {
             const line_idx = sy + @as(u64, row);
             if (line_idx >= total_lines) break;
             const line = state.input.lineSlice(line_idx);
-            const visible = skipColumns(line, sx, wm);
-            if (visible.len != 0) {
-                tui.printRow(inner, row, &.{.{ .text = visible, .style = text_style }});
+            const vis = skipColumns(line, sx, wm);
+            if (vis.text.len != 0) {
+                if (vis.pad == 0) {
+                    tui.printRow(inner, row, &.{.{ .text = vis.text, .style = text_style }});
+                } else if (vis.pad < inner.width) {
+                    const pad: u16 = @intCast(vis.pad);
+                    const shifted = inner.child(.{
+                        .x_off = pad,
+                        .width = inner.width - pad,
+                    });
+                    tui.printRow(shifted, row, &.{.{ .text = vis.text, .style = text_style }});
+                }
             }
         }
     }
@@ -497,6 +509,26 @@ test "prompt draw shows placeholder border text hint and scrolls long input" {
     try std.testing.expect(app.contains("line9"));
     try std.testing.expect(!app.contains("line0"));
     try std.testing.expect(app.contains("model/hint text"));
+}
+
+test "prompt draw keeps a blank column when scrolling into a wide grapheme" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = PromptState.new(a, "hint");
+    try s.input.setText("中abc");
+    var app = tui.TestApp(PromptMsg).new(a, 9, 12);
+    defer app.deinit();
+    try app.drawWith(&s, drawPrompt);
+    const input_row = app.row(8);
+    try std.testing.expect(std.mem.indexOf(u8, input_row, " abc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, input_row, "中") == null);
+    const abc_idx = std.mem.indexOf(u8, input_row, "abc").?;
+    try std.testing.expectEqual(@as(u8, ' '), input_row[abc_idx - 1]);
+    try std.testing.expect(app.screen.cursor_vis);
+    try std.testing.expectEqual(@as(u16, 6), app.screen.cursor.col);
+    try std.testing.expectEqual(@as(u16, 8), app.screen.cursor.row);
 }
 
 test "prompt owns hint history draft and submission" {
