@@ -1,7 +1,7 @@
 //! Chat transcript UI state and drawing, ported from Blood's `haha.ui`.
 
 const std = @import("std");
-const terminal = @import("terminal.zig");
+const vaxis = @import("vaxis");
 const tui = @import("tui.zig");
 const textlib = @import("text.zig");
 const markdown = @import("markdown.zig");
@@ -1035,7 +1035,7 @@ fn appendEntry(
     width: u64,
     method: textlib.WidthMethod,
 ) void {
-    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const safe = textlib.sanitize(allocator, src) catch @panic("out of memory");
     const label_w = textlib.strWidthWith(label, method);
     const content_w: u64 = if (width > label_w) width - label_w else 1;
     const indent = spaces(allocator, label_w);
@@ -1073,7 +1073,7 @@ fn appendAssistant(
     const label_w = textlib.strWidthWith(label, method);
     const content_w: u64 = if (width > label_w) width - label_w else 1;
     const indent = spaces(allocator, label_w);
-    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const safe = textlib.sanitize(allocator, src) catch @panic("out of memory");
     const md_lines = markdown.render(allocator, safe, content_w, method) catch @panic("out of memory");
     if (md_lines.len == 0) {
         const row_md = markdown.Line.blank();
@@ -1128,7 +1128,7 @@ fn wrapBody(
     method: textlib.WidthMethod,
 ) []const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
-    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const safe = textlib.sanitize(allocator, src) catch @panic("out of memory");
     const body = trimEndNewlines(allocator, safe);
     if (body.len == 0) return rows.items;
     var at: u64 = 0;
@@ -1286,7 +1286,7 @@ fn appendThinkingBlock(
     body_w: u64,
     method: textlib.WidthMethod,
 ) u64 {
-    const safe = terminal.sanitize(allocator, src) catch @panic("out of memory");
+    const safe = textlib.sanitize(allocator, src) catch @panic("out of memory");
     const md_lines = markdown.render(allocator, safe, body_w, method) catch @panic("out of memory");
     var rows: std.ArrayList(BodyRow) = .empty;
     for (md_lines) |md_line| {
@@ -1363,45 +1363,45 @@ fn markdownToneInk(tone: syntax.Tone) tui.Ink {
     };
 }
 
-pub fn markdownEmphasisStyle(base: tui.Style, emphasis: markdown.Emphasis) tui.Style {
+pub fn markdownEmphasisStyle(base: vaxis.Style, emphasis: markdown.Emphasis) vaxis.Style {
     if (emphasis.isEmpty()) return base;
     var out = base;
     if (emphasis.bold) out.bold = true;
     if (emphasis.italic) out.italic = true;
-    if (emphasis.strike) out.strike = true;
-    if (emphasis.underline) out.underline = true;
+    if (emphasis.strike) out.strikethrough = true;
+    if (emphasis.underline) out.ul_style = .single;
     return out;
 }
 
 pub fn markdownStyleForToken(
     token: markdown.StyleToken,
     emphasis: markdown.Emphasis,
-    base: tui.Style,
+    base: vaxis.Style,
     preserve_base_color: bool,
     th: tui.Theme,
-) tui.Style {
+) vaxis.Style {
     _ = preserve_base_color;
     switch (token) {
         .Text => return markdownEmphasisStyle(base, emphasis),
         .Heading => {
-            var heading_base = tui.Style.fromPen(th.title);
+            var heading_base = th.title;
             heading_base.bold = true;
             return markdownEmphasisStyle(heading_base, emphasis);
         },
         .InlineCode => {
             var style = markdownEmphasisStyle(base, emphasis);
-            style.foreground = th.link.foreground;
+            style.fg = th.link.fg;
             return style;
         },
         .Highlight => |hit| {
             const ink = markdownToneInk(hit.tone);
-            const style = tui.Style.fromPen(th.ink(ink));
+            const style = th.ink(ink);
             return markdownEmphasisStyle(style, emphasis);
         },
-        .CodeBar => return tui.Style.fromPen(th.faint),
-        .ListMarker => return tui.Style.fromPen(th.accent),
-        .TableBorder => return .{ .foreground = th.border.foreground },
-        .HorizontalRule => return tui.Style.fromPen(th.faint),
+        .CodeBar => return th.faint,
+        .ListMarker => return th.accent,
+        .TableBorder => return .{ .fg = th.border.fg },
+        .HorizontalRule => return th.faint,
     }
 }
 
@@ -1409,24 +1409,23 @@ pub fn markdownStyleForToken(
 // Drawing
 // ============================================================================
 
-pub fn draw(s: *UiState, v: *tui.View(UiMsg)) void {
-    const cols = v.width();
-    const rows = v.height();
+pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
+    const cols = win.width;
+    const rows = win.height;
     const prompt_h = prompt.panelHeight(&s.prompt, rows);
     const view_h: u16 = if (rows > prompt_h) rows - prompt_h else 0;
     const wrap_w: u16 = if (cols > 2) cols - 2 else 1;
-    ensureLines(s, wrap_w, v.widthMethod());
+    ensureLines(s, wrap_w, tui.widthMethodFor(win.screen.width_method));
     updateScroll(s, view_h);
-    const th = v.theme();
-    const now = v.now();
     const focused = s.focused_block;
-    v.openColKeyed("root", .{ .width = .fill, .height = .fill });
-    v.openColKeyed("transcript", .{
-        .width = .fill,
-        .height = .fill,
-        .padding = tui.Insets.x(1),
-        .clip = true,
+    const transcript = win.child(.{
+        .x_off = 1,
+        .y_off = 0,
+        .width = wrap_w,
+        .height = view_h,
     });
+    var segs: std.ArrayList(vaxis.Segment) = .empty;
+    defer segs.deinit(s.allocator);
     const total: u64 = @intCast(s.lines.items.len);
     const start = s.scroll;
     const end: u64 = if (start >= total)
@@ -1437,11 +1436,11 @@ pub fn draw(s: *UiState, v: *tui.View(UiMsg)) void {
         total;
     var i = start;
     while (i < end) : (i += 1) {
-        drawLine(v, s.lines.items[@intCast(i)], th, now, focused);
+        segs.clearRetainingCapacity();
+        const row: u16 = @intCast(i - start);
+        drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
     }
-    v.end();
-    prompt.draw(UiMsg, &s.prompt, v);
-    v.end();
+    prompt.draw(&s.prompt, win, th);
 }
 
 fn blockIsFocused(line: Line, focused: ?u64) bool {
@@ -1451,146 +1450,181 @@ fn blockIsFocused(line: Line, focused: ?u64) bool {
     return false;
 }
 
+fn appendSegment(
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    style: vaxis.Style,
+) void {
+    if (text.len == 0) return;
+    segs.append(allocator, .{ .text = text, .style = style }) catch {};
+}
+
 fn drawMarkdownLine(
-    v: *tui.View(UiMsg),
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    transcript: vaxis.Window,
+    row: u16,
     prefix: []const u8,
     md: markdown.Line,
-    base_style: tui.Style,
-    prefix_style: tui.Style,
-    fill_bg: ?tui.Color,
+    base_style: vaxis.Style,
+    prefix_style: vaxis.Style,
+    fill_bg: ?vaxis.Color,
     th: tui.Theme,
 ) void {
-    var base: tui.Style = base_style;
+    var base: vaxis.Style = base_style;
     switch (md.kind) {
         .Heading => {
-            base = tui.Style.fromPen(th.title);
+            base = th.title;
             base.bold = true;
         },
         .Code => {
-            base = tui.Style.plain();
+            base = .{};
         },
         else => {
             base = base_style;
         },
     }
-    const effective_prefix = if (fill_bg) |bg| tui.withBackground(prefix_style, bg) else prefix_style;
-    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = fill_bg });
-    if (prefix.len != 0) {
-        v.span(prefix, effective_prefix);
-    }
+    var effective_prefix = prefix_style;
+    if (fill_bg) |bg| effective_prefix.bg = bg;
+    if (prefix.len != 0) appendSegment(segs, allocator, prefix, effective_prefix);
     for (md.spans) |sp| {
         var style = markdownStyleForToken(sp.style, sp.emphasis, base, false, th);
-        if (fill_bg) |bg| style = tui.withBackground(style, bg);
-        v.span(sp.text, style);
+        if (fill_bg) |bg| style.bg = bg;
+        appendSegment(segs, allocator, sp.text, style);
     }
-    v.endRich();
+    tui.printRow(transcript, row, segs.items);
 }
 
-fn drawLine(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: ?u64) void {
+fn drawLine(
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    transcript: vaxis.Window,
+    row: u16,
+    line: Line,
+    th: tui.Theme,
+    now: u64,
+    focused: ?u64,
+) void {
     switch (line.kind) {
-        .Blank => v.spacer(.fill, tui.fixed(1)),
-        .User => drawRoleLine(v, line, th.accent.foreground, th.text.foreground),
+        .Blank => {},
+        .User => drawRoleLine(segs, allocator, transcript, row, line, th.accent.fg, th.text.fg),
         .Assistant => {
             if (line.md) |md| {
-                const base = tui.Style{ .foreground = th.text.foreground };
-                const prefix_style = tui.Style{ .foreground = th.ok.foreground, .bold = true };
-                drawMarkdownLine(v, line.prefix, md, base, prefix_style, null, th);
+                const base = vaxis.Style{ .fg = th.text.fg };
+                const prefix_style = vaxis.Style{ .fg = th.ok.fg, .bold = true };
+                drawMarkdownLine(segs, allocator, transcript, row, line.prefix, md, base, prefix_style, null, th);
             } else {
-                drawRoleLine(v, line, th.ok.foreground, th.text.foreground);
+                drawRoleLine(segs, allocator, transcript, row, line, th.ok.fg, th.text.fg);
             }
         },
-        .System => v.textUntrusted(line.text, .{
-            .foreground = th.quiet.foreground,
+        .System => tui.printRow(transcript, row, &.{.{ .text = line.text, .style = .{
+            .fg = th.quiet.fg,
             .dim = true,
-            .width = .fill,
-            .height = tui.fixed(1),
-        }),
-        .Pending => v.textUntrusted(line.text, .{
-            .foreground = th.quiet.foreground,
+        } }}),
+        .Pending => tui.printRow(transcript, row, &.{.{ .text = line.text, .style = .{
+            .fg = th.quiet.fg,
             .italic = true,
-            .width = .fill,
-            .height = tui.fixed(1),
-        }),
-        .Error => v.textUntrusted(line.text, .{
-            .foreground = th.danger.foreground,
-            .width = .fill,
-            .height = tui.fixed(1),
-        }),
-        .ToolHeader, .ThinkingHeader => drawBlockHeader(v, line, th, now, blockIsFocused(line, focused)),
+        } }}),
+        .Error => tui.printRow(transcript, row, &.{.{ .text = line.text, .style = .{
+            .fg = th.danger.fg,
+        } }}),
+        .ToolHeader, .ThinkingHeader => drawBlockHeader(segs, allocator, transcript, row, line, th, now, blockIsFocused(line, focused)),
         .ToolBody => {
-            const style = tui.withBackground(tui.Style{ .foreground = th.text.foreground }, th.block_bg);
-            drawStyledLine(v, line, style, th.block_bg);
+            tui.fillRow(transcript, row, .{ .bg = th.block_bg });
+            const style = vaxis.Style{ .fg = th.text.fg, .bg = th.block_bg };
+            drawStyledLine(segs, allocator, transcript, row, line, style);
         },
         .ThinkingBody => {
+            tui.fillRow(transcript, row, .{ .bg = th.block_bg });
             if (line.md) |md| {
-                const style = tui.Style{ .foreground = th.quiet.foreground };
-                drawMarkdownLine(v, line.prefix, md, style, style, th.block_bg, th);
+                const style = vaxis.Style{ .fg = th.quiet.fg };
+                drawMarkdownLine(segs, allocator, transcript, row, line.prefix, md, style, style, th.block_bg, th);
             } else {
-                const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground }, th.block_bg);
-                drawStyledLine(v, line, style, th.block_bg);
+                const style = vaxis.Style{ .fg = th.quiet.fg, .bg = th.block_bg };
+                drawStyledLine(segs, allocator, transcript, row, line, style);
             }
         },
         .ToolFooter => {
-            const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
-            drawStyledLine(v, line, style, th.block_bg);
+            tui.fillRow(transcript, row, .{ .bg = th.block_bg });
+            const style = vaxis.Style{ .fg = th.quiet.fg, .dim = true, .bg = th.block_bg };
+            drawStyledLine(segs, allocator, transcript, row, line, style);
         },
         .ThinkingFooter => {
-            const style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
-            drawStyledLine(v, line, style, th.block_bg);
+            tui.fillRow(transcript, row, .{ .bg = th.block_bg });
+            const style = vaxis.Style{ .fg = th.quiet.fg, .dim = true, .bg = th.block_bg };
+            drawStyledLine(segs, allocator, transcript, row, line, style);
         },
     }
 }
 
-fn drawStyledLine(v: *tui.View(UiMsg), line: Line, style: tui.Style, fill_bg: ?tui.Color) void {
-    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = fill_bg });
-    v.span(line.prefix, style);
-    v.span(line.text, style);
-    v.endRich();
+fn drawStyledLine(
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    transcript: vaxis.Window,
+    row: u16,
+    line: Line,
+    style: vaxis.Style,
+) void {
+    appendSegment(segs, allocator, line.prefix, style);
+    appendSegment(segs, allocator, line.text, style);
+    tui.printRow(transcript, row, segs.items);
 }
 
 fn drawRoleLine(
-    v: *tui.View(UiMsg),
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    transcript: vaxis.Window,
+    row: u16,
     line: Line,
-    label_color: tui.Color,
-    text_color: tui.Color,
+    label_color: vaxis.Color,
+    text_color: vaxis.Color,
 ) void {
-    const label_style = tui.Style{ .foreground = label_color, .bold = true };
-    const text_style = tui.Style{ .foreground = text_color };
-    v.rich(.{ .width = .fill, .height = tui.fixed(1) });
-    v.span(line.prefix, label_style);
-    v.span(line.text, text_style);
-    v.endRich();
+    const label_style = vaxis.Style{ .fg = label_color, .bold = true };
+    const text_style = vaxis.Style{ .fg = text_color };
+    appendSegment(segs, allocator, line.prefix, label_style);
+    appendSegment(segs, allocator, line.text, text_style);
+    tui.printRow(transcript, row, segs.items);
 }
 
-fn drawBlockHeader(v: *tui.View(UiMsg), line: Line, th: tui.Theme, now: u64, focused: bool) void {
+fn drawBlockHeader(
+    segs: *std.ArrayList(vaxis.Segment),
+    allocator: std.mem.Allocator,
+    transcript: vaxis.Window,
+    row: u16,
+    line: Line,
+    th: tui.Theme,
+    now: u64,
+    focused: bool,
+) void {
+    tui.fillRow(transcript, row, .{ .bg = th.block_bg });
     const spinner = tui.kit.spinnerGlyph(now / SPINNER_TICK_NS, .Braille);
     const glyph: []const u8 = switch (line.status) {
         .Running => spinner,
         else => "●",
     };
-    const indicator_color: tui.Color = if (line.kind == .ToolHeader)
+    const indicator_color: vaxis.Color = if (line.kind == .ToolHeader)
         switch (line.status) {
-            .Running => th.accent.foreground,
-            .Ok => th.ok.foreground,
-            .Error => th.danger.foreground,
+            .Running => th.accent.fg,
+            .Ok => th.ok.fg,
+            .Error => th.danger.fg,
         }
     else switch (line.status) {
-        .Running => th.accent.foreground,
-        .Ok => th.quiet.foreground,
-        .Error => th.quiet.foreground,
+        .Running => th.accent.fg,
+        .Ok => th.quiet.fg,
+        .Error => th.quiet.fg,
     };
-    const indicator_style = tui.withBackground(tui.Style{ .foreground = indicator_color, .bold = true }, th.block_bg);
-    const label_style = tui.withBackground(tui.Style{ .foreground = th.accent.foreground, .bold = true, .reverse = focused }, th.block_bg);
-    const annotation_style = tui.withBackground(tui.Style{ .foreground = th.quiet.foreground, .dim = true }, th.block_bg);
-    v.rich(.{ .width = .fill, .height = tui.fixed(1), .fill_background = th.block_bg });
-    v.span(glyph, indicator_style);
-    v.span(" ", indicator_style);
-    v.span(line.text, label_style);
+    const indicator_style = vaxis.Style{ .fg = indicator_color, .bold = true, .bg = th.block_bg };
+    const label_style = vaxis.Style{ .fg = th.accent.fg, .bold = true, .reverse = focused, .bg = th.block_bg };
+    const annotation_style = vaxis.Style{ .fg = th.quiet.fg, .dim = true, .bg = th.block_bg };
+    appendSegment(segs, allocator, glyph, indicator_style);
+    appendSegment(segs, allocator, " ", indicator_style);
+    appendSegment(segs, allocator, line.text, label_style);
     if (line.annotation.len != 0) {
-        v.span(" ", annotation_style);
-        v.span(line.annotation, annotation_style);
+        appendSegment(segs, allocator, " ", annotation_style);
+        appendSegment(segs, allocator, line.annotation, annotation_style);
     }
-    v.endRich();
+    tui.printRow(transcript, row, segs.items);
 }
 
 // ============================================================================
@@ -2346,19 +2380,19 @@ fn testFindRow(app: anytype, needle: []const u8) !u64 {
     return error.TestUnexpectedResult;
 }
 
-fn testExpectBlockBg(app: anytype, row: u64, bg: tui.Color) !void {
+fn testExpectBlockBg(app: anytype, row: u64, bg: vaxis.Color) !void {
     const cols: u64 = @intCast(app.cols);
     var col: u64 = 1;
     while (col + 1 < cols) : (col += 1) {
-        try std.testing.expect(tui.Color.eql(app.styleAt(col, row).background, bg));
+        try std.testing.expect(vaxis.Color.eql(app.styleAt(col, row).bg, bg));
     }
 }
 
-fn testExpectNoBlockBg(app: anytype, row: u64, bg: tui.Color) !void {
+fn testExpectNoBlockBg(app: anytype, row: u64, bg: vaxis.Color) !void {
     const cols: u64 = @intCast(app.cols);
     var col: u64 = 0;
     while (col < cols) : (col += 1) {
-        try std.testing.expect(!tui.Color.eql(app.styleAt(col, row).background, bg));
+        try std.testing.expect(!vaxis.Color.eql(app.styleAt(col, row).bg, bg));
     }
 }
 
@@ -2384,7 +2418,7 @@ test "ui tool and thinking blocks paint background across rows" {
     defer app.deinit();
     try app.drawWith(&s, draw);
     const th = app.theme;
-    try std.testing.expect(!tui.Color.eql(th.block_bg, .default));
+    try std.testing.expect(!vaxis.Color.eql(th.block_bg, .default));
 
     try testExpectNoBlockBg(&app, try testFindRow(&app, "run"), th.block_bg);
     try testExpectNoBlockBg(&app, try testFindRow(&app, "Done"), th.block_bg);
@@ -2489,7 +2523,7 @@ test "ui assistant markdown prefix placement and continuation alignment" {
 
 test "ui markdown style mapping helpers" {
     const th = tui.Theme.dark(.Truecolor);
-    const base = tui.Style{ .foreground = th.text.foreground };
+    const base = vaxis.Style{ .fg = th.text.fg };
     const heading = markdownStyleForToken(
         .Heading,
         markdown.Emphasis.boldItalic(),
@@ -2497,7 +2531,7 @@ test "ui markdown style mapping helpers" {
         true,
         th,
     );
-    try std.testing.expect(tui.Color.eql(heading.foreground, th.title.foreground));
+    try std.testing.expect(vaxis.Color.eql(heading.fg, th.title.fg));
     try std.testing.expect(heading.bold and heading.italic);
 
     const txt = markdownStyleForToken(
@@ -2507,7 +2541,7 @@ test "ui markdown style mapping helpers" {
         false,
         th,
     );
-    try std.testing.expect(tui.Color.eql(txt.foreground, base.foreground) and txt.italic and !txt.bold);
+    try std.testing.expect(vaxis.Color.eql(txt.fg, base.fg) and txt.italic and !txt.bold);
 
     const inline_style = markdownStyleForToken(
         .InlineCode,
@@ -2516,7 +2550,7 @@ test "ui markdown style mapping helpers" {
         false,
         th,
     );
-    try std.testing.expect(tui.Color.eql(inline_style.foreground, th.link.foreground) and inline_style.bold);
+    try std.testing.expect(vaxis.Color.eql(inline_style.fg, th.link.fg) and inline_style.bold);
 
     const kw = markdownStyleForToken(
         .{ .Highlight = .{ .tone = .Keyword } },
@@ -2525,8 +2559,8 @@ test "ui markdown style mapping helpers" {
         false,
         th,
     );
-    const expected = tui.Style.fromPen(th.ink(.{ .Code = .{ .tok = .Keyword } }));
-    try std.testing.expect(tui.Style.eql(kw, expected));
+    const expected = th.ink(.{ .Code = .{ .tok = .Keyword } });
+    try std.testing.expect(vaxis.Style.eql(kw, expected));
 
     const bar = markdownStyleForToken(
         .CodeBar,
@@ -2535,7 +2569,7 @@ test "ui markdown style mapping helpers" {
         false,
         th,
     );
-    try std.testing.expect(tui.Style.eql(bar, tui.Style.fromPen(th.faint)));
+    try std.testing.expect(vaxis.Style.eql(bar, th.faint));
 }
 
 test "ui start_turn request is not compact and carries session gauge" {

@@ -2143,6 +2143,7 @@ pub fn clusterWidthWith(text: []const u8, at: u64, end_raw: u64, method: WidthMe
     if (span == 1) {
         const b = byteAt(text, at);
         if (b >= ' ' and b < 127) return 1;
+        if (b == '\t') return 1;
     }
     const d0 = decodeBounded(text, at, end);
     const w0 = scalarWidth(d0.c);
@@ -2205,10 +2206,10 @@ pub fn strWidthRangeWith(text: []const u8, from: u64, to: u64, method: WidthMeth
     return total;
 }
 
-/// Cell width of `text` under `method` (tabs treated as 0 width, matching
-/// `std.text.str_width`).
+/// Cell width of `text` under `method`, with each tab counting as one cell
+/// (tabs render as a single space).
 pub fn strWidthWith(text: []const u8, method: WidthMethod) u64 {
-    return strWidthRangeWith(text, 0, @intCast(text.len), method, 0);
+    return strWidthRangeWith(text, 0, @intCast(text.len), method, 1);
 }
 
 /// Cell width of `text` under `WidthMethod.Unicode`.
@@ -2517,7 +2518,7 @@ pub fn nextWrappedLine(text: []const u8, maxCols: u64, at: *u64) []const u8 {
 pub fn fitWith(text: []const u8, width: u64, cut: Cut, method: WidthMethod) []const u8 {
     if (width == 0) return text[0..0];
     const n: u64 = @intCast(text.len);
-    const total = strWidthRangeWith(text, 0, n, method, 0);
+    const total = strWidthRangeWith(text, 0, n, method, 1);
     if (total <= width) return text;
     if (cut == .Right) {
         const head = headEndTrimmed(text, 0, n, width - 1, method);
@@ -2662,7 +2663,7 @@ test "width methods: emoji ZWJ, modifiers, flags, Devanagari, Hangul, tabs, satu
 
     // Tab width and saturation.
     try t.expectEqual(@as(u64, 6), strWidthRangeWith("a\tb", 0, 3, u, 4));
-    try t.expectEqual(@as(u64, 2), strWidthWith("a\tb", u));
+    try t.expectEqual(@as(u64, 3), strWidthWith("a\tb", u));
     const max = std.math.maxInt(u64);
     try t.expectEqual(max, strWidthRangeWith("\t", 0, 1, u, max));
     try t.expectEqual(max, strWidthRangeWith("\ta", 0, 2, u, max));
@@ -2919,6 +2920,10 @@ test "wrap and fit obey selected WidthMethod" {
     at = 0;
     try t.expectEqualStrings("hi", nextWrappedLineWith(both, 6, &at, .Wcwidth));
     try t.expectEqual(@as(u64, 3), at);
+
+    var tab_at: u64 = 0;
+    try t.expectEqualStrings("a\t", nextWrappedLineWith("a\tb", 2, &tab_at, .Unicode));
+    try t.expectEqualStrings("b", nextWrappedLineWith("a\tb", 2, &tab_at, .Unicode));
 }
 
 fn expectWidthMatrix(s: []const u8, u_w: u64, wc_w: u64, nz_w: u64, uw_w: u64) !void {
@@ -2977,8 +2982,12 @@ test "reference width matrix: regional indicators, presentation selectors, modif
         try expectWidthMatrix(&ch, 1, 1, 1, 1);
         try t.expectEqual(@as(u64, 1), clusterWidthWith(&ch, 0, 99, .Unicode));
     }
-    for ([_][]const u8{ "\x00", "\t", "\n", "\r", "\x1f", "\x7f" }) |ctrl| {
+    for ([_][]const u8{ "\x00", "\n", "\r", "\x1f", "\x7f" }) |ctrl| {
         try expectWidthMatrix(ctrl, 0, 0, 0, 0);
+    }
+    try expectWidthMatrix("\t", 1, 1, 1, 1);
+    for ([_]WidthMethod{ .Unicode, .Wcwidth, .NoZwj, .UnicodeWide }) |m| {
+        try t.expectEqual(@as(u64, 1), clusterWidthWith("\t", 0, 99, m));
     }
     try expectWidthMatrix(" \u{FE0F}", 2, 1, 2, 2);
     try expectWidthMatrix("1\u{FE0F}\u{20E3}", 2, 1, 2, 2);
@@ -3059,4 +3068,201 @@ test "reference fit and wrap edges: Prepend clusters, soft hyphens, and leading 
     try t.expectEqual(@as(u64, 2), at);
     try t.expectEqualStrings("", nextWrappedLine("a\n", 0, &at));
     try t.expectEqual(@as(u64, 3), at);
+}
+
+// ============================================================================
+// Terminal sanitization
+// ============================================================================
+
+/// True for control/hazard scalars that must not reach the terminal: C0/C1
+/// controls, BiDi controls, line/paragraph separators and format controls.
+pub fn isHazardScalar(cp: u32) bool {
+    if (cp <= 0x9f) return true;
+    if (cp == 0x061c) return true;
+    if (cp >= 0x200e and cp <= 0x200f) return true;
+    if (cp >= 0x2028 and cp <= 0x202e) return true;
+    if (cp >= 0x2066 and cp <= 0x2069) return true;
+    return false;
+}
+
+/// Strip terminal hazards from untrusted text: complete CSI / OSC / DCS / SOS /
+/// PM / APC and two-byte ESC sequences, lone ESC, C0 controls other than LF/TAB,
+/// DEL, C1 controls, line/paragraph separators and BiDi controls. LF and TAB are
+/// preserved. Invalid UTF-8 bytes become U+FFFD.
+pub fn sanitize(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == 0x1b) {
+            i = skipEscapeSeq(text, i);
+            continue;
+        }
+        if (b < 0x20) {
+            if (b == '\n' or b == '\t') try out.append(allocator, b);
+            // CR, BEL and every other C0 control are dropped.
+            i += 1;
+            continue;
+        }
+        if (b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            try out.append(allocator, b);
+            i += 1;
+            continue;
+        }
+        switch (decodeUtf8(text, i)) {
+            .ok => |ok| {
+                if (ok.cp >= 0x80 and ok.cp <= 0x9f) {
+                    // C1 control: may introduce a sequence.
+                    i = skipC1Seq(text, i, ok.cp, ok.len);
+                    continue;
+                }
+                if (isHazardScalar(ok.cp)) {
+                    i += ok.len;
+                    continue;
+                }
+                try out.appendSlice(allocator, text[i .. i + ok.len]);
+                i += ok.len;
+            },
+            .invalid, .incomplete => {
+                try out.appendSlice(allocator, "\xef\xbf\xbd");
+                i += 1;
+            },
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn skipEscapeSeq(s: []const u8, esc: usize) usize {
+    if (esc + 1 >= s.len) return s.len;
+    const b = s[esc + 1];
+    if (b == '[') {
+        var i = esc + 2;
+        while (i < s.len) {
+            const c = s[i];
+            if (c == 0x1b) return i; // start of next sequence
+            if (c == 0x18 or c == 0x1a) return i + 1; // CAN / SUB cancel
+            if (c >= 0x40 and c <= 0x7e) return i + 1; // final byte
+            i += 1;
+        }
+        return s.len;
+    }
+    if (b == ']' or b == 'P' or b == 'X' or b == '^' or b == '_') {
+        // OSC / DCS / SOS / PM / APC string: until ST (ESC \ or C1 ST), BEL
+        // (OSC only), or end.
+        const is_osc = b == ']';
+        var i = esc + 2;
+        while (i < s.len) {
+            const c = s[i];
+            if (is_osc and c == 0x07) return i + 1;
+            if (c == 0x1b and i + 1 < s.len and s[i + 1] == '\\') return i + 2;
+            if (c == 0xc2 and i + 1 < s.len and s[i + 1] == 0x9c) return i + 2;
+            i += 1;
+        }
+        return s.len;
+    }
+    // Two-byte ESC sequence, possibly with intermediates (ESC ( B, ESC ) 0 ...).
+    var i = esc + 1;
+    while (i < s.len and s[i] >= 0x20 and s[i] <= 0x2f) i += 1;
+    if (i < s.len and s[i] >= 0x30 and s[i] <= 0x7e) i += 1;
+    return i;
+}
+
+fn skipC1Seq(s: []const u8, at: usize, cp: u32, n: usize) usize {
+    if (cp == 0x9b) {
+        // C1 CSI
+        var i = at + n;
+        while (i < s.len) {
+            const c = s[i];
+            if (c == 0x1b) return i;
+            if (c >= 0x40 and c <= 0x7e) return i + 1;
+            i += 1;
+        }
+        return s.len;
+    }
+    if (cp == 0x90 or cp == 0x98 or cp == 0x9d or cp == 0x9e or cp == 0x9f) {
+        const is_osc = cp == 0x9d;
+        var i = at + n;
+        while (i < s.len) {
+            const c = s[i];
+            if (is_osc and c == 0x07) return i + 1;
+            if (c == 0x1b and i + 1 < s.len and s[i + 1] == '\\') return i + 2;
+            if (c == 0xc2 and i + 1 < s.len and s[i + 1] == 0x9c) return i + 2;
+            i += 1;
+        }
+        return s.len;
+    }
+    return at + n;
+}
+
+const Utf8Result = union(enum) {
+    ok: struct { cp: u32, len: usize },
+    invalid,
+    incomplete,
+};
+
+fn decodeUtf8(s: []const u8, at: usize) Utf8Result {
+    const b = s[at];
+    if (b < 0x80) return .{ .ok = .{ .cp = b, .len = 1 } };
+    if (b < 0xc2 or b > 0xf4) return .invalid;
+    const n: usize = if (b < 0xe0) 2 else if (b < 0xf0) 3 else 4;
+    if (at + n > s.len) {
+        // Validate the bytes we do have so malformed prefixes do not stall.
+        if (at + 1 < s.len) {
+            const lo: u8 = if (b == 0xe0) 0xa0 else if (b == 0xf0) 0x90 else 0x80;
+            const hi: u8 = if (b == 0xed) 0x9f else if (b == 0xf4) 0x8f else 0xbf;
+            const b1 = s[at + 1];
+            if (b1 < lo or b1 > hi) return .invalid;
+        }
+        return .incomplete;
+    }
+    const cp = std.unicode.utf8Decode(s[at .. at + n]) catch return .invalid;
+    return .{ .ok = .{ .cp = cp, .len = n } };
+}
+
+test "sanitize strips CSI and preserves newline and tab" {
+    const a = std.testing.allocator;
+    const got = try sanitize(a, "x\x1b[31my\nz");
+    defer a.free(got);
+    try std.testing.expectEqualStrings("xy\nz", got);
+
+    const b = try sanitize(a, "\x1b[1;2Hhi\x1b[0m");
+    defer a.free(b);
+    try std.testing.expectEqualStrings("hi", b);
+
+    const c = try sanitize(a, "a\tb\nc\r");
+    defer a.free(c);
+    try std.testing.expectEqualStrings("a\tb\nc", c);
+}
+
+test "sanitize strips OSC, DCS, APC, two-byte ESC and lone controls" {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "a\x1b]8;;https://evil\x07here\x1b]8;;\x07b", "ahereb" },
+        .{ "x\x1bP1;2qpayload\x1b\\y", "xy" },
+        .{ "x\x1b_apc\x1b\\y", "xy" },
+        .{ "a\x1b7b", "ab" },
+        .{ "a\x1b(Bb", "ab" },
+        .{ "a\x00b\x01c\x7fd", "abcd" },
+        .{ "abc\x1b", "abc" },
+        .{ "abc\x1b[31", "abc" },
+        .{ "abc\x1b]52;c;abc", "abc" },
+        .{ "a\xe2\x80\xaeb", "ab" },
+        .{ "a\xc2\x9b2Jb", "ab" },
+    };
+    for (cases) |case| {
+        const got = try sanitize(a, case[0]);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case[1], got);
+    }
+    // Invalid UTF-8 becomes U+FFFD.
+    const inv = try sanitize(a, "a\xffb");
+    defer a.free(inv);
+    try std.testing.expectEqualStrings("a\xef\xbf\xbdb", inv);
 }

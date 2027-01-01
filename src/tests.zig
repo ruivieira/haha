@@ -8,6 +8,7 @@ test {
     _ = @import("config.zig");
     _ = @import("context.zig");
     _ = @import("http_client.zig");
+    _ = @import("input.zig");
     _ = @import("instructions.zig");
     _ = @import("main.zig");
     _ = @import("markdown.zig");
@@ -17,7 +18,6 @@ test {
     _ = @import("skills.zig");
     _ = @import("syntax.zig");
     _ = @import("template.zig");
-    _ = @import("terminal.zig");
     _ = @import("test_support.zig");
     _ = @import("text.zig");
     _ = @import("toml.zig");

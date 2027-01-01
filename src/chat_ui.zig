@@ -1,8 +1,9 @@
 //! Full-screen chat UI runtime. Ported from the Blood `haha.chat_ui` module:
 //! event handling, slash command dispatch, a background chat worker, and the
-//! Zellij frame repair hook.
+//! libvaxis event loop.
 
 const std = @import("std");
+const vaxis = @import("vaxis");
 const agent = @import("agent.zig");
 const config = @import("config.zig");
 const context = @import("context.zig");
@@ -11,8 +12,6 @@ const janet = @import("janet.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
-const terminal = @import("terminal.zig");
-const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
 const tui = @import("tui.zig");
 const ui = @import("ui.zig");
@@ -154,46 +153,53 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
 // Event handling
 // ============================================================================
 
-pub fn handleEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8, ch: *ChatChannel) tui.Action {
-    if (tui.matchesChord(tui.chord(terminal.KEY_PAGE_UP, 0), ev)) {
-        s.scrollPage(-1);
-        return .Redraw;
-    }
-    if (tui.matchesChord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev)) {
-        s.scrollPage(1);
-        return .Redraw;
-    }
-    if (tui.matchesChord(tui.chord(terminal.KEY_TAB, 0), ev)) {
-        _ = s.cycleFocus(1);
-        return .Redraw;
-    }
-    if (tui.matchesChord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)) {
-        _ = s.cycleFocus(-1);
-        return .Redraw;
-    }
-    if (tui.matchesChord(tui.chord('o', terminal.MOD_CTRL), ev)) {
-        _ = s.toggleFocusedBlock();
-        return .Redraw;
-    }
+pub fn handleEvent(s: *ui.UiState, ev: tui.Event, ch: *ChatChannel) tui.Action {
     switch (ev) {
-        .Mouse => |m| {
-            if (m.kind == terminal.MOUSE_PRESS and m.button == 0) {
-                if (s.hitBlock(m.row)) |idx| {
+        .key_press => |key| {
+            if (key.matches(vaxis.Key.page_up, .{})) {
+                s.scrollPage(-1);
+                return .Redraw;
+            }
+            if (key.matches(vaxis.Key.page_down, .{})) {
+                s.scrollPage(1);
+                return .Redraw;
+            }
+            if (key.matches(vaxis.Key.tab, .{})) {
+                _ = s.cycleFocus(1);
+                return .Redraw;
+            }
+            if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
+                _ = s.cycleFocus(-1);
+                return .Redraw;
+            }
+            if (key.matches('o', .{ .ctrl = true })) {
+                _ = s.toggleFocusedBlock();
+                return .Redraw;
+            }
+        },
+        .mouse => |m| {
+            if (m.type == .press and m.button == .left) {
+                if (m.row < 0) return .None;
+                const row: u64 = @intCast(m.row);
+                if (s.hitBlock(row)) |idx| {
                     _ = s.toggleBlock(idx);
                     return .Redraw;
                 }
                 return .None;
             }
-            if (m.kind == terminal.MOUSE_SCROLL_UP or m.kind == terminal.MOUSE_SCROLL_DOWN) {
-                const direction: i64 = if (m.kind == terminal.MOUSE_SCROLL_UP) -1 else 1;
-                s.scrollBy(direction * 3);
+            if (m.button == .wheel_up) {
+                s.scrollBy(-3);
+                return .Redraw;
+            }
+            if (m.button == .wheel_down) {
+                s.scrollBy(3);
                 return .Redraw;
             }
             return .None;
         },
         else => {},
     }
-    const act = prompt.handleEvent(&s.prompt, ev, rx);
+    const act = prompt.handleEvent(&s.prompt, ev);
     if (act == .Quit) {
         s.quit = true;
         return .Quit;
@@ -248,33 +254,80 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
 // Production run loop
 // ============================================================================
 
-var zellij_mode: bool = false;
-var active_channel: ?*ChatChannel = null;
+const WakeLoopCtx = struct {
+    loop: *tui.Loop,
 
-fn requestFullRedraw() void {
-    std.posix.raise(.WINCH) catch {};
-}
-
-fn repairFrame(s: *ui.UiState) void {
-    if (zellij_mode and s.repaint) {
-        s.repaint = false;
-        requestFullRedraw();
+    fn wake(ctx: *anyopaque) void {
+        const self: *WakeLoopCtx = @ptrCast(@alignCast(ctx));
+        _ = self.loop.tryPostEvent(.{ .wake = {} }) catch {};
     }
-}
+};
 
-fn onUiMsg(s: *ui.UiState, msg: ui.UiMsg) tui.Action {
-    const act = ui.onMsg(s, msg);
-    repairFrame(s);
-    return act;
-}
+const Ticker = struct {
+    io: std.Io,
+    loop: *tui.Loop,
+    stop: *std.atomic.Value(bool),
 
-fn onUiEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8) tui.Action {
-    var act: tui.Action = .None;
-    if (active_channel) |ch| {
-        act = handleEvent(s, ev, rx, ch);
+    fn run(ctx: *Ticker) void {
+        while (!ctx.stop.load(.acquire)) {
+            std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+            if (ctx.stop.load(.acquire)) break;
+            _ = ctx.loop.tryPostEvent(.{ .tick = {} }) catch {};
+        }
     }
-    repairFrame(s);
-    return act;
+};
+
+fn colorDepthFor(env_map: *std.process.Environ.Map, vx: *const vaxis.Vaxis) tui.ColorDepth {
+    if (vx.caps.rgb) return .Truecolor;
+    if (env_map.get("TERM")) |term| {
+        if (std.mem.indexOf(u8, term, "256color") != null) return .Ansi256;
+    }
+    return .Ansi16;
+}
+
+fn nowNanoseconds(io: std.Io) u64 {
+    const ts = std.Io.Timestamp.now(io, .awake);
+    const ns = ts.nanoseconds;
+    if (ns <= 0) return 0;
+    const max: i96 = std.math.maxInt(u64);
+    return @intCast(@min(ns, max));
+}
+
+const DrainResult = struct {
+    changed: bool = false,
+    quit: bool = false,
+};
+
+fn drainUiQueue(state: *ui.UiState, queue: *UiQueue, allocator: std.mem.Allocator) DrainResult {
+    var result = DrainResult{};
+    while (queue.tryRecv()) |msg| {
+        var owned = msg;
+        defer owned.deinit(allocator);
+        const act = ui.onMsg(state, owned);
+        result.changed = true;
+        if (act == .Quit) {
+            result.quit = true;
+            break;
+        }
+    }
+    return result;
+}
+
+fn renderFrame(
+    state: *ui.UiState,
+    vx: *vaxis.Vaxis,
+    writer: *std.Io.Writer,
+    theme: tui.Theme,
+    io: std.Io,
+) !void {
+    if (state.repaint) {
+        vx.queueRefresh();
+        state.repaint = false;
+    }
+    const win = vx.window();
+    win.clear();
+    ui.draw(state, win, theme, nowNanoseconds(io));
+    try vx.render(writer);
 }
 
 const WorkerCtx = struct {
@@ -285,7 +338,7 @@ const WorkerCtx = struct {
     system_prompt: []const u8,
     channel: *ChatChannel,
     ui_queue: *UiQueue,
-    wake: *terminal.WakeChannel,
+    wake: tui.Waker,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) void {
@@ -293,7 +346,7 @@ const WorkerCtx = struct {
             msg.deinit(self.allocator);
             return;
         };
-        self.wake.waker().wake();
+        self.wake.wake();
     }
 
     fn pushClonedWake(self: *WorkerCtx, msg: ui.UiMsg) void {
@@ -394,22 +447,62 @@ fn workerMain(ctx: *WorkerCtx) void {
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env: test_support.Env,
+    env_map: *std.process.Environ.Map,
     registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
 ) !void {
     var state = ui.UiState.new(allocator, cfg.model_spec);
     defer state.deinit();
-    const caps = terminal.capsFromEnv(env);
-    zellij_mode = caps.mux == .Zellij;
 
     var channel = ChatChannel.init(allocator, io);
     defer channel.deinit();
     var ui_queue = UiQueue.init(allocator, io);
     defer ui_queue.deinit();
-    var wake = try terminal.WakeChannel.open(allocator);
-    defer wake.close();
+
+    var tty_live = true;
+    var vx_live = true;
+    var loop_live = true;
+    var resize_live = true;
+    var ticker_live = true;
+    var worker_live = true;
+
+    var tty_buffer: [8192]u8 = undefined;
+    var tty = try vaxis.Tty.init(io, &tty_buffer);
+    errdefer if (tty_live) {
+        tty_live = false;
+        tty.deinit();
+    };
+
+    var vx = try vaxis.init(io, allocator, env_map, .{});
+    errdefer if (vx_live) {
+        vx_live = false;
+        vx.deinit(allocator, tty.writer());
+    };
+
+    var loop = tui.Loop.init(io, &tty, &vx);
+    try loop.start();
+    errdefer if (loop_live) {
+        loop_live = false;
+        loop.stop();
+    };
+
+    try vx.enterAltScreen(tty.writer());
+    vx.setPasteAllocator(allocator);
+    try vx.setBracketedPaste(tty.writer(), true);
+    try vx.setMouseMode(tty.writer(), true);
+    try vx.setTitle(tty.writer(), "haha");
+    try loop.installResizeHandler();
+    errdefer if (resize_live) {
+        resize_live = false;
+        loop.uninstallResizeHandler();
+    };
+    try vx.queryTerminal(tty.writer(), std.Io.Duration.fromSeconds(1));
+
+    const theme = tui.Theme.dark(colorDepthFor(env_map, &vx));
+
+    var wake_ctx = WakeLoopCtx{ .loop = &loop };
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = WakeLoopCtx.wake };
 
     var ctx = WorkerCtx{
         .allocator = allocator,
@@ -419,48 +512,119 @@ pub fn run(
         .system_prompt = system_prompt,
         .channel = &channel,
         .ui_queue = &ui_queue,
-        .wake = &wake,
+        .wake = waker,
     };
-    active_channel = &channel;
-    defer active_channel = null;
+
+    var tick_stop = std.atomic.Value(bool).init(false);
+    var ticker_ctx = Ticker{ .io = io, .loop = &loop, .stop = &tick_stop };
+    const ticker = try std.Thread.spawn(.{}, Ticker.run, .{&ticker_ctx});
+    errdefer if (ticker_live) {
+        ticker_live = false;
+        tick_stop.store(true, .release);
+        ticker.join();
+    };
 
     const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
-    defer {
+    errdefer if (worker_live) {
+        worker_live = false;
         ctx.stop.store(true, .release);
         channel.close(io);
-        wake.waker().wake();
+        waker.wake();
         janet.interrupt();
         worker.join();
+    };
+
+    defer {
+        if (ticker_live) {
+            ticker_live = false;
+            tick_stop.store(true, .release);
+            ticker.join();
+        }
+        if (resize_live) {
+            resize_live = false;
+            loop.uninstallResizeHandler();
+        }
+        if (loop_live) {
+            loop_live = false;
+            loop.stop();
+        }
+        if (vx_live) {
+            vx_live = false;
+            vx.deinit(allocator, tty.writer());
+        }
+        if (tty_live) {
+            tty_live = false;
+            tty.deinit();
+        }
+        if (worker_live) {
+            worker_live = false;
+            ctx.stop.store(true, .release);
+            channel.close(io);
+            waker.wake();
+            janet.interrupt();
+            worker.join();
+        }
     }
 
-    _ = try tui.run(
-        ui.UiMsg,
-        allocator,
-        io,
-        env,
-        &state,
-        .{ .alt_screen = true, .mouse = true, .tick_ms = 80, .title = "haha" },
-        &wake,
-        ui.draw,
-        onUiMsg,
-        onUiEvent,
-        &ui_queue,
-    );
+    var running = true;
+    while (running) {
+        const ev = loop.nextEvent() catch |err| switch (err) {
+            error.Closed, error.EndOfStream => break,
+            else => return err,
+        };
+        switch (ev) {
+            .winsize => |ws| {
+                try vx.resize(allocator, tty.writer(), ws);
+                try renderFrame(&state, &vx, tty.writer(), theme, io);
+            },
+            .wake => {
+                const d = drainUiQueue(&state, &ui_queue, allocator);
+                if (d.quit) {
+                    running = false;
+                    break;
+                }
+                try renderFrame(&state, &vx, tty.writer(), theme, io);
+            },
+            .paste => |text| {
+                defer allocator.free(text);
+                const act = handleEvent(&state, ev, &channel);
+                if (act == .Quit) {
+                    running = false;
+                    break;
+                }
+                try renderFrame(&state, &vx, tty.writer(), theme, io);
+            },
+            .key_press, .mouse => {
+                const act = handleEvent(&state, ev, &channel);
+                if (act == .Quit) {
+                    running = false;
+                    break;
+                }
+                try renderFrame(&state, &vx, tty.writer(), theme, io);
+            },
+            .tick => {
+                const d = drainUiQueue(&state, &ui_queue, allocator);
+                if (d.quit) {
+                    running = false;
+                    break;
+                }
+                if (d.changed or state.busy) try renderFrame(&state, &vx, tty.writer(), theme, io);
+            },
+        }
+    }
 }
 
 // ============================================================================
 // Tests (ported one-for-one from Blood)
 // ============================================================================
 
-fn keyEvent(code: u32, mods: u8) terminal.Event {
-    return .{ .Key = .{ .code = code, .mods = mods, .kind = terminal.KEY_PRESS } };
+fn keyEvent(code: u21, mods: vaxis.Key.Modifiers) tui.Event {
+    return .{ .key_press = .{ .codepoint = code, .mods = mods } };
 }
 
-fn mouseEvent(kind: u8, button: u8, row: u32) terminal.Event {
-    return .{ .Mouse = .{ .kind = kind, .button = button, .col = 2, .row = row, .mods = 0 } };
+fn mouseEvent(ty: vaxis.Mouse.Type, button: vaxis.Mouse.Button, row: i16) tui.Event {
+    return .{ .mouse = .{ .col = 2, .row = row, .button = button, .mods = .{}, .type = ty } };
 }
-
-const empty_rx: [0]u8 = .{};
 
 fn appendHistory(s: *ui.UiState, message: provider.Message) !void {
     try s.session.history.append(s.session.allocator, try message.clone(s.session.allocator));
@@ -499,7 +663,7 @@ test "chat ui submit queues a provider request and locks prompt" {
     var ch = ChatChannel.init(a, std.testing.io);
     defer ch.deinit();
     try s.prompt.input.setText("hello");
-    const act = handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch);
+    const act = handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch);
     try std.testing.expectEqual(tui.Action.Redraw, act);
     try std.testing.expect(s.busy and s.prompt.locked);
     try std.testing.expect(s.entries.items[0].kind == .User);
@@ -522,18 +686,18 @@ test "chat ui slash commands handle usage clear and quit without a request" {
     defer ch.deinit();
 
     try s.prompt.input.setText("/usage");
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
     try expectContains(s.entries.items[s.entries.items.len - 1].text, "input: 0, output: 0");
 
     try s.prompt.input.setText("/clear");
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
     try expectContains(s.entries.items[0].text, "Conversation history cleared");
 
     try std.testing.expect(ch.tryRecv() == null);
 
     try s.prompt.input.setText("/exit");
-    try std.testing.expectEqual(tui.Action.Quit, handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Quit, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
     try std.testing.expect(s.quit);
 }
 
@@ -553,11 +717,11 @@ test "chat ui page keys scroll the transcript and ctrl-c quits" {
     defer app.deinit();
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(s.follow_tail);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_PAGE_UP, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_up, .{}), &ch));
     try std.testing.expect(!s.follow_tail);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_PAGE_DOWN, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_down, .{}), &ch));
     try std.testing.expect(s.follow_tail);
-    try std.testing.expectEqual(tui.Action.Quit, handleEvent(&s, keyEvent('c', terminal.MOD_CTRL), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Quit, handleEvent(&s, keyEvent('c', .{ .ctrl = true }), &ch));
     try std.testing.expect(s.quit);
 }
 
@@ -584,11 +748,11 @@ test "chat ui mouse click toggles blocks and wheel over blocks scrolls transcrip
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(app.contains("bash> cat"));
     try std.testing.expect(!app.contains("a4"));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_PRESS, 0, 2), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .left, 2), &ch));
     try std.testing.expect(s.entries.items[1].expanded);
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(app.contains("a6"));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_PRESS, 0, 2), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .left, 2), &ch));
     try std.testing.expect(!s.entries.items[1].expanded);
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(!app.contains("a4"));
@@ -608,7 +772,7 @@ test "chat ui mouse click toggles blocks and wheel over blocks scrolls transcrip
     }
     const over_block = block_row orelse return error.TestUnexpectedResult;
     try std.testing.expect(over_block < @as(u64, s.view_h));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_DOWN, 1, @intCast(over_block)), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .wheel_down, @intCast(over_block)), &ch));
     try std.testing.expectEqual(@as(u64, 3), s.scroll);
     try std.testing.expect(!s.entries.items[1].expanded);
     try app.drawWith(&s, ui.draw);
@@ -645,13 +809,13 @@ test "chat ui wheel scrolls transcript by three rows" {
     s.scrollBy(-1000);
     try app.drawWith(&s, ui.draw);
     try std.testing.expectEqual(@as(u64, 0), s.scroll);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_DOWN, 1, 2), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .wheel_down, 2), &ch));
     try std.testing.expectEqual(@as(u64, 3), s.scroll);
     s.scrollBy(-1000);
     try std.testing.expectEqual(@as(u64, 0), s.scroll);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_DOWN, 1, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .wheel_down, 0), &ch));
     try std.testing.expectEqual(@as(u64, 3), s.scroll);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(terminal.MOUSE_SCROLL_UP, 0, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, mouseEvent(.press, .wheel_up, 0), &ch));
     try std.testing.expectEqual(@as(u64, 0), s.scroll);
 }
 
@@ -686,17 +850,17 @@ test "chat ui Tab and Ctrl+O drive focused blocks" {
     var app = tui.TestApp(ui.UiMsg).new(a, 60, 20);
     defer app.deinit();
     try app.drawWith(&s, ui.draw);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_TAB, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.tab, .{}), &ch));
     try std.testing.expect(s.focused_block != null and s.focused_block.? == 1);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_TAB, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.tab, .{}), &ch));
     try std.testing.expect(s.focused_block != null and s.focused_block.? == 2);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_TAB, terminal.MOD_SHIFT), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.tab, .{ .shift = true }), &ch));
     try std.testing.expect(s.focused_block != null and s.focused_block.? == 1);
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('o', terminal.MOD_CTRL), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('o', .{ .ctrl = true }), &ch));
     try std.testing.expect(s.entries.items[1].expanded);
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(app.contains("a5"));
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('o', terminal.MOD_CTRL), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('o', .{ .ctrl = true }), &ch));
     try std.testing.expect(!s.entries.items[1].expanded);
     try std.testing.expectEqualStrings("draft", s.prompt.input.text());
 }
@@ -808,7 +972,7 @@ test "chat ui slash compact sends a compact request without a user turn" {
     s.session.gauge = .{ .measured = 100, .appended = 0 };
     const entries_before = s.entries.items.len;
     try s.prompt.input.setText("/compact");
-    const act = handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch);
+    const act = handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch);
     try std.testing.expectEqual(tui.Action.Redraw, act);
     try std.testing.expect(s.busy and s.prompt.locked);
     try std.testing.expectEqual(entries_before, s.entries.items.len);
@@ -847,7 +1011,7 @@ test "chat ui slash compact with empty history reports and sends nothing" {
     var ch = ChatChannel.init(a, std.testing.io);
     defer ch.deinit();
     try s.prompt.input.setText("/compact");
-    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(terminal.KEY_ENTER, 0), &empty_rx, &ch));
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
     try std.testing.expect(!s.busy and !s.prompt.locked);
     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
     try std.testing.expect(s.entries.items[0].kind == .System);
@@ -1066,8 +1230,15 @@ test "chat ui worker handles a request and releases all allocations" {
     defer channel.deinit();
     var ui_queue = UiQueue.init(a, std.testing.io);
     defer ui_queue.deinit();
-    var wake = try terminal.WakeChannel.open(a);
-    defer wake.close();
+    const CountingWaker = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn wake(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .monotonic);
+        }
+    };
+    var wake_ctx = CountingWaker{};
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = CountingWaker.wake };
 
     var state = ui.UiState.new(a, "test/test-model");
     defer state.deinit();
@@ -1083,11 +1254,11 @@ test "chat ui worker handles a request and releases all allocations" {
         .system_prompt = "test system prompt",
         .channel = &channel,
         .ui_queue = &ui_queue,
-        .wake = &wake,
+        .wake = waker,
     };
     const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
     worker.join();
-    wake.drain();
+    try std.testing.expect(wake_ctx.calls.load(.acquire) > 0);
 
     var saw_done = false;
     while (ui_queue.tryRecv()) |msg| {
@@ -1100,4 +1271,34 @@ test "chat ui worker handles a request and releases all allocations" {
     try std.testing.expect(!state.busy);
     try std.testing.expectEqual(@as(usize, 2), state.session.history.items.len);
     try std.testing.expectEqualStrings("Hello", state.session.history.items[1].content);
+}
+
+test "chat ui drain processes queued done without a wake" {
+    const a = std.testing.allocator;
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    const req = state.startTurn("hi");
+    req.deinit(a);
+    try std.testing.expect(state.busy);
+    try std.testing.expect(state.prompt.locked);
+
+    var q = UiQueue.init(a, std.testing.io);
+    defer q.deinit();
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hi" }};
+    const borrowed = ui.UiMsg{ .Done = .{
+        .messages = messages[0..],
+        .usage = null,
+        .gauge = .{},
+    } };
+    try q.send(try borrowed.clone(a));
+
+    const d = drainUiQueue(&state, &q, a);
+    try std.testing.expect(d.changed);
+    try std.testing.expect(!d.quit);
+    try std.testing.expect(!state.busy);
+    try std.testing.expect(!state.prompt.locked);
+
+    const d2 = drainUiQueue(&state, &q, a);
+    try std.testing.expect(!d2.changed);
+    try std.testing.expect(!d2.quit);
 }

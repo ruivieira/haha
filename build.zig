@@ -26,11 +26,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+
     const exe_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
+    exe_module.addImport("vaxis", vaxis.module("vaxis"));
     addToolEngine(b, exe_module);
     const exe = b.addExecutable(.{
         .name = "haha",
@@ -49,6 +52,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    test_module.addImport("vaxis", vaxis.module("vaxis"));
     addToolEngine(b, test_module);
     const tests = b.addTest(.{
         .root_module = test_module,
