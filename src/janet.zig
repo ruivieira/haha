@@ -42,6 +42,7 @@ pub const shim = struct {
     pub extern fn jshim_vm_snapshot_free(snapshot: ?*anyopaque) void;
     pub extern fn jshim_vm_store(snapshot: ?*anyopaque) void;
     pub extern fn jshim_vm_load(snapshot: ?*const anyopaque) void;
+    pub extern fn jshim_gc_block_count() usize;
     pub extern fn jshim_core_env() Value;
     pub extern fn jshim_env_set(env: Value, name: [*:0]const u8, value: Value) void;
     pub extern fn jshim_env_set_host(env: Value, name: [*:0]const u8, index: i32) void;
@@ -88,6 +89,10 @@ pub const shim = struct {
 
 pub fn typeOf(value: Value) c_int {
     return shim.jshim_type(value);
+}
+
+pub fn gcBlockCount() usize {
+    return shim.jshim_gc_block_count();
 }
 
 pub fn interrupt() void {

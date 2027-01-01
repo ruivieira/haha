@@ -405,6 +405,8 @@ pub const Registry = struct {
     }
 
     fn installHostFunctions(self: *Registry) void {
+        self.runtime.enter();
+        defer self.runtime.exit();
         for (host_functions) |entry| {
             shim.jshim_env_set_host(self.runtime.env, entry.name.ptr, entry.index);
         }
@@ -3886,6 +3888,24 @@ test "plan_write writes the active plan file and host fs guard blocks other muta
     reg.setPlanPath(null);
     const allowed_other = try reg.execute(arena, io, testCall("fs_probe", blocked_args));
     try std.testing.expect(!allowed_other.is_error);
+}
+
+test "registry host installation keeps Janet GC blocks in the runtime snapshot" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+    const before_install = @import("janet.zig").gcBlockCount();
+    reg.installHostFunctions();
+    const after_install = @import("janet.zig").gcBlockCount();
+    try std.testing.expect(after_install >= before_install);
+    switch (reg.runtime.eval("(+ 1 2)", "test.janet")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    const after_eval = @import("janet.zig").gcBlockCount();
+    try std.testing.expect(after_eval >= after_install);
 }
 
 test "registries run concurrently on separate threads with thread-local Janet VMs" {

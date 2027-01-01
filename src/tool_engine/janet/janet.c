@@ -33486,6 +33486,10 @@ JanetVM *janet_local_vm(void) {
     return &janet_vm;
 }
 
+size_t janet_vm_block_count(JanetVM *vm) {
+    return vm == NULL ? 0 : vm->block_count;
+}
+
 JanetVM *janet_vm_alloc(void) {
     JanetVM *mem = janet_malloc(sizeof(JanetVM));
     if (NULL == mem) {

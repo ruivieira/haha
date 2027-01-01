@@ -2079,6 +2079,7 @@ JANET_API int janet_init(void);
 JANET_API void janet_deinit(void);
 JANET_API JanetVM *janet_vm_alloc(void);
 JANET_API JanetVM *janet_local_vm(void);
+JANET_API size_t janet_vm_block_count(JanetVM *vm);
 JANET_API void janet_vm_free(JanetVM *vm);
 JANET_API void janet_vm_save(JanetVM *into);
 JANET_API void janet_vm_load(JanetVM *from);

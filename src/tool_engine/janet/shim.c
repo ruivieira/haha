@@ -55,6 +55,10 @@ void jshim_vm_load(const void *snapshot) {
     if (snapshot != NULL) janet_vm_load((JanetVM *)snapshot);
 }
 
+size_t jshim_gc_block_count(void) {
+    return janet_vm_block_count(janet_local_vm());
+}
+
 jshim_val jshim_core_env(void) {
     JanetTable *env = janet_core_env(NULL);
     return jshim_to(janet_wrap_table(env));
