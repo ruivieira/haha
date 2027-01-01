@@ -3,6 +3,7 @@
 //! full-screen chat UI and the line-mode REPL.
 
 const std = @import("std");
+const vaxis = @import("vaxis");
 const chat = @import("chat.zig");
 const chat_ui = @import("chat_ui.zig");
 const config = @import("config.zig");
@@ -11,6 +12,8 @@ const instructions = @import("instructions.zig");
 const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
+
+pub const panic = vaxis.Panic;
 
 pub const CliArgs = struct {
     command: []const u8 = "chat",
@@ -218,7 +221,7 @@ pub fn main(init: std.process.Init) u8 {
 
     const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
-        chat_ui.run(init.gpa, io, env, &registry, cfg, system_prompt) catch |err| {
+        chat_ui.run(init.gpa, io, init.environ_map, &registry, cfg, system_prompt) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
