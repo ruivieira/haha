@@ -44,6 +44,13 @@ pub const Theme = struct {
     todo_in_progress: Style = .{},
     todo_pending: Style = .{},
     todo_cancelled: Style = .{},
+    tool_prefix: Style = .{},
+    tool_path: Style = .{},
+    tool_success: Style = .{},
+    tool_error: Style = .{},
+    keybind_key: Style = .{},
+    keybind_desc: Style = .{},
+    yolo: Style = .{},
     block_bg: Color = .default,
 
     pub fn dark(depth: ColorDepth) Theme {
@@ -60,6 +67,14 @@ pub const Theme = struct {
         var cancelled_style = danger_style;
         cancelled_style.strikethrough = true;
         const border_style = Style{ .fg = faint_style.fg };
+        var tool_prefix_style = mkStyle(depth, .{ 0xe4, 0xe4, 0xe4 }, 254, .default);
+        tool_prefix_style.bold = true;
+        const tool_path_style = mkStyle(depth, .{ 0xd1, 0xbc, 0x8c }, 180, .{ .ansi = .{ .n = 3, .bold = false } });
+        const tool_success_style = mkStyle(depth, .{ 0x9c, 0xcb, 0x7e }, 113, .{ .ansi = .{ .n = 2, .bold = false } });
+        const tool_error_style = mkStyle(depth, .{ 0xff, 0x42, 0x58 }, 203, .{ .ansi = .{ .n = 1, .bold = true } });
+        const keybind_key_style = mkStyle(depth, .{ 0xdc, 0x1f, 0x3a }, 161, .{ .ansi = .{ .n = 1, .bold = false } });
+        const keybind_desc_style = mkStyle(depth, .{ 0x8a, 0x8a, 0x8a }, 245, .dim);
+        const yolo_style = mkStyle(depth, .{ 0xff, 0x42, 0x58 }, 203, .{ .ansi = .{ .n = 1, .bold = true } });
         const block_bg: Color = switch (depth) {
             .Truecolor => .{ .rgb = .{ 0x1c, 0x1f, 0x26 } },
             .Ansi256 => .{ .index = 235 },
@@ -79,6 +94,13 @@ pub const Theme = struct {
             .todo_in_progress = in_progress_style,
             .todo_pending = quiet_style,
             .todo_cancelled = cancelled_style,
+            .tool_prefix = tool_prefix_style,
+            .tool_path = tool_path_style,
+            .tool_success = tool_success_style,
+            .tool_error = tool_error_style,
+            .keybind_key = keybind_key_style,
+            .keybind_desc = keybind_desc_style,
+            .yolo = yolo_style,
             .block_bg = block_bg,
         };
     }
@@ -397,6 +419,16 @@ test "theme and ink mapping across depths" {
     try testing.expect(tc.todo_cancelled.strikethrough);
     try testing.expect(!tc.todo_in_progress.bold);
 
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xe4, 0xe4, 0xe4 } }, tc.tool_prefix.fg));
+    try testing.expect(tc.tool_prefix.bold);
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xd1, 0xbc, 0x8c } }, tc.tool_path.fg));
+    try testing.expect(Color.eql(.{ .rgb = .{ 0x9c, 0xcb, 0x7e } }, tc.tool_success.fg));
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xff, 0x42, 0x58 } }, tc.tool_error.fg));
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xdc, 0x1f, 0x3a } }, tc.keybind_key.fg));
+    try testing.expect(Color.eql(.{ .rgb = .{ 0x8a, 0x8a, 0x8a } }, tc.keybind_desc.fg));
+    try testing.expect(!tc.keybind_desc.dim);
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xff, 0x42, 0x58 } }, tc.yolo.fg));
+
     const a256 = Theme.dark(.Ansi256);
     try expectIndexed(a256.text.fg, 254);
     try expectIndexed(a256.accent.fg, 167);
@@ -404,6 +436,15 @@ test "theme and ink mapping across depths" {
     try expectIndexed(a256.todo_in_progress.fg, 179);
     try expectIndexed(a256.todo_pending.fg, 247);
     try testing.expect(a256.todo_cancelled.strikethrough);
+    try expectIndexed(a256.tool_prefix.fg, 254);
+    try testing.expect(a256.tool_prefix.bold);
+    try expectIndexed(a256.tool_path.fg, 180);
+    try expectIndexed(a256.tool_success.fg, 113);
+    try expectIndexed(a256.tool_error.fg, 203);
+    try expectIndexed(a256.keybind_key.fg, 161);
+    try expectIndexed(a256.keybind_desc.fg, 245);
+    try testing.expect(!a256.keybind_desc.dim);
+    try expectIndexed(a256.yolo.fg, 203);
 
     const a16 = Theme.dark(.Ansi16);
     try testing.expect(isDefaultColor(a16.text.fg));
@@ -420,11 +461,31 @@ test "theme and ink mapping across depths" {
     try testing.expect(a16.todo_pending.dim);
     try expectIndexed(a16.todo_cancelled.fg, 1);
     try testing.expect(a16.todo_cancelled.strikethrough);
+    try testing.expect(isDefaultColor(a16.tool_prefix.fg));
+    try testing.expect(a16.tool_prefix.bold);
+    try expectIndexed(a16.tool_path.fg, 3);
+    try expectIndexed(a16.tool_success.fg, 2);
+    try expectIndexed(a16.tool_error.fg, 1);
+    try testing.expect(a16.tool_error.bold);
+    try expectIndexed(a16.keybind_key.fg, 1);
+    try testing.expect(!a16.keybind_key.bold);
+    try testing.expect(a16.keybind_desc.dim);
+    try expectIndexed(a16.yolo.fg, 1);
+    try testing.expect(a16.yolo.bold);
 
     const none = Theme.dark(.None);
     try testing.expect(isDefaultColor(none.text.fg));
     try testing.expect(isDefaultColor(none.accent.fg));
     try testing.expect(none.title.bold);
+    try testing.expect(isDefaultColor(none.tool_prefix.fg));
+    try testing.expect(none.tool_prefix.bold);
+    try testing.expect(isDefaultColor(none.tool_path.fg));
+    try testing.expect(isDefaultColor(none.tool_success.fg));
+    try testing.expect(isDefaultColor(none.tool_error.fg));
+    try testing.expect(isDefaultColor(none.keybind_key.fg));
+    try testing.expect(isDefaultColor(none.keybind_desc.fg));
+    try testing.expect(none.keybind_desc.dim);
+    try testing.expect(isDefaultColor(none.yolo.fg));
 
     const s = tc.ink(.{ .Code = .{ .tok = .Keyword } });
     try testing.expect(s.bold);

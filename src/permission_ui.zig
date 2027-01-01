@@ -114,7 +114,6 @@ fn generalizedScopes(
 }
 
 const TITLE: []const u8 = " Permission ";
-const HINT: []const u8 = "y allow · s session · a always · n/Esc deny";
 const SCOPE_PREFIX: []const u8 = "· ";
 const SCOPE_CONT: []const u8 = "  ";
 const ALWAYS_PREFIX: []const u8 = "a: ";
@@ -126,6 +125,18 @@ const Row = struct {
     kind: RowKind,
     first: bool = false,
     text: []const u8 = "",
+};
+
+const Control = struct {
+    key: []const u8,
+    desc: []const u8,
+};
+
+const CONTROLS = [_]Control{
+    .{ .key = "y", .desc = "allow" },
+    .{ .key = "s", .desc = "session" },
+    .{ .key = "a", .desc = "always" },
+    .{ .key = "n/Esc", .desc = "deny" },
 };
 
 fn wrappedCount(text: []const u8, width: u16, method: textlib.WidthMethod) usize {
@@ -305,7 +316,21 @@ pub fn draw(prompt: *PermissionPrompt, win: vaxis.Window, th: tui.Theme, y_off: 
 
     // The answer controls always occupy the last content row.
     if (content_h > 0) {
-        tui.printRow(box, content_h - 1, &.{.{ .text = HINT, .style = th.quiet }});
+        var segments: [CONTROLS.len * 4]vaxis.Segment = undefined;
+        var count: usize = 0;
+        for (CONTROLS, 0..) |control, i| {
+            if (i != 0) {
+                segments[count] = .{ .text = " · ", .style = th.keybind_desc };
+                count += 1;
+            }
+            segments[count] = .{ .text = control.key, .style = th.keybind_key };
+            count += 1;
+            segments[count] = .{ .text = " ", .style = th.keybind_desc };
+            count += 1;
+            segments[count] = .{ .text = control.desc, .style = th.keybind_desc };
+            count += 1;
+        }
+        tui.printRow(box, content_h - 1, segments[0..count]);
     }
 }
 
@@ -403,6 +428,10 @@ test "permission panel draws title header scopes preview and controls" {
     try std.testing.expect(vaxis.Color.eql(th.accent.fg, app.styleAt(1, 1).fg));
     try std.testing.expect(vaxis.Color.eql(th.border.fg, app.styleAt(0, 0).fg));
     try std.testing.expect(vaxis.Color.eql(th.quiet.fg, app.styleAt(1, 6).fg));
+    try std.testing.expect(vaxis.Color.eql(th.keybind_key.fg, app.styleAt(1, 8).fg));
+    try std.testing.expect(vaxis.Color.eql(th.keybind_desc.fg, app.styleAt(3, 8).fg));
+    try std.testing.expect(vaxis.Color.eql(th.keybind_desc.fg, app.styleAt(9, 8).fg));
+    try std.testing.expect(!vaxis.Color.eql(th.keybind_key.fg, th.keybind_desc.fg));
 }
 
 test "permission panel whole-tool call has no scope or always rows" {

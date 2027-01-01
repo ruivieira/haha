@@ -189,7 +189,7 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `Ctrl+C` | Cancel and leave. |
 | Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel scrolls the transcript by three rows, including when the pointer is over a block. |
 
-While a permission request is pending, the input prompt does not receive keys; only the permission panel keys (and `Ctrl+C`) are handled. The panel wraps long scopes and shows the complete always-allow preview; `Up`/`Down` and `PageUp`/`PageDown` scroll the scopes and preview while the answer controls stay visible.
+While a permission request is pending, the input prompt does not receive keys; only the permission panel keys (and `Ctrl+C`) are handled. The panel wraps long scopes and shows the complete always-allow preview; `Up`/`Down` and `PageUp`/`PageDown` scroll the scopes and preview while the answer controls stay visible. In the answer controls row, the keys and their descriptions (with separators) use distinct theme colors.
 
 ### Todo panel
 
@@ -201,7 +201,7 @@ The todo panel and `Ctrl+T` toggle are TUI-only; line mode sees the normal `todo
 
 ### Tool and thinking blocks
 
-Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, `●` in the success color after completion or the danger color on error), a header (`bash> <command>` or `thinking> (N lines)`), and a subtly tinted background band across the transcript width. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. Collapsed blocks show a fixed three-row body capped at three wrapped rows: a tool body shows its first three rows, and a thinking body shows its last three rows and keeps following the tail while reasoning streams.
+Tool calls and streamed reasoning render as blocks with a two-column gutter indicator (a braille spinner while running, and `●` in the theme's success or error indicator color after completion or on error), a header (`bash> <command>` or `thinking> (N lines)`), and a subtly tinted background band across the transcript width. Tool headers render the tool name (`bash>`) and the argument/summary text in separate theme colors; thinking headers keep a single label color. A tool block appears as soon as the call's name streams (`bash>`) and fills in its summary when the arguments finish. Collapsed blocks show a fixed three-row body capped at three wrapped rows: a tool body shows its first three rows, and a thinking body shows its last three rows and keeps following the tail while reasoning streams.
 
 Bodies longer than three wrapped rows show a dim footer with the visible window and affordances (`... 1-3 of 20 · click expands`); with no overflow there is no footer and no expansion. Clicking any row of a collapsible block expands it inline (the footer becomes `click collapses`). Expanding or collapsing keeps the top line in place; while following the tail, a block grows upward so the lines below stay visible.
 
@@ -366,7 +366,7 @@ Calling the tool with `name` loads the skill and returns its location followed b
 haha asks for permission before running model-proposed `bash` commands and any user-defined tools. The built-in `skill` and `todo_write` tools are allowed by default (a deny rule still overrides). Rules live in a single global file, `<config-dir>/permissions.toml` (`$XDG_CONFIG_HOME/haha/permissions.toml` or `~/.config/haha/permissions.toml`; there are no project-level rules or trust subsystem in this version).
 
 - **TUI prompt:** `y` allows once, `s` allows for the session, `a` always allows (saved to `permissions.toml`), and `n`/`Esc` denies. A pending request blocks prompt input; `Ctrl+C` denies and quits.
-- **Yolo mode:** `/yolo` toggles it in-session, `--yolo` enables it for a run, and `always_yolo = true` seeds it from the config. Deny rules always win even in yolo mode, and the `force_prompt` guard on complex shell constructs is skipped in yolo mode just like other prompts.
+- **Yolo mode:** `/yolo` toggles it in-session, `--yolo` enables it for a run, and `always_yolo = true` seeds it from the config. In the TUI, active yolo mode shows a red `yolo` prefix on the prompt hint while the rest of the hint stays dim. Deny rules always win even in yolo mode, and the `force_prompt` guard on complex shell constructs is skipped in yolo mode just like other prompts.
 - **Inspection:** `/permissions` prints the default effect, yolo state, per-tool defaults, built-in/config/session rules, and any config faults.
 - **Unattended calls:** in line mode (or any run without a prompt handler) a call that would prompt is denied with an explanatory tool result unless an allow rule matches or yolo mode is active.
 - **Always-allow saving:** saving `a` reloads and validates `permissions.toml` under a lock, merges the new rule, and replaces the file atomically in canonical form. If the file changed since it was loaded, the new rule falls back to session-only. Comments and custom formatting in that file are not preserved.
