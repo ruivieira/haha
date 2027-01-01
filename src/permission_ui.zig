@@ -1,17 +1,20 @@
-//! Docked permission prompt panel: layout height, drawing, and key mapping.
+//! Docked permission prompt panel: layout height, drawing, scrolling, and key mapping.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
 const tui = @import("tui.zig");
 const permissions = @import("permissions.zig");
+const textlib = @import("text.zig");
 
 pub const PermissionPrompt = struct {
     allocator: std.mem.Allocator,
     tool: []const u8,
     scopes: []const []const u8,
     always_scopes: []const []const u8,
-    /// Preformatted overflow label (`… and N more`), empty when all scopes fit.
-    more: []const u8 = "",
+    /// Joined generalized allow scopes shown in full in the always-allow preview.
+    always_preview: []const u8,
+    scroll: u16 = 0,
+    max_scroll: u16 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -24,17 +27,19 @@ pub const PermissionPrompt = struct {
         errdefer freeScopes(allocator, scope_copy);
         const always = try generalizedScopes(allocator, tool, scopes);
         errdefer freeScopes(allocator, always);
-        const more = if (scopes.len > MAX_SCOPE_ROWS)
-            try std.fmt.allocPrint(allocator, "… and {d} more", .{scopes.len - MAX_SCOPE_ROWS})
-        else
-            "";
-        errdefer if (more.len > 0) allocator.free(more);
+        var preview: std.ArrayList(u8) = .empty;
+        errdefer preview.deinit(allocator);
+        for (always, 0..) |scope, i| {
+            if (i > 0) try preview.appendSlice(allocator, " ; ");
+            try preview.appendSlice(allocator, scope);
+        }
+        const always_preview = try preview.toOwnedSlice(allocator);
         return .{
             .allocator = allocator,
             .tool = tool_copy,
             .scopes = scope_copy,
             .always_scopes = always,
-            .more = more,
+            .always_preview = always_preview,
         };
     }
 
@@ -42,11 +47,13 @@ pub const PermissionPrompt = struct {
         self.allocator.free(self.tool);
         freeScopes(self.allocator, self.scopes);
         freeScopes(self.allocator, self.always_scopes);
-        if (self.more.len > 0) self.allocator.free(self.more);
+        self.allocator.free(self.always_preview);
         self.tool = "";
         self.scopes = &.{};
         self.always_scopes = &.{};
-        self.more = "";
+        self.always_preview = "";
+        self.scroll = 0;
+        self.max_scroll = 0;
     }
 };
 
@@ -106,23 +113,67 @@ fn generalizedScopes(
     return out.toOwnedSlice(allocator);
 }
 
-pub const MAX_SCOPE_ROWS: usize = 3;
 const TITLE: []const u8 = " Permission ";
 const HINT: []const u8 = "y allow · s session · a always · n/Esc deny";
+const SCOPE_PREFIX: []const u8 = "· ";
+const SCOPE_CONT: []const u8 = "  ";
+const ALWAYS_PREFIX: []const u8 = "a: ";
+const ALWAYS_CONT: []const u8 = "   ";
 
-/// Height of the permission panel in rows. Content is a header row, up to
-/// `MAX_SCOPE_ROWS` scope lines, an optional `… and N more` line, and one key
-/// hint row (which also names what `a` saves when scoped). The total including
-/// the rounded border is capped at half the screen height and is zero when
-/// there is no room for at least a border plus a header.
+const RowKind = enum { header, scope, always };
+
+const Row = struct {
+    kind: RowKind,
+    first: bool = false,
+    text: []const u8 = "",
+};
+
+fn wrappedCount(text: []const u8, width: u16, method: textlib.WidthMethod) usize {
+    if (width == 0 or text.len == 0) return 1;
+    var at: u64 = 0;
+    var count: usize = 0;
+    while (at <= text.len) {
+        _ = textlib.nextWrappedLineWith(text, width, &at, method);
+        count += 1;
+    }
+    return count;
+}
+
+fn wrappedWidth(inner_w: u16, prefix_len: usize) u16 {
+    return inner_w -| @as(u16, @intCast(prefix_len));
+}
+
+fn scopeRows(prompt: *const PermissionPrompt, inner_w: u16) usize {
+    var count: usize = 0;
+    for (prompt.scopes) |scope| {
+        count += wrappedCount(scope, wrappedWidth(inner_w, SCOPE_PREFIX.len), .Unicode);
+    }
+    return count;
+}
+
+fn previewRows(prompt: *const PermissionPrompt, inner_w: u16) usize {
+    if (prompt.always_preview.len == 0) return 0;
+    return wrappedCount(prompt.always_preview, wrappedWidth(inner_w, ALWAYS_PREFIX.len), .Unicode);
+}
+
+fn bodyRows(prompt: *const PermissionPrompt, inner_w: u16) usize {
+    const scope_count = scopeRows(prompt, inner_w);
+    const preview_count = previewRows(prompt, inner_w);
+    // A trailing newline is not expected, but never split into an empty row.
+    return scope_count + preview_count;
+}
+
+/// Height of the permission panel in rows. Content reserves one fixed row for
+/// the answer controls and scrolls the header, scopes, and always-allow
+/// preview in the remaining rows. The total including the rounded border is
+/// capped at half the screen height and is zero when there is no room for a
+/// border, header, and answer controls.
 pub fn panelHeight(prompt: *const PermissionPrompt, cols: u16, rows: u16) u16 {
-    _ = cols;
     const cap: u16 = rows / 2;
-    if (cap < 3) return 0;
-    const shown: usize = @min(prompt.scopes.len, MAX_SCOPE_ROWS);
-    const extra: usize = if (prompt.scopes.len > MAX_SCOPE_ROWS) 1 else 0;
-    const content_rows = 1 + shown + extra + 1;
-    const want: u16 = @intCast(@min(content_rows + 2, @as(usize, std.math.maxInt(u16))));
+    if (cap < 4) return 0;
+    const inner_w: u16 = cols -| 2;
+    const body = bodyRows(prompt, inner_w);
+    const want: u16 = @intCast(@min(2 + 1 + body + 1, @as(usize, std.math.maxInt(u16))));
     return @min(want, cap);
 }
 
@@ -135,7 +186,50 @@ pub fn answerForKey(key: vaxis.Key) ?permissions.Answer {
     return null;
 }
 
-pub fn draw(prompt: *const PermissionPrompt, win: vaxis.Window, th: tui.Theme, y_off: u16, height: u16) void {
+pub fn scrollBy(prompt: *PermissionPrompt, delta: i32) bool {
+    const current: i32 = @intCast(prompt.scroll);
+    const max: i32 = @intCast(prompt.max_scroll);
+    const next = std.math.clamp(current + delta, 0, max);
+    if (next == current) return false;
+    prompt.scroll = @intCast(next);
+    return true;
+}
+
+fn appendWrappedRows(
+    allocator: std.mem.Allocator,
+    rows: *std.ArrayList(Row),
+    kind: RowKind,
+    text: []const u8,
+    width: u16,
+    method: textlib.WidthMethod,
+) !void {
+    var at: u64 = 0;
+    var first = true;
+    while (at <= text.len) {
+        const line = textlib.nextWrappedLineWith(text, width, &at, method);
+        try rows.append(allocator, .{ .kind = kind, .first = first, .text = line });
+        first = false;
+    }
+}
+
+fn drawRow(box: vaxis.Window, row: u16, prompt: *const PermissionPrompt, item: Row, th: tui.Theme) void {
+    switch (item.kind) {
+        .header => tui.printRow(box, row, &.{
+            .{ .text = prompt.tool, .style = th.accent },
+            .{ .text = " wants permission", .style = th.title },
+        }),
+        .scope => tui.printRow(box, row, &.{
+            .{ .text = if (item.first) SCOPE_PREFIX else SCOPE_CONT, .style = th.quiet },
+            .{ .text = item.text, .style = th.text },
+        }),
+        .always => tui.printRow(box, row, &.{
+            .{ .text = if (item.first) ALWAYS_PREFIX else ALWAYS_CONT, .style = th.quiet },
+            .{ .text = item.text, .style = th.text },
+        }),
+    }
+}
+
+pub fn draw(prompt: *PermissionPrompt, win: vaxis.Window, th: tui.Theme, y_off: u16, height: u16) void {
     if (height < 3 or win.width < 2) return;
     const box = win.child(.{
         .y_off = @intCast(y_off),
@@ -148,64 +242,70 @@ pub fn draw(prompt: *const PermissionPrompt, win: vaxis.Window, th: tui.Theme, y
         },
     });
 
-    const inner_w = win.width -| 2;
+    const content_h: u16 = height - 2;
+    const inner_w: u16 = win.width -| 2;
+    const method = tui.widthMethodFor(win.screen.width_method);
+
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(prompt.allocator);
+    rows.append(prompt.allocator, .{ .kind = .header }) catch return;
+    for (prompt.scopes) |scope| {
+        appendWrappedRows(
+            prompt.allocator,
+            &rows,
+            .scope,
+            scope,
+            wrappedWidth(inner_w, SCOPE_PREFIX.len),
+            method,
+        ) catch return;
+    }
+    if (prompt.always_preview.len > 0) {
+        appendWrappedRows(
+            prompt.allocator,
+            &rows,
+            .always,
+            prompt.always_preview,
+            wrappedWidth(inner_w, ALWAYS_PREFIX.len),
+            method,
+        ) catch return;
+    }
+
+    const body_h: u16 = content_h -| 1;
+    const max_scroll: usize = rows.items.len -| @as(usize, body_h);
+    prompt.max_scroll = @intCast(@min(max_scroll, std.math.maxInt(u16)));
+    if (prompt.scroll > prompt.max_scroll) prompt.scroll = prompt.max_scroll;
+
+    var title_buf: [96]u8 = undefined;
+    var title: []const u8 = TITLE;
+    if (rows.items.len > body_h and body_h > 0) {
+        const start = @as(usize, prompt.scroll);
+        const end = @min(start + @as(usize, body_h), rows.items.len);
+        if (std.fmt.bufPrint(&title_buf, " Permission {d}-{d}/{d} ", .{ start + 1, end, rows.items.len })) |t| {
+            title = t;
+        } else |_| {}
+    }
     if (inner_w > 0) {
-        const title_w: u16 = @min(@as(u16, @intCast(TITLE.len)), inner_w);
+        const title_w: u16 = @min(@as(u16, @intCast(title.len)), inner_w);
         const title_win = win.child(.{
             .x_off = 1,
             .y_off = @intCast(y_off),
             .width = title_w,
             .height = 1,
         });
-        tui.printRow(title_win, 0, &.{.{ .text = TITLE[0..title_w], .style = th.border }});
+        tui.printRow(title_win, 0, &.{.{ .text = title[0..title_w], .style = th.border }});
     }
 
-    const content_h: u16 = height - 2;
-    var row: u16 = 0;
-
-    // Header row: `<tool> wants permission`.
-    if (row < content_h) {
-        tui.printRow(box, row, &.{
-            .{ .text = prompt.tool, .style = th.accent },
-            .{ .text = " wants permission", .style = th.title },
-        });
-        row += 1;
+    const start = @as(usize, prompt.scroll);
+    const end = @min(start + @as(usize, body_h), rows.items.len);
+    var out_row: u16 = 0;
+    for (rows.items[start..end]) |item| {
+        drawRow(box, out_row, prompt, item, th);
+        out_row += 1;
     }
 
-    // Visible scope rows, each prefixed with a middot bullet.
-    const shown: usize = @min(prompt.scopes.len, MAX_SCOPE_ROWS);
-    var scope_idx: usize = 0;
-    while (scope_idx < shown and row < content_h) : (scope_idx += 1) {
-        tui.printRow(box, row, &.{
-            .{ .text = "· ", .style = th.quiet },
-            .{ .text = prompt.scopes[scope_idx], .style = th.text },
-        });
-        row += 1;
-    }
-
-    // Overflow row when more scopes exist than are displayed.
-    if (prompt.more.len > 0 and row < content_h) {
-        tui.printRow(box, row, &.{.{ .text = prompt.more, .style = th.quiet }});
-        row += 1;
-    }
-
-    // Key hint row is always present; when scoped it also shows what `a`
-    // saves (the generalized allow scopes).
-    if (row < content_h) {
-        if (prompt.scopes.len > 0) {
-            var segs: std.ArrayList(vaxis.Segment) = .empty;
-            defer segs.deinit(prompt.allocator);
-            segs.append(prompt.allocator, .{ .text = HINT, .style = th.quiet }) catch return;
-            segs.append(prompt.allocator, .{ .text = " · a: ", .style = th.quiet }) catch return;
-            for (prompt.always_scopes, 0..) |always, i| {
-                if (i > 0) segs.append(prompt.allocator, .{ .text = " ; ", .style = th.quiet }) catch return;
-                segs.append(prompt.allocator, .{ .text = always, .style = th.text }) catch return;
-            }
-            tui.printRow(box, row, segs.items);
-        } else {
-            tui.printRow(box, row, &.{.{ .text = HINT, .style = th.quiet }});
-        }
-        row += 1;
+    // The answer controls always occupy the last content row.
+    if (content_h > 0) {
+        tui.printRow(box, content_h - 1, &.{.{ .text = HINT, .style = th.quiet }});
     }
 }
 
@@ -224,12 +324,14 @@ test "permission prompt owns tool and scopes and precomputes always scopes" {
     try std.testing.expectEqual(@as(usize, 2), prompt.always_scopes.len);
     try std.testing.expectEqualStrings("git *", prompt.always_scopes[0]);
     try std.testing.expectEqualStrings("ls *", prompt.always_scopes[1]);
+    try std.testing.expectEqualStrings("git * ; ls *", prompt.always_preview);
 
     var whole = try PermissionPrompt.init(a, "custom", &.{});
     defer whole.deinit();
     try std.testing.expectEqualStrings("custom", whole.tool);
     try std.testing.expectEqual(@as(usize, 0), whole.scopes.len);
     try std.testing.expectEqual(@as(usize, 0), whole.always_scopes.len);
+    try std.testing.expectEqualStrings("", whole.always_preview);
 
     // Non-bash scopes are kept verbatim and deduped.
     var custom = try PermissionPrompt.init(a, "custom", &.{ "alpha", "alpha", "beta" });
@@ -239,37 +341,40 @@ test "permission prompt owns tool and scopes and precomputes always scopes" {
     try std.testing.expectEqualStrings("beta", custom.always_scopes[1]);
 }
 
-test "permission panel height counts header scopes extra hint and clamps to half screen" {
+test "permission panel height counts header scopes preview controls and clamps to half screen" {
     const a = std.testing.allocator;
     var whole = try PermissionPrompt.init(a, "custom", &.{});
     defer whole.deinit();
-    // border 2 + header 1 + hint 1
+    // border 2 + header 1 + controls 1
     try std.testing.expectEqual(@as(u16, 4), panelHeight(&whole, 80, 20));
     try std.testing.expectEqual(@as(u16, 4), panelHeight(&whole, 80, 8));
 
     var one = try PermissionPrompt.init(a, "bash", &.{"ls -la"});
     defer one.deinit();
-    // + 1 scope row
-    try std.testing.expectEqual(@as(u16, 5), panelHeight(&one, 80, 20));
+    // border 2 + header 1 + scope 1 + preview 1 + controls 1
+    try std.testing.expectEqual(@as(u16, 6), panelHeight(&one, 80, 20));
+    // clamped to half of 12 rows, keeping the controls row visible.
+    try std.testing.expectEqual(@as(u16, 6), panelHeight(&one, 80, 12));
 
     var many = try PermissionPrompt.init(a, "bash", &.{ "a", "b", "c", "d", "e" });
     defer many.deinit();
-    // border 2 + header 1 + 3 scopes + more 1 + hint 1 = 8
-    try std.testing.expectEqual(@as(u16, 8), panelHeight(&many, 80, 40));
+    // border 2 + header 1 + 5 scopes + preview 1 + controls 1 = 10
+    try std.testing.expectEqual(@as(u16, 10), panelHeight(&many, 80, 40));
     // capped to half of 12 rows.
     try std.testing.expectEqual(@as(u16, 6), panelHeight(&many, 80, 12));
-    // too short for a border plus header.
+    // too short for a border, header, and controls.
+    try std.testing.expectEqual(@as(u16, 0), panelHeight(&many, 80, 7));
     try std.testing.expectEqual(@as(u16, 0), panelHeight(&many, 80, 5));
     try std.testing.expectEqual(@as(u16, 0), panelHeight(&many, 80, 1));
     try std.testing.expectEqual(@as(u16, 0), panelHeight(&many, 80, 0));
 }
 
-test "permission panel draws title header scopes more hint and always line" {
+test "permission panel draws title header scopes preview and controls" {
     const a = std.testing.allocator;
     var prompt = try PermissionPrompt.init(a, "bash", &.{ "ls -la", "pwd", "git status", "rm -rf /tmp/x", "cat f" });
     defer prompt.deinit();
     const Ctx = struct {
-        prompt: *const PermissionPrompt,
+        prompt: *PermissionPrompt,
         fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
             _ = now;
             draw(ctx.prompt, win, th, 0, panelHeight(ctx.prompt, win.width, win.height));
@@ -287,11 +392,12 @@ test "permission panel draws title header scopes more hint and always line" {
     try std.testing.expect(std.mem.startsWith(u8, app.row(2), "│· ls -la"));
     try std.testing.expect(std.mem.startsWith(u8, app.row(3), "│· pwd"));
     try std.testing.expect(std.mem.startsWith(u8, app.row(4), "│· git status"));
-    try std.testing.expect(std.mem.startsWith(u8, app.row(5), "│… and 2 more"));
-    try std.testing.expect(std.mem.startsWith(u8, app.row(6), "│y allow · s session · a always · n/Esc deny"));
-    try std.testing.expect(std.mem.indexOf(u8, app.row(6), "a: ls *") != null);
-    try std.testing.expect(std.mem.startsWith(u8, app.row(7), "╰"));
-    try std.testing.expectEqualStrings("", app.row(8));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(5), "│· rm -rf /tmp/x"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(6), "│· cat f"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(7), "│a: ls * ; pwd * ; git * ; rm * ; cat *"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(8), "│y allow · s session · a always · n/Esc deny"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(9), "╰"));
+    try std.testing.expectEqualStrings("", app.row(10));
 
     const th = tui.Theme.dark(.Truecolor);
     try std.testing.expect(vaxis.Color.eql(th.accent.fg, app.styleAt(1, 1).fg));
@@ -304,7 +410,7 @@ test "permission panel whole-tool call has no scope or always rows" {
     var prompt = try PermissionPrompt.init(a, "custom", &.{});
     defer prompt.deinit();
     const Ctx = struct {
-        prompt: *const PermissionPrompt,
+        prompt: *PermissionPrompt,
         fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
             _ = now;
             draw(ctx.prompt, win, th, 0, panelHeight(ctx.prompt, win.width, win.height));
@@ -322,27 +428,104 @@ test "permission panel whole-tool call has no scope or always rows" {
     try std.testing.expect(!app.contains("a: "));
 }
 
-test "permission panel clips long tool scopes and hints" {
+test "permission panel reserves controls row on short screens" {
     const a = std.testing.allocator;
-    var prompt = try PermissionPrompt.init(a, "verylongtoolname", &.{"abcdefghijklmnopqrstuvwxyz"});
+    var prompt = try PermissionPrompt.init(a, "bash", &.{ "ls", "pwd", "git status" });
     defer prompt.deinit();
     const Ctx = struct {
-        prompt: *const PermissionPrompt,
+        prompt: *PermissionPrompt,
         fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
             _ = now;
             draw(ctx.prompt, win, th, 0, panelHeight(ctx.prompt, win.width, win.height));
         }
     };
     const ctx = Ctx{ .prompt = &prompt };
-    var app = tui.TestApp(u32).new(std.testing.allocator, 20, 16);
+    var app = tui.TestApp(u32).new(std.testing.allocator, 50, 12);
+    defer app.deinit();
+    try app.drawWith(&ctx, Ctx.render);
+    // Border rows 0 and 5; controls must remain on content row 4.
+    try std.testing.expect(std.mem.startsWith(u8, app.row(4), "│y allow · s session · a always · n/Esc deny"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(5), "╰"));
+}
+
+test "permission panel wraps long scopes and scrolls every scope and the preview into view" {
+    const a = std.testing.allocator;
+    var prompt = try PermissionPrompt.init(a, "bash", &.{ "alpha beta gamma delta epsilon zeta", "pwd", "ls -la" });
+    defer prompt.deinit();
+    const Ctx = struct {
+        prompt: *PermissionPrompt,
+        fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            _ = now;
+            draw(ctx.prompt, win, th, 0, panelHeight(ctx.prompt, win.width, win.height));
+        }
+    };
+    const ctx = Ctx{ .prompt = &prompt };
+    var app = tui.TestApp(u32).new(std.testing.allocator, 24, 12);
     defer app.deinit();
     try app.drawWith(&ctx, Ctx.render);
 
-    try std.testing.expectEqualStrings("│verylongtoolname w│", app.row(1));
-    try std.testing.expectEqualStrings("│· abcdefghijklmnop│", app.row(2));
-    try std.testing.expect(std.mem.startsWith(u8, app.row(3), "│y allow · s sessio"));
-    try std.testing.expect(std.mem.endsWith(u8, app.row(3), "│"));
-    try std.testing.expect(std.mem.endsWith(u8, app.row(4), "╯"));
+    // Wrapped continuation rows keep the bullet alignment and full text.
+    try std.testing.expect(std.mem.startsWith(u8, app.row(1), "│bash wants permission"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(2), "│· alpha beta"));
+    try std.testing.expect(std.mem.indexOf(u8, app.row(3), "gamma") != null or
+        std.mem.indexOf(u8, app.row(3), "delta") != null);
+    // Controls stay pinned while the body scrolls.
+    try std.testing.expect(std.mem.startsWith(u8, app.row(4), "│y allow"));
+    try std.testing.expect(std.mem.startsWith(u8, app.row(5), "╰"));
+    try std.testing.expect(prompt.max_scroll > 0);
+
+    const max_scroll = prompt.max_scroll;
+    try std.testing.expect(max_scroll > 0);
+    var steps: u16 = 0;
+    while (steps < max_scroll) : (steps += 1) {
+        try std.testing.expect(scrollBy(&prompt, 1));
+        try app.drawWith(&ctx, Ctx.render);
+        try std.testing.expect(std.mem.startsWith(u8, app.row(4), "│y allow"));
+        try std.testing.expect(std.mem.startsWith(u8, app.row(5), "╰"));
+    }
+    try std.testing.expectEqual(max_scroll, prompt.scroll);
+    // The preview tail is reachable at the bottom of the scroll range.
+    try std.testing.expect(app.contains("ls *"));
+    while (prompt.scroll > 0) {
+        try std.testing.expect(scrollBy(&prompt, -1));
+    }
+    try std.testing.expectEqual(@as(u16, 0), prompt.scroll);
+}
+
+test "permission panel shows the complete always preview wrapped and not clipped" {
+    const a = std.testing.allocator;
+    var prompt = try PermissionPrompt.init(
+        a,
+        "bash",
+        &.{ "first-long-command --flag", "second-long-command --flag" },
+    );
+    defer prompt.deinit();
+    const Ctx = struct {
+        prompt: *PermissionPrompt,
+        fn render(ctx: *const @This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            _ = now;
+            draw(ctx.prompt, win, th, 0, panelHeight(ctx.prompt, win.width, win.height));
+        }
+    };
+    const ctx = Ctx{ .prompt = &prompt };
+    const cols: u16 = 28;
+    const rows: u16 = 24;
+    var app = tui.TestApp(u32).new(std.testing.allocator, cols, rows);
+    defer app.deinit();
+    try app.drawWith(&ctx, Ctx.render);
+    const height = panelHeight(&prompt, cols, rows);
+    const inner_w: u16 = cols - 2;
+    // The preview wraps, and the final wrapped line is present in the panel.
+    const preview_rows = wrappedCount(prompt.always_preview, wrappedWidth(inner_w, ALWAYS_PREFIX.len), .Unicode);
+    try std.testing.expect(preview_rows > 1);
+    const controls_row = height - 2;
+    try std.testing.expect(std.mem.startsWith(u8, app.row(controls_row), "│y allow"));
+    var found_tail = false;
+    var row: usize = 1;
+    while (row < controls_row) : (row += 1) {
+        if (std.mem.indexOf(u8, app.row(row), "second-long-command") != null) found_tail = true;
+    }
+    try std.testing.expect(found_tail);
 }
 
 test "permission answer keys map to answers and ignore others" {

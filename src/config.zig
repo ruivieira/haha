@@ -1684,7 +1684,7 @@ test "resolve loads permissions.toml from config dir and keeps faults non-fatal"
     try memfs.writeText("/home/rui/.config/haha/permissions.toml",
         \\default = "deny"
         \\always_yolo = true
-        \\[bash]
+        \\[tools.bash]
         \\allow = ["git *"]
         \\bogus = true
         \\

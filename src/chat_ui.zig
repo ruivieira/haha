@@ -120,6 +120,7 @@ pub const PermissionChannel = struct {
     cond: std.Io.Condition = .init,
     answer_slot: ?permissions.Answer = null,
     closed: bool = false,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(io: std.Io) PermissionChannel {
         return .{ .io = io };
@@ -154,6 +155,17 @@ pub const PermissionChannel = struct {
             return value;
         }
         return null;
+    }
+
+    /// Marks the run as cancelled before releasing a waiting worker, so the
+    /// worker cannot continue the turn after Ctrl+C.
+    pub fn cancel(self: *PermissionChannel) void {
+        self.cancelled.store(true, .release);
+        self.answer(.deny);
+    }
+
+    pub fn isCancelled(self: *const PermissionChannel) bool {
+        return self.cancelled.load(.acquire);
     }
 
     pub fn close(self: *PermissionChannel) void {
@@ -223,10 +235,24 @@ pub fn handleEventWithPermission(
         switch (ev) {
             .key_press => |key| {
                 if (key.matches('c', .{ .ctrl = true })) {
-                    if (perm) |p| p.answer(.deny);
+                    if (perm) |p| p.cancel();
                     s.clearPermission();
                     s.quit = true;
                     return .Quit;
+                }
+                const scroll_delta: i32 = if (key.matches(vaxis.Key.up, .{}))
+                    -1
+                else if (key.matches(vaxis.Key.down, .{}))
+                    1
+                else if (key.matches(vaxis.Key.page_up, .{}))
+                    -3
+                else if (key.matches(vaxis.Key.page_down, .{}))
+                    3
+                else
+                    0;
+                if (scroll_delta != 0) {
+                    if (s.permission) |*p| _ = permission_ui.scrollBy(p, scroll_delta);
+                    return .Redraw;
                 }
                 if (permission_ui.answerForKey(key)) |answer| {
                     s.clearPermission();
@@ -468,6 +494,10 @@ const WorkerCtx = struct {
         const owned = msg.clone(self.allocator) catch return;
         _ = self.pushWake(owned);
     }
+
+    fn cancelled(self: *const WorkerCtx) bool {
+        return self.stop.load(.acquire) or self.permissions.isCancelled();
+    }
 };
 
 fn isCancelled(err: agent.Error) bool {
@@ -479,7 +509,7 @@ fn isCancelled(err: agent.Error) bool {
 
 fn workerEvent(raw: ?*anyopaque, ev: agent.Event) bool {
     const ctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
-    if (ctx.stop.load(.acquire)) return false;
+    if (ctx.cancelled()) return false;
     const borrowed = eventMsg(ev);
     const msg = borrowed.clone(ctx.allocator) catch return false;
     _ = ctx.pushWake(msg);
@@ -488,7 +518,7 @@ fn workerEvent(raw: ?*anyopaque, ev: agent.Event) bool {
 
 fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
     const ctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
-    if (ctx.stop.load(.acquire)) return .deny;
+    if (ctx.cancelled()) return .deny;
     ctx.permissions.arm();
     const borrowed = ui.UiMsg{ .PermissionRequest = .{
         .tool = req.tool,
@@ -497,16 +527,16 @@ fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
     const owned = borrowed.clone(ctx.allocator) catch return .deny;
     if (!ctx.pushWake(owned)) return .deny;
     const answer = ctx.permissions.wait() orelse return .deny;
-    if (ctx.stop.load(.acquire)) return .deny;
+    if (ctx.cancelled()) return .deny;
     return answer;
 }
 
 fn workerMain(ctx: *WorkerCtx) void {
     while (true) {
-        if (ctx.stop.load(.acquire)) break;
+        if (ctx.cancelled()) break;
         const req = ctx.channel.recvBlocking(ctx.io) orelse break;
         defer req.deinit(ctx.allocator);
-        if (ctx.stop.load(.acquire)) break;
+        if (ctx.cancelled()) break;
         var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -522,7 +552,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 cb,
             )) {
                 .ok => |outcome| {
-                    if (ctx.stop.load(.acquire)) break;
+                    if (ctx.cancelled()) break;
                     ctx.pushClonedWake(.{ .Compacted = .{
                         .messages = outcome.messages,
                         .usage = outcome.usage,
@@ -530,7 +560,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                     } });
                 },
                 .err => |err| {
-                    if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
+                    if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .CompactFailed = .{ .message = message } });
                     }
@@ -548,7 +578,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                 cb,
             )) {
                 .ok => |outcome| {
-                    if (ctx.stop.load(.acquire)) break;
+                    if (ctx.cancelled()) break;
                     if (outcome.limit_reached) |limit| {
                         if (agent.limitNotice(arena, limit)) |notice| {
                             ctx.pushClonedWake(.{ .Notice = .{ .text = notice } });
@@ -561,7 +591,7 @@ fn workerMain(ctx: *WorkerCtx) void {
                     } });
                 },
                 .err => |err| {
-                    if (!ctx.stop.load(.acquire) and !isCancelled(err)) {
+                    if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .Failed = .{ .message = message } });
                     }
@@ -1800,8 +1830,6 @@ test "chat ui permission worker joins cleanly when ctrl-c cancels a pending ask"
         handleEventWithPermission(&fixture.state, keyEvent('c', .{ .ctrl = true }), &ch_for_events, &fixture.perm),
     );
     try std.testing.expect(fixture.state.quit);
-    fixture.ctx.stop.store(true, .release);
-    fixture.perm.close();
     fixture.joinAndDrain(a);
     try std.testing.expectEqual(@as(usize, 1), fixture.state.session.history.items.len);
     try std.testing.expect(fixture.state.busy);

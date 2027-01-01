@@ -3150,8 +3150,8 @@ test "ui permission panel sits between todos and prompt and handles tiny screens
     const always_row = try testFindRow(&app, "a: rm *");
     const prompt_row = try testFindRow(&app, "Message haha...");
     try std.testing.expect(todo_row < perm_row);
-    try std.testing.expect(perm_row < hint_row);
-    try std.testing.expect(hint_row == always_row);
+    try std.testing.expect(perm_row < always_row);
+    try std.testing.expect(always_row < hint_row);
     try std.testing.expect(hint_row < prompt_row);
 
     // Narrow and short terminals do not underflow or overlap the prompt.

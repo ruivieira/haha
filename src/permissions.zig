@@ -171,17 +171,12 @@ fn isComplexShell(command: []const u8, segments: []const []const u8) bool {
             '>' => {
                 if (i + 1 < command.len and command[i + 1] == '(') return true;
             },
-            '(' => {
-                if (i + 1 < command.len and command[i + 1] == '(') return true;
-                if (i == 0 or std.mem.trim(u8, command[0..i], " \t\r\n").len == 0) return true;
-            },
+            '(' => return true,
             else => {},
         }
         i += 1;
     }
     if (in_single or in_double) return true;
-    const trimmed = std.mem.trim(u8, command, " \t\r\n");
-    if (trimmed.len > 0 and trimmed[0] == '(') return true;
     for (segments) |segment| {
         if (isShellKeyword(firstToken(segment))) return true;
     }
@@ -286,7 +281,33 @@ fn collectNestedSegments(allocator: std.mem.Allocator, text: []const u8, segment
                 i += 2;
                 continue;
             }
-            if (c == '"') in_double = false;
+            if (c == '"') {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if (c == '`') {
+                if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |close| {
+                    const inner = text[i + 1 .. close];
+                    try splitSegments(allocator, inner, segments);
+                    try collectNestedSegments(allocator, inner, segments);
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (c == '$' and i + 1 < text.len and text[i + 1] == '(') {
+                if (matchingParen(text, i + 1)) |close| {
+                    const inner = text[i + 2 .. close];
+                    try splitSegments(allocator, inner, segments);
+                    try collectNestedSegments(allocator, inner, segments);
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             i += 1;
             continue;
         }
@@ -765,13 +786,20 @@ pub const Manager = struct {
         });
         defer allocator.free(header);
         try out.appendSlice(allocator, header);
+        try out.appendSlice(allocator, "tool defaults:\n");
+        if (self.tool_defaults.len == 0) try out.appendSlice(allocator, "  (none)\n");
+        for (self.tool_defaults) |entry| {
+            const line = try std.fmt.allocPrint(allocator, "  {s} {s}\n", .{ entry.tool, @tagName(entry.effect) });
+            defer allocator.free(line);
+            try out.appendSlice(allocator, line);
+        }
         try out.appendSlice(allocator, "built-in rules:\n");
         for (builtin_rules) |rule| try appendRuleLine(allocator, &out, rule);
         try out.appendSlice(allocator, "config rules:\n");
         if (self.config_rules.items.len == 0) try out.appendSlice(allocator, "  (none)\n");
         for (self.config_rules.items) |rule| try appendRuleLine(allocator, &out, rule);
         const session = try self.sessionRulesSnapshot(allocator);
-        defer allocator.free(session);
+        defer freeRules(allocator, session);
         try out.appendSlice(allocator, "session rules:\n");
         if (session.len == 0) try out.appendSlice(allocator, "  (none)\n");
         for (session) |rule| try appendRuleLine(allocator, &out, rule);
@@ -786,6 +814,14 @@ pub const Manager = struct {
         return out.toOwnedSlice(allocator);
     }
 };
+
+fn freeRules(allocator: std.mem.Allocator, rules: []Rule) void {
+    for (rules) |rule| {
+        allocator.free(rule.tool);
+        if (rule.scope) |scope| allocator.free(scope);
+    }
+    allocator.free(rules);
+}
 
 fn appendRuleLine(allocator: std.mem.Allocator, out: *std.ArrayList(u8), rule: Rule) !void {
     const line = if (rule.scope) |scope|
@@ -898,6 +934,25 @@ test "bashScopes forces prompt on complex constructs and keeps deny scopes" {
 
     const subshell = try bashScopes(a, "(cd /tmp && ls)");
     try std.testing.expect(subshell.force_prompt);
+
+    const trailing = try bashScopes(a, "ls && (rm -rf /tmp/x)");
+    try std.testing.expect(trailing.force_prompt);
+    var found_rm = false;
+    for (trailing.deny_scopes) |segment| {
+        if (std.mem.eql(u8, segment, "rm -rf /tmp/x")) found_rm = true;
+    }
+    try std.testing.expect(found_rm);
+
+    const double_sub = try bashScopes(a, "echo \"$(rm -rf /)\"");
+    try std.testing.expect(double_sub.force_prompt);
+    var found_inner = false;
+    for (double_sub.deny_scopes) |segment| {
+        if (std.mem.eql(u8, segment, "rm -rf /")) found_inner = true;
+    }
+    try std.testing.expect(found_inner);
+
+    const double_backtick = try bashScopes(a, "echo \"`rm -rf /`\"");
+    try std.testing.expect(double_backtick.force_prompt);
 }
 
 test "generalizeScopes wildcards command words and keeps keywords literal" {
@@ -1050,6 +1105,16 @@ test "manager deny_scopes catch nested commands during force_prompt" {
         .denied => |reason| try std.testing.expect(std.mem.indexOf(u8, reason, "rm *") != null),
         else => return error.TestUnexpectedResult,
     }
+    const quoted = try bashScopes(a, "echo \"$(rm -rf /)\"");
+    switch (manager.check("bash", quoted)) {
+        .denied => |reason| try std.testing.expect(std.mem.indexOf(u8, reason, "rm *") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    const trailing = try bashScopes(a, "ls && (rm -rf /)");
+    switch (manager.check("bash", trailing)) {
+        .denied => |reason| try std.testing.expect(std.mem.indexOf(u8, reason, "rm *") != null),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "manager session rules dedupe, snapshot and allowAlways session fallback" {
@@ -1083,13 +1148,15 @@ test "manager describe and denialMessage" {
     const a = arena.allocator();
 
     const rules = [_]Rule{.{ .tool = "bash", .scope = "ls", .effect = .allow }};
-    var manager = try Manager.init(a, std.testing.io, .{ .rules = &rules }, "/tmp", null, false);
+    const defaults = [_]ToolDefault{.{ .tool = "bash", .effect = .deny }};
+    var manager = try Manager.init(a, std.testing.io, .{ .rules = &rules, .tool_defaults = &defaults }, "/tmp", null, false);
     defer manager.deinit();
     _ = manager.toggleYolo();
     try std.testing.expect(manager.isYolo());
 
     const desc = try manager.describe(a);
     try std.testing.expect(std.mem.indexOf(u8, desc, "permissions: default=prompt yolo=on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc, "tool defaults:\n  bash deny") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc, "allow bash `ls`") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc, "allow skill") != null);
 

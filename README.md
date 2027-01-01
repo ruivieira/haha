@@ -183,13 +183,13 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `a` | Permission panel: always allow (saved to `permissions.toml`, or session-only if the config cannot be saved). |
 | `n` / `Esc` | Permission panel: deny this call. |
 | `Ctrl+C` | Permission panel: deny the pending call and quit. |
-
-While a permission request is pending, the input prompt does not receive keys; only the permission panel keys (and `Ctrl+C`) are handled.
 | `Ctrl+T` | Toggle the todo panel when a todo list is active; the key falls through when the list is empty. |
 | Paste | Inserted as text with terminal control sequences sanitized. |
 | `Esc` | Clear the current input; when it is already empty, cancel the turn and leave. |
 | `Ctrl+C` | Cancel and leave. |
 | Mouse | Left click any row of a collapsible block to expand/collapse it. Wheel scrolls the transcript by three rows, including when the pointer is over a block. |
+
+While a permission request is pending, the input prompt does not receive keys; only the permission panel keys (and `Ctrl+C`) are handled. The panel wraps long scopes and shows the complete always-allow preview; `Up`/`Down` and `PageUp`/`PageDown` scroll the scopes and preview while the answer controls stay visible.
 
 ### Todo panel
 
@@ -367,11 +367,11 @@ haha asks for permission before running model-proposed `bash` commands and any u
 
 - **TUI prompt:** `y` allows once, `s` allows for the session, `a` always allows (saved to `permissions.toml`), and `n`/`Esc` denies. A pending request blocks prompt input; `Ctrl+C` denies and quits.
 - **Yolo mode:** `/yolo` toggles it in-session, `--yolo` enables it for a run, and `always_yolo = true` seeds it from the config. Deny rules always win even in yolo mode, and the `force_prompt` guard on complex shell constructs is skipped in yolo mode just like other prompts.
-- **Inspection:** `/permissions` prints the default effect, yolo state, built-in/config/session rules, and any config faults.
+- **Inspection:** `/permissions` prints the default effect, yolo state, per-tool defaults, built-in/config/session rules, and any config faults.
 - **Unattended calls:** in line mode (or any run without a prompt handler) a call that would prompt is denied with an explanatory tool result unless an allow rule matches or yolo mode is active.
-- **Always-allow saving:** saving `a` rewrites `permissions.toml` in canonical form. Comments and custom formatting in that file are not preserved.
+- **Always-allow saving:** saving `a` reloads and validates `permissions.toml` under a lock, merges the new rule, and replaces the file atomically in canonical form. If the file changed since it was loaded, the new rule falls back to session-only. Comments and custom formatting in that file are not preserved.
 
-Bash calls are split into shell-aware segments on top-level `;`, `&&`, `||`, `|`, `&`, and newlines while respecting single/double quotes and backslash escapes. Complex constructs (command substitution, backticks, subshells, heredocs, unbalanced quotes, `((...))`, leading `(`, and shell keywords such as `for`/`if`) force a prompt for the whole command, though deny rules still inspect the segments inside them. "Always allow" generalizes a segment to `<command> *` only when its first token is a real command word; shell keywords and redirects stay literal.
+Bash calls are split into shell-aware segments on top-level `;`, `&&`, `||`, `|`, `&`, and newlines while respecting single/double quotes and backslash escapes. Complex constructs (command substitution and backticks inside or outside double quotes, subshells anywhere in a command, heredocs, unbalanced quotes, `((...))`, and shell keywords such as `for`/`if`) force a prompt for the whole command, though deny rules still inspect the segments inside them. "Always allow" generalizes a segment to `<command> *` only when its first token is a real command word; shell keywords and redirects stay literal.
 
 `permissions.toml` schema:
 
@@ -379,17 +379,19 @@ Bash calls are split into shell-aware segments on top-level `;`, `&&`, `||`, `|`
 default = "prompt"          # allow | deny | prompt (global default)
 always_yolo = false         # seed yolo mode; deny rules still apply
 
-[bash]
+[tools.bash]
 default = "prompt"          # optional per-tool default
 allow = ["git *", "ls"]     # bool (blanket), string, or array of scope patterns
 deny = ["rm -rf *"]
 
-[skill]
+[tools.skill]
 allow = true                # blanket allow
 
-["*"]                       # wildcard tool section
+[tools."*"]                 # wildcard tool section
 deny = ["curl *"]
 ```
+
+Tool policy tables live under `[tools.<name>]` so any registered tool name (including `default`, `always_yolo`, or names longer than 64 bytes) can round-trip without colliding with the root settings.
 
 Scope patterns support `*`/`**` (universal), `cmd *` (matches `cmd` or anything starting with `cmd `), `prefix*` (prefix match), and exact matches. Semantic faults are non-fatal warnings (`warning: permissions.toml: ...` on stderr) and put a section "in doubt": its allows and allow default are dropped while its denies are kept. Invalid TOML syntax or an unreadable file is a startup configuration error, like `providers.toml`.
 

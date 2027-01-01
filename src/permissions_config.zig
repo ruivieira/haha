@@ -25,7 +25,7 @@ pub const SaveResult = union(enum) {
 };
 
 fn isValidToolName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
+    if (name.len == 0) return false;
     if (std.mem.eql(u8, name, "*")) return true;
     for (name) |c| {
         if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
@@ -95,102 +95,29 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) ParseResult {
             }
             continue;
         }
-
-        const section = switch (entry.value) {
-            .table => |section_entries| section_entries,
-            else => {
-                addFault(allocator, &faults, "unknown key '{s}': expected a tool table", .{entry.key}) catch
-                    return .{ .err = "out of memory" };
-                continue;
-            },
-        };
-        if (!isValidToolName(entry.key)) {
-            addFault(allocator, &faults, "invalid tool name '{s}'", .{entry.key}) catch
-                return .{ .err = "out of memory" };
+        if (std.mem.eql(u8, entry.key, "tools")) {
+            const tool_entries = switch (entry.value) {
+                .table => |tool_table| tool_table,
+                else => {
+                    addFault(allocator, &faults, "tools must be a table of tool sections", .{}) catch
+                        return .{ .err = "out of memory" };
+                    continue;
+                },
+            };
+            for (tool_entries) |tool_entry| {
+                parseToolSection(
+                    allocator,
+                    tool_entry.key,
+                    tool_entry.value,
+                    &tool_defaults,
+                    &rules,
+                    &faults,
+                ) catch return .{ .err = "out of memory" };
+            }
             continue;
         }
-
-        var allows: std.ArrayList(Rule) = .empty;
-        var denies: std.ArrayList(Rule) = .empty;
-        var section_default: ?DefaultEffect = null;
-        var doubtful = false;
-
-        for (section) |sec_entry| {
-            if (std.mem.eql(u8, sec_entry.key, "default")) {
-                switch (sec_entry.value) {
-                    .string => |s| {
-                        if (parseDefaultEffect(s)) |effect| {
-                            section_default = effect;
-                        } else {
-                            doubtful = true;
-                            addFault(allocator, &faults, "[{s}] default must be one of allow, deny, prompt", .{entry.key}) catch
-                                return .{ .err = "out of memory" };
-                        }
-                    },
-                    else => {
-                        doubtful = true;
-                        addFault(allocator, &faults, "[{s}] default must be one of allow, deny, prompt", .{entry.key}) catch
-                            return .{ .err = "out of memory" };
-                    },
-                }
-                continue;
-            }
-            if (std.mem.eql(u8, sec_entry.key, "allow") or std.mem.eql(u8, sec_entry.key, "deny")) {
-                const effect: Effect = if (std.mem.eql(u8, sec_entry.key, "allow")) .allow else .deny;
-                const dest = if (effect == .allow) &allows else &denies;
-                switch (sec_entry.value) {
-                    .boolean => |b| {
-                        if (b) {
-                            dest.append(allocator, .{ .tool = entry.key, .scope = null, .effect = effect }) catch
-                                return .{ .err = "out of memory" };
-                        }
-                    },
-                    .string => |s| {
-                        dest.append(allocator, .{ .tool = entry.key, .scope = s, .effect = effect }) catch
-                            return .{ .err = "out of memory" };
-                    },
-                    .array => |items| {
-                        for (items) |item| {
-                            switch (item) {
-                                .string => |s| {
-                                    dest.append(allocator, .{ .tool = entry.key, .scope = s, .effect = effect }) catch
-                                        return .{ .err = "out of memory" };
-                                },
-                                else => {
-                                    doubtful = true;
-                                    addFault(allocator, &faults, "[{s}] {s} array must contain strings only", .{ entry.key, sec_entry.key }) catch
-                                        return .{ .err = "out of memory" };
-                                },
-                            }
-                        }
-                    },
-                    else => {
-                        doubtful = true;
-                        addFault(allocator, &faults, "[{s}] {s} must be a boolean, string or array of strings", .{ entry.key, sec_entry.key }) catch
-                            return .{ .err = "out of memory" };
-                    },
-                }
-                continue;
-            }
-            doubtful = true;
-            addFault(allocator, &faults, "unknown key '{s}' in [{s}]", .{ sec_entry.key, entry.key }) catch
-                return .{ .err = "out of memory" };
-        }
-
-        if (doubtful) {
-            // A section with a bad value is in doubt: drop its allows and an
-            // allow default, keep its denies (fail closed).
-            if (section_default) |effect| {
-                if (effect == .allow) section_default = null;
-            }
-        } else {
-            rules.appendSlice(allocator, allows.items) catch return .{ .err = "out of memory" };
-        }
-        rules.appendSlice(allocator, denies.items) catch return .{ .err = "out of memory" };
-        if (section_default) |effect| {
-            tool_defaults.append(allocator, .{ .tool = entry.key, .effect = effect }) catch
-                return .{ .err = "out of memory" };
-        }
+        addFault(allocator, &faults, "unknown key '{s}': expected [tools.<name>] tables", .{entry.key}) catch
+            return .{ .err = "out of memory" };
     }
 
     const rules_slice = rules.toOwnedSlice(allocator) catch return .{ .err = "out of memory" };
@@ -205,17 +132,106 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) ParseResult {
     } };
 }
 
+fn parseToolSection(
+    allocator: std.mem.Allocator,
+    tool: []const u8,
+    value: toml.Value,
+    tool_defaults: *std.ArrayList(ToolDefault),
+    rules: *std.ArrayList(Rule),
+    faults: *std.ArrayList([]const u8),
+) error{OutOfMemory}!void {
+    const section = switch (value) {
+        .table => |section_entries| section_entries,
+        else => {
+            try addFault(allocator, faults, "[tools.{s}] must be a table", .{tool});
+            return;
+        },
+    };
+    if (!isValidToolName(tool)) {
+        try addFault(allocator, faults, "invalid tool name '{s}'", .{tool});
+        return;
+    }
+
+    var allows: std.ArrayList(Rule) = .empty;
+    var denies: std.ArrayList(Rule) = .empty;
+    var section_default: ?DefaultEffect = null;
+    var doubtful = false;
+
+    for (section) |sec_entry| {
+        if (std.mem.eql(u8, sec_entry.key, "default")) {
+            switch (sec_entry.value) {
+                .string => |s| {
+                    if (parseDefaultEffect(s)) |effect| {
+                        section_default = effect;
+                    } else {
+                        doubtful = true;
+                        try addFault(allocator, faults, "[tools.{s}] default must be one of allow, deny, prompt", .{tool});
+                    }
+                },
+                else => {
+                    doubtful = true;
+                    try addFault(allocator, faults, "[tools.{s}] default must be one of allow, deny, prompt", .{tool});
+                },
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, sec_entry.key, "allow") or std.mem.eql(u8, sec_entry.key, "deny")) {
+            const effect: Effect = if (std.mem.eql(u8, sec_entry.key, "allow")) .allow else .deny;
+            const dest = if (effect == .allow) &allows else &denies;
+            switch (sec_entry.value) {
+                .boolean => |b| {
+                    if (b) {
+                        try dest.append(allocator, .{ .tool = tool, .scope = null, .effect = effect });
+                    }
+                },
+                .string => |s| {
+                    try dest.append(allocator, .{ .tool = tool, .scope = s, .effect = effect });
+                },
+                .array => |items| {
+                    for (items) |item| {
+                        switch (item) {
+                            .string => |s| {
+                                try dest.append(allocator, .{ .tool = tool, .scope = s, .effect = effect });
+                            },
+                            else => {
+                                doubtful = true;
+                                try addFault(allocator, faults, "[tools.{s}] {s} array must contain strings only", .{ tool, sec_entry.key });
+                            },
+                        }
+                    }
+                },
+                else => {
+                    doubtful = true;
+                    try addFault(allocator, faults, "[tools.{s}] {s} must be a boolean, string or array of strings", .{ tool, sec_entry.key });
+                },
+            }
+            continue;
+        }
+        doubtful = true;
+        try addFault(allocator, faults, "unknown key '{s}' in [tools.{s}]", .{ sec_entry.key, tool });
+    }
+
+    if (doubtful) {
+        // A section with a bad value is in doubt: drop its allows and an
+        // allow default, keep its denies (fail closed).
+        if (section_default) |effect| {
+            if (effect == .allow) section_default = null;
+        }
+    } else {
+        try rules.appendSlice(allocator, allows.items);
+    }
+    try rules.appendSlice(allocator, denies.items);
+    if (section_default) |effect| {
+        try tool_defaults.append(allocator, .{ .tool = tool, .effect = effect });
+    }
+}
+
 pub fn load(allocator: std.mem.Allocator, fs: test_support.Fs, config_dir: []const u8) ParseResult {
     const path = std.fs.path.join(allocator, &.{ config_dir, "permissions.toml" }) catch
         return .{ .err = "out of memory" };
-    if (!fs.exists(path)) return .{ .ok = .{} };
     switch (fs.readText(allocator, path)) {
         .ok => |bytes| return parse(allocator, bytes),
-        .missing => {
-            const msg = std.fmt.allocPrint(allocator, "cannot read '{s}': file not found", .{path}) catch
-                return .{ .err = "out of memory" };
-            return .{ .err = msg };
-        },
+        .missing => return .{ .ok = .{} },
         .unreadable => {
             const msg = std.fmt.allocPrint(allocator, "cannot read '{s}': unreadable", .{path}) catch
                 return .{ .err = "out of memory" };
@@ -373,7 +389,7 @@ pub fn format(allocator: std.mem.Allocator, config: Config) ![]u8 {
         if (!emit_default and allow_scopes.items.len == 0 and deny_scopes.items.len == 0 and !allow_blanket and !deny_blanket) continue;
 
         if (out.items.len > 0) try out.append(allocator, '\n');
-        try out.append(allocator, '[');
+        try out.appendSlice(allocator, "[tools.");
         try appendKey(&out, allocator, tool);
         try out.appendSlice(allocator, "]\n");
         if (emit_default) {
@@ -402,6 +418,36 @@ fn ruleExists(rules: []const Rule, rule: Rule) bool {
     return false;
 }
 
+fn toolDefaultEffect(config: Config, tool: []const u8) DefaultEffect {
+    for (config.tool_defaults) |entry| {
+        if (std.mem.eql(u8, entry.tool, tool)) return entry.effect;
+    }
+    return config.default;
+}
+
+fn sameToolDefaults(a: Config, b: Config) bool {
+    for (a.tool_defaults) |entry| {
+        if (toolDefaultEffect(b, entry.tool) != entry.effect) return false;
+    }
+    for (b.tool_defaults) |entry| {
+        if (toolDefaultEffect(a, entry.tool) != entry.effect) return false;
+    }
+    return true;
+}
+
+fn configsEqual(a: Config, b: Config) bool {
+    if (a.default != b.default or a.always_yolo != b.always_yolo) return false;
+    if (!sameToolDefaults(a, b)) return false;
+    if (a.rules.len != b.rules.len) return false;
+    for (a.rules) |rule| {
+        if (!ruleExists(b.rules, rule)) return false;
+    }
+    for (b.rules) |rule| {
+        if (!ruleExists(a.rules, rule)) return false;
+    }
+    return true;
+}
+
 pub fn saveAllowRules(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -412,24 +458,8 @@ pub fn saveAllowRules(
     if (base.faults.len > 0) {
         return .{ .err = "permissions.toml has configuration errors; fix the faults before saving allow rules" };
     }
-    var merged: std.ArrayList(Rule) = .empty;
-    defer merged.deinit(allocator);
-    merged.appendSlice(allocator, base.rules) catch return .{ .err = "out of memory" };
-    for (new_rules) |rule| {
-        if (ruleExists(merged.items, rule)) continue;
-        merged.append(allocator, rule) catch return .{ .err = "out of memory" };
-    }
-    const updated = Config{
-        .default = base.default,
-        .always_yolo = base.always_yolo,
-        .tool_defaults = base.tool_defaults,
-        .rules = merged.items,
-        .faults = &.{},
-    };
-    const text = format(allocator, updated) catch return .{ .err = "failed to format permissions.toml: out of memory" };
-    defer allocator.free(text);
-
-    std.Io.Dir.cwd().createDirPath(io, config_dir) catch |err| {
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, config_dir) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "cannot create config directory '{s}': {s}", .{ config_dir, @errorName(err) }) catch
             return .{ .err = "failed to save permissions.toml" };
         return .{ .err = msg };
@@ -437,8 +467,74 @@ pub fn saveAllowRules(
     const path = std.fs.path.join(allocator, &.{ config_dir, "permissions.toml" }) catch
         return .{ .err = "out of memory" };
     defer allocator.free(path);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch |err| {
+    const lock_path = std.fs.path.join(allocator, &.{ config_dir, "permissions.toml.lock" }) catch
+        return .{ .err = "out of memory" };
+    defer allocator.free(lock_path);
+    const lock_file = cwd.createFile(io, lock_path, .{
+        .read = true,
+        .truncate = false,
+        .lock = .exclusive,
+    }) catch |err| {
+        const msg = std.fmt.allocPrint(allocator, "cannot lock '{s}': {s}", .{ lock_path, @errorName(err) }) catch
+            return .{ .err = "failed to save permissions.toml" };
+        return .{ .err = msg };
+    };
+    defer lock_file.close(io);
+
+    const bytes: ?[]u8 = blk: {
+        const data = cwd.readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => break :blk null,
+            else => {
+                const msg = std.fmt.allocPrint(allocator, "cannot read '{s}': {s}", .{ path, @errorName(err) }) catch
+                    return .{ .err = "failed to save permissions.toml" };
+                return .{ .err = msg };
+            },
+        };
+        break :blk data;
+    };
+    var current: Config = .{};
+    if (bytes) |buf| {
+        switch (parse(allocator, buf)) {
+            .ok => |cfg| current = cfg,
+            .err => |err_msg| return .{ .err = err_msg },
+        }
+    }
+    if (current.faults.len > 0) {
+        return .{ .err = "permissions.toml has configuration errors; fix the faults before saving allow rules" };
+    }
+    if (!configsEqual(current, base)) {
+        return .{ .err = "permissions.toml changed since it was loaded; the allow rule applies to this session only" };
+    }
+
+    var merged: std.ArrayList(Rule) = .empty;
+    defer merged.deinit(allocator);
+    merged.appendSlice(allocator, current.rules) catch return .{ .err = "out of memory" };
+    for (new_rules) |rule| {
+        if (ruleExists(merged.items, rule)) continue;
+        merged.append(allocator, rule) catch return .{ .err = "out of memory" };
+    }
+    const updated = Config{
+        .default = current.default,
+        .always_yolo = current.always_yolo,
+        .tool_defaults = current.tool_defaults,
+        .rules = merged.items,
+        .faults = &.{},
+    };
+    const text = format(allocator, updated) catch return .{ .err = "failed to format permissions.toml: out of memory" };
+    defer allocator.free(text);
+
+    const tmp_path = std.fs.path.join(allocator, &.{ config_dir, "permissions.toml.tmp" }) catch
+        return .{ .err = "out of memory" };
+    defer allocator.free(tmp_path);
+    cwd.writeFile(io, .{ .sub_path = tmp_path, .data = text }) catch |err| {
+        cwd.deleteFile(io, tmp_path) catch {};
         const msg = std.fmt.allocPrint(allocator, "cannot write '{s}': {s}", .{ path, @errorName(err) }) catch
+            return .{ .err = "failed to save permissions.toml" };
+        return .{ .err = msg };
+    };
+    cwd.rename(tmp_path, cwd, path, io) catch |err| {
+        cwd.deleteFile(io, tmp_path) catch {};
+        const msg = std.fmt.allocPrint(allocator, "cannot replace '{s}': {s}", .{ path, @errorName(err) }) catch
             return .{ .err = "failed to save permissions.toml" };
         return .{ .err = msg };
     };
@@ -459,15 +555,15 @@ test "permissions config parses defaults, tools, bools, arrays and wildcard" {
         \\default = "deny"
         \\always_yolo = true
         \\
-        \\[bash]
+        \\[tools.bash]
         \\default = "prompt"
         \\allow = ["git *", "ls"]
         \\deny = "rm -rf *"
         \\
-        \\[skill]
+        \\[tools.skill]
         \\allow = true
         \\
-        \\["*"]
+        \\[tools."*"]
         \\deny = ["curl *"]
     ;
     const cfg = switch (parse(a, text)) {
@@ -502,12 +598,12 @@ test "permissions config faults drop allows but keep denies" {
     const text =
         \\default = "bogus"
         \\unknown = 1
-        \\[bash]
+        \\[tools.bash]
         \\default = "allow"
         \\allow = ["git *"]
         \\deny = ["rm *"]
         \\bogus_key = true
-        \\["bad name!"]
+        \\[tools."bad name!"]
         \\allow = true
     ;
     const cfg = switch (parse(a, text)) {
@@ -553,9 +649,9 @@ test "permissions config format round-trips" {
     };
     const text = try format(a, cfg);
     try std.testing.expect(std.mem.indexOf(u8, text, "default = \"allow\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "[\"*\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[tools.\"*\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "allow = true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "[bash]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[tools.bash]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "default = \"prompt\"") != null);
 
     const parsed = switch (parse(a, text)) {
@@ -570,6 +666,50 @@ test "permissions config format round-trips" {
     try std.testing.expectEqual(@as(usize, 1), parsed.tool_defaults.len);
     try std.testing.expectEqual(DefaultEffect.prompt, parsed.tool_defaults[0].effect);
     try std.testing.expectEqual(@as(usize, 4), parsed.rules.len);
+}
+
+test "permissions config round-trips reserved and long tool names" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var long_buf: [65]u8 = undefined;
+    @memset(long_buf[0..], 't');
+    const long_name: []const u8 = &long_buf;
+    const cfg = Config{
+        .default = .deny,
+        .always_yolo = true,
+        .tool_defaults = &.{
+            .{ .tool = "default", .effect = .allow },
+            .{ .tool = "always_yolo", .effect = .prompt },
+        },
+        .rules = &.{
+            .{ .tool = "default", .scope = "ls", .effect = .allow },
+            .{ .tool = "always_yolo", .scope = null, .effect = .allow },
+            .{ .tool = long_name, .scope = null, .effect = .allow },
+        },
+    };
+    const text = try format(a, cfg);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[tools.default]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[tools.always_yolo]") != null);
+    const parsed = switch (parse(a, text)) {
+        .ok => |c| c,
+        .err => |e| {
+            std.debug.print("reserved round-trip parse failed: {s}\n{s}\n", .{ e, text });
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 0), parsed.faults.len);
+    try std.testing.expectEqual(DefaultEffect.deny, parsed.default);
+    try std.testing.expect(parsed.always_yolo);
+    try std.testing.expectEqual(@as(usize, 2), parsed.tool_defaults.len);
+    try std.testing.expectEqual(@as(usize, 3), parsed.rules.len);
+    var found_long = false;
+    for (parsed.rules) |rule| {
+        if (std.mem.eql(u8, rule.tool, long_name)) found_long = true;
+    }
+    try std.testing.expect(found_long);
 }
 
 test "permissions config load returns defaults when missing" {
@@ -592,6 +732,12 @@ test "permissions config load returns defaults when missing" {
         .err => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(DefaultEffect.deny, loaded.default);
+
+    try memfs.makeDirAll("/home/rui/.config/haha/permissions.toml");
+    switch (load(a, memfs.fs(), "/home/rui/.config/haha")) {
+        .err => |e| try std.testing.expect(std.mem.indexOf(u8, e, "unreadable") != null),
+        .ok => return error.TestUnexpectedResult,
+    }
 }
 
 test "permissions config saveAllowRules writes, merges and refuses faults" {
@@ -608,6 +754,10 @@ test "permissions config saveAllowRules writes, merges and refuses faults" {
         .default = .prompt,
         .rules = &.{.{ .tool = "bash", .scope = "ls", .effect = .allow }},
     };
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "permissions.toml",
+        .data = "[tools.bash]\nallow = \"ls\"\n",
+    });
     const new_rules = [_]Rule{
         .{ .tool = "bash", .scope = "git *", .effect = .allow },
         .{ .tool = "bash", .scope = "ls", .effect = .allow },
@@ -625,6 +775,18 @@ test "permissions config saveAllowRules writes, merges and refuses faults" {
     // Duplicate not written twice.
     const first = std.mem.indexOf(u8, text, "\"ls\"").?;
     try std.testing.expect(std.mem.indexOfPos(u8, text, first + 1, "\"ls\"") == null);
+
+    // A stale snapshot must not overwrite newer policy changes.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "permissions.toml",
+        .data = "[tools.bash]\nallow = \"ls\"\ndeny = \"rm *\"\n",
+    });
+    switch (saveAllowRules(a, std.testing.io, dir_path, base, &new_rules)) {
+        .err => |e| try std.testing.expect(std.mem.indexOf(u8, e, "changed") != null),
+        .ok => return error.TestUnexpectedResult,
+    }
+    const preserved = try tmp.dir.readFileAlloc(std.testing.io, "permissions.toml", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, preserved, "deny = \"rm *\"") != null);
 
     const faulted = Config{ .faults = &.{"bad"} };
     switch (saveAllowRules(a, std.testing.io, dir_path, faulted, &new_rules)) {
