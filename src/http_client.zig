@@ -527,6 +527,7 @@ pub const SseParser = struct {
     event_buf: std.ArrayList(u8) = .empty,
     has_data: bool = false,
     line_start: usize = 0,
+    skip_lf: bool = false,
     stopped: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) SseParser {
@@ -551,16 +552,41 @@ pub const SseParser = struct {
         const end = @min(to, buffer.len);
         if (from >= end) return .{ .ok = {} };
         var i = from;
-        if (self.line_buf.items.len == 0) self.line_start = from;
+        // A CRLF pair may be split across feeds; the LF of a completed CR line
+        // terminator must not end a second (empty) line.
+        if (self.skip_lf) {
+            self.skip_lf = false;
+            if (buffer[i] == '\n') i += 1;
+        }
+        if (self.line_buf.items.len == 0) self.line_start = i;
 
         while (i < end) {
             if (self.stopped) break;
-            const nl = std.mem.findScalarPos(u8, buffer[0..end], i, '\n');
-            if (nl) |nl_pos| {
-                if (self.line_buf.items.len + (nl_pos - i) > MAX_SSE_LINE_BYTES) {
+            var term_at: ?usize = null;
+            var term_len: usize = 1;
+            var j = i;
+            while (j < end) : (j += 1) {
+                if (buffer[j] == '\n') {
+                    term_at = j;
+                    term_len = 1;
+                    break;
+                }
+                if (buffer[j] == '\r') {
+                    term_at = j;
+                    if (j + 1 < end and buffer[j + 1] == '\n') {
+                        term_len = 2;
+                    } else {
+                        term_len = 1;
+                        if (j + 1 == end) self.skip_lf = true;
+                    }
+                    break;
+                }
+            }
+            if (term_at) |pos| {
+                if (self.line_buf.items.len + (pos - i) > MAX_SSE_LINE_BYTES) {
                     return .{ .err = .{ .at = self.line_start, .message = "SSE line too long" } };
                 }
-                self.line_buf.appendSlice(self.allocator, buffer[i..nl_pos]) catch {
+                self.line_buf.appendSlice(self.allocator, buffer[i..pos]) catch {
                     return .{ .err = .{ .at = self.line_start, .message = "out of memory" } };
                 };
                 const res = self.processLine(allocator, cb);
@@ -569,7 +595,7 @@ pub const SseParser = struct {
                     .err => |e| return .{ .err = e },
                 }
                 self.line_buf.clearRetainingCapacity();
-                i = nl_pos + 1;
+                i = pos + term_len;
                 self.line_start = i;
             } else {
                 const rest = end - i;
@@ -855,6 +881,30 @@ test "SSE parser buffers partial lines and ignores incomplete events" {
     }
     try std.testing.expectEqual(@as(usize, 1), collect.items.items.len);
     try std.testing.expectEqualStrings("hello", collect.items.items[0]);
+}
+
+test "SSE parser treats lone CR and CRLF as line endings across chunk splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = "data: a\r\n\r\ndata: b\r\rdata: c\r\n\r\n";
+    var chunk: usize = 1;
+    while (chunk <= text.len) : (chunk += 1) {
+        var parser = SseParser.init(arena);
+        var collect = SseCollect{ .allocator = arena };
+        switch (driveSse(arena, &parser, text, chunk, &collect)) {
+            .ok => {},
+            .err => |e| {
+                std.debug.print("unexpected SSE error at {d}: {s}\n", .{ e.at, e.message });
+                return error.TestUnexpectedResult;
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 3), collect.items.items.len);
+        try std.testing.expectEqualStrings("a", collect.items.items[0]);
+        try std.testing.expectEqualStrings("b", collect.items.items[1]);
+        try std.testing.expectEqualStrings("c", collect.items.items[2]);
+    }
 }
 
 test "SSE parser reports invalid UTF-8 with the absolute byte offset" {

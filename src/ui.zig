@@ -40,6 +40,7 @@ pub const Entry = struct {
     output: []const u8 = "",
     annotation: []const u8 = "",
     status: BlockStatus = .Ok,
+    pending: bool = false,
     expanded: bool = false,
     inner_scroll: u64 = 0,
     inner_follow_tail: bool = false,
@@ -80,6 +81,7 @@ pub const ChatRequest = struct {
 pub const UiMsg = union(enum) {
     ThinkingDelta: struct { text: []const u8 },
     Delta: struct { text: []const u8 },
+    ToolPending: struct { id: []const u8, name: []const u8 },
     ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
     ToolResult: struct {
         id: []const u8,
@@ -273,8 +275,7 @@ pub const UiState = struct {
         self.lines_dirty = true;
     }
 
-    pub fn onToolCall(self: *UiState, id: []const u8, name: []const u8, summary: []const u8) void {
-        self.finishThinking(true);
+    fn closeAssistantEntry(self: *UiState) void {
         if (self.active_entry) |idx| {
             const i: usize = @intCast(idx);
             if (i < self.entries.items.len) {
@@ -287,7 +288,51 @@ pub const UiState = struct {
             }
             self.active_entry = null;
         }
-        _ = self.entries.items.len;
+    }
+
+    pub fn onToolPending(self: *UiState, id: []const u8, name: []const u8) void {
+        self.finishThinking(true);
+        self.closeAssistantEntry();
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.entries.items[i];
+            if (entry.kind == .Tool and entry.pending and std.mem.eql(u8, entry.id, id)) return;
+        }
+        self.entries.append(self.allocator, .{
+            .kind = .Tool,
+            .text = "",
+            .id = dupeString(self.allocator, id),
+            .name = dupeString(self.allocator, name),
+            .summary = "",
+            .status = .Running,
+            .pending = true,
+            .expanded = false,
+            .inner_scroll = 0,
+            .inner_follow_tail = false,
+        }) catch @panic("out of memory");
+        self.lines_dirty = true;
+        self.follow_tail = true;
+        if (self.active_thinking != null) self.active_thinking = null;
+    }
+
+    pub fn onToolCall(self: *UiState, id: []const u8, name: []const u8, summary: []const u8) void {
+        self.finishThinking(true);
+        self.closeAssistantEntry();
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &self.entries.items[i];
+            if (entry.kind == .Tool and entry.pending and std.mem.eql(u8, entry.id, id)) {
+                if (name.len > 0) entry.name = dupeString(self.allocator, name);
+                entry.summary = dupeString(self.allocator, summary);
+                entry.status = .Running;
+                entry.pending = false;
+                self.lines_dirty = true;
+                self.follow_tail = true;
+                return;
+            }
+        }
         self.entries.append(self.allocator, .{
             .kind = .Tool,
             .text = "",
@@ -646,6 +691,7 @@ pub const UiState = struct {
         switch (msg) {
             .ThinkingDelta => |m| self.onThinkingDelta(m.text),
             .Delta => |m| self.onDelta(m.text),
+            .ToolPending => |m| self.onToolPending(m.id, m.name),
             .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
             .AssistantStart => self.onAssistantStart(),
@@ -2538,4 +2584,24 @@ test "ui compaction notices push system entries" {
     try std.testing.expect(s.entries.items[1].kind == .System);
     try std.testing.expectEqualStrings("compacted context: 1000 -> 250 tokens", s.entries.items[1].text);
     try std.testing.expect(s.follow_tail);
+}
+
+test "ui tool pending entry is completed in place by its tool call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var s = UiState.new(a, "test/test-model");
+    _ = s.startTurn("run");
+    try std.testing.expect(s.onMsg(.{ .ToolPending = .{ .id = "c1", .name = "bash" } }) == .Redraw);
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
+    try std.testing.expect(s.entries.items[1].kind == .Tool);
+    try std.testing.expect(s.entries.items[1].pending);
+    try std.testing.expectEqualStrings("bash", s.entries.items[1].name);
+    try std.testing.expectEqualStrings("", s.entries.items[1].summary);
+    try std.testing.expect(s.onMsg(.{ .ToolCall = .{ .id = "c1", .name = "bash", .summary = "ls" } }) == .Redraw);
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
+    try std.testing.expect(!s.entries.items[1].pending);
+    try std.testing.expectEqualStrings("ls", s.entries.items[1].summary);
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
 }

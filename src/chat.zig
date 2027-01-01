@@ -52,6 +52,7 @@ fn testConfig() config.ResolvedConfig {
         .headers = &.{},
         .context_window = 131_072,
         .max_steps = null,
+        .max_retries = 0,
     };
 }
 

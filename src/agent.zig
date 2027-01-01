@@ -11,6 +11,7 @@ const tool = @import("tool.zig");
 pub const Event = union(enum) {
     ThinkingDelta: struct { text: []const u8 },
     Delta: struct { text: []const u8 },
+    ToolPending: struct { id: []const u8, name: []const u8 },
     ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
     ToolResult: struct {
         id: []const u8,
@@ -244,6 +245,7 @@ const StreamCtx = struct {
     allocator: std.mem.Allocator,
     on_event: EventCallback,
     oom: bool = false,
+    streamed: bool = false,
 
     fn call(raw: ?*anyopaque, kind: provider.StreamDelta, text: []const u8) bool {
         const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
@@ -251,13 +253,42 @@ const StreamCtx = struct {
             self.oom = true;
             return false;
         };
+        self.streamed = true;
         const ev: Event = switch (kind) {
             .Content => .{ .Delta = .{ .text = copy } },
             .Reasoning => .{ .ThinkingDelta = .{ .text = copy } },
         };
         return self.on_event.call(self.on_event.ctx, ev);
     }
+
+    fn onToolStart(raw: ?*anyopaque, id: []const u8, name: []const u8) bool {
+        const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
+        const id_copy = self.allocator.dupe(u8, id) catch {
+            self.oom = true;
+            return false;
+        };
+        const name_copy = self.allocator.dupe(u8, name) catch {
+            self.oom = true;
+            return false;
+        };
+        self.streamed = true;
+        return self.on_event.call(self.on_event.ctx, .{ .ToolPending = .{
+            .id = id_copy,
+            .name = name_copy,
+        } });
+    }
 };
+
+fn retryDelayMs(cfg: config.ResolvedConfig, retry_number: u32) u64 {
+    if (cfg.retry_base_ms == 0 or cfg.retry_max_ms == 0) return 0;
+    var delay = cfg.retry_base_ms;
+    var i: u32 = 1;
+    while (i < retry_number) : (i += 1) {
+        if (delay >= cfg.retry_max_ms or delay > std.math.maxInt(u64) / 2) break;
+        delay *= 2;
+    }
+    return @min(delay, cfg.retry_max_ms);
+}
 
 pub fn runTurn(
     allocator: std.mem.Allocator,
@@ -329,15 +360,17 @@ pub fn runTurn(
         }
 
         var reply_slot: ?provider.Reply = null;
+        var retries_used: u32 = 0;
         while (reply_slot == null) {
             const wire = wireMessages(allocator, history.items, system_prompt) catch return .{ .err = oomError() };
             var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event };
-            const attempt = provider.streamChatWithToolsParts(
+            const attempt = provider.streamChatWithToolsPartsHooks(
                 allocator,
                 cfg,
                 wire,
                 tools,
                 .{ .ctx = &stream_ctx, .call = StreamCtx.call },
+                .{ .ctx = &stream_ctx, .call = StreamCtx.onToolStart },
             );
             switch (attempt) {
                 .ok => |reply| reply_slot = reply,
@@ -368,10 +401,20 @@ pub fn runTurn(
                                         return .{ .err = oomError() };
                                     local_gauge = compacted.gauge;
                                     total_usage = compacted.usage;
+                                    retries_used = 0;
                                     continue;
                                 },
                             }
                         }
+                    }
+                    if (!stream_ctx.streamed and retries_used < cfg.max_retries and provider.isRetryable(err)) {
+                        retries_used += 1;
+                        const delay = retryDelayMs(cfg, retries_used);
+                        if (delay > 0) {
+                            const ms: i64 = @intCast(@min(delay, std.math.maxInt(i64)));
+                            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(ms), .awake) catch {};
+                        }
+                        continue;
                     }
                     return .{ .err = .{ .Provider = err } };
                 },
@@ -467,6 +510,7 @@ fn testConfig() config.ResolvedConfig {
         .headers = &.{},
         .context_window = 131_072,
         .max_steps = null,
+        .max_retries = 0,
     };
 }
 
@@ -543,7 +587,7 @@ const Recorder = struct {
                 return self.push("result:{s}", .{e.text});
             },
             .AssistantStart => return self.push("start", .{}),
-            .CompactionStarted, .CompactionDone => return true,
+            .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
 
@@ -649,7 +693,7 @@ const DetailedCtx = struct {
                 e.id, e.name, e.text, e.output, e.annotation, e.is_error,
             }),
             .AssistantStart => return self.push("start", .{}),
-            .CompactionStarted, .CompactionDone => return true,
+            .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
 
@@ -1724,4 +1768,161 @@ test "agent compact empty messages returns unchanged with no request or events" 
     try std.testing.expect(outcome.gauge.measured == 7 and outcome.gauge.appended == 3);
     try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
     try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
+}
+
+const PendingCtx = struct {
+    allocator: std.mem.Allocator,
+    events: std.ArrayList([]const u8) = .empty,
+    switched: bool = false,
+    final_body: []const u8,
+
+    fn push(self: *PendingCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *PendingCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| return self.push("pending:{s}:{s}", .{ e.id, e.name }),
+            .ToolCall => |e| return self.push("call:{s}:{s}:{s}", .{ e.id, e.name, e.summary }),
+            .ToolResult => |e| {
+                if (!self.switched) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost("/v1/chat/completions", 200, self.final_body);
+                    self.switched = true;
+                }
+                return self.push("result:{s}", .{e.text});
+            },
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            .AssistantStart => return self.push("start", .{}),
+            .ThinkingDelta, .CompactionStarted, .CompactionDone => return true,
+        }
+    }
+
+    fn callback(self: *PendingCtx) EventCallback {
+        return callbackFor(PendingCtx, self);
+    }
+};
+
+test "agent run_turn emits ToolPending before ToolCall" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var ctx = PendingCtx{ .allocator = arena, .final_body = final_body };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        ctx.callback(),
+    ));
+    try std.testing.expectEqual(@as(usize, 5), ctx.events.items.len);
+    try std.testing.expectEqualStrings("pending:c1:bash", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("call:c1:bash:printf out", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("result:out\nExit code: 0", ctx.events.items[2]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[3]);
+    try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+}
+
+test "agent run_turn retries 5xx only when nothing streamed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(3);
+
+    http_client.stubOnPost("/v1/chat/completions", 503, "down");
+    var cfg = testConfig();
+    cfg.max_retries = 2;
+    cfg.retry_base_ms = 0;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = DetailedCtx{ .allocator = arena };
+    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => |pe| switch (pe) {
+                .Status => |s| s.status == 503,
+                else => false,
+            },
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 3), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 0), ctx.events.items.len);
+}
+
+test "agent run_turn does not retry after a delta was streamed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(3);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
+        \\data: {"error":{"code":503,"message":"boom"}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    var cfg = testConfig();
+    cfg.max_retries = 2;
+    cfg.retry_base_ms = 0;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var ctx = DetailedCtx{ .allocator = arena };
+    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const caught = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => |pe| switch (pe) {
+                .Status => |s| s.status == 503,
+                else => false,
+            },
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(caught);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 1), ctx.events.items.len);
+    try std.testing.expectEqualStrings("delta:Hi", ctx.events.items[0]);
+}
+
+test "agent retry delay grows with a cap" {
+    var cfg = testConfig();
+    cfg.retry_base_ms = 100;
+    cfg.retry_max_ms = 350;
+    try std.testing.expectEqual(@as(u64, 100), retryDelayMs(cfg, 1));
+    try std.testing.expectEqual(@as(u64, 200), retryDelayMs(cfg, 2));
+    try std.testing.expectEqual(@as(u64, 350), retryDelayMs(cfg, 3));
+    try std.testing.expectEqual(@as(u64, 350), retryDelayMs(cfg, 10));
+    cfg.retry_base_ms = 0;
+    try std.testing.expectEqual(@as(u64, 0), retryDelayMs(cfg, 1));
 }

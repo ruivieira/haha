@@ -130,11 +130,25 @@ pub const TextCallback = struct {
     call: *const fn (ctx: ?*anyopaque, text: []const u8) bool,
 };
 
+pub const ToolStartCallback = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (ctx: ?*anyopaque, id: []const u8, name: []const u8) bool,
+};
+
 pub const STREAM_STOPPED_MESSAGE: []const u8 = "streaming response consumer stopped";
 
 const READ_CHUNK_BYTES: usize = 16_384;
 const ERROR_BODY_LIMIT: usize = 4096;
 const MAX_STREAM_TOOL_CALLS: u64 = 32;
+const UNKNOWN_TOOL_NAME: []const u8 = "haha_unknown_tool";
+
+/// Providers that omit tool call ids get a stable synthetic one per call.
+var next_synthetic_tool_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn newSyntheticToolId(allocator: std.mem.Allocator) ![]const u8 {
+    const n = next_synthetic_tool_id.fetchAdd(1, .monotonic);
+    return std.fmt.allocPrint(allocator, "haha_tool_{d}", .{n});
+}
 
 // ---------------------------------------------------------------------------
 // Descriptions
@@ -181,6 +195,14 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
         } else return true;
     }
     return false;
+}
+
+/// A 429 or 5xx is worth another request once the stream is backoff-delayed.
+pub fn isRetryable(err: Error) bool {
+    return switch (err) {
+        .Status => |s| s.status == 429 or (s.status >= 500 and s.status <= 599),
+        else => false,
+    };
 }
 
 pub fn isContextOverflow(err: Error) bool {
@@ -336,9 +358,15 @@ const ToolCallDelta = struct {
     arguments: ?[]const u8 = null,
 };
 
+const DeltaPart = struct {
+    kind: StreamDelta,
+    text: []const u8,
+};
+
 const StreamChunk = struct {
     content: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    parts: []const DeltaPart = &.{},
     tool_calls: []const ToolCallDelta = &.{},
     usage: ?Usage = null,
 };
@@ -377,6 +405,94 @@ fn optU64(v: std.json.Value, name: []const u8) ParseChunkError!?u64 {
     return try u64Value(f);
 }
 
+fn contentDeltaParts(
+    allocator: std.mem.Allocator,
+    value: std.json.Value,
+    out: *std.ArrayList(DeltaPart),
+) ParseChunkError!void {
+    const arr = switch (value) {
+        .array => |a| a,
+        else => return error.Malformed,
+    };
+    for (arr.items) |elem| {
+        if (elem != .object) return error.Malformed;
+        const kind = (try optString(elem, "type")) orelse return error.Malformed;
+        if (std.mem.eql(u8, kind, "text")) {
+            const text = (try optString(elem, "text")) orelse return error.Malformed;
+            out.append(allocator, .{ .kind = .Content, .text = text }) catch return error.OutOfMemory;
+        } else if (std.mem.eql(u8, kind, "thinking")) {
+            const thinking_val = objectField(elem, "thinking") orelse return error.Malformed;
+            const thinking = switch (thinking_val) {
+                .array => |a| a,
+                else => return error.Malformed,
+            };
+            for (thinking.items) |item| {
+                const text: []const u8 = switch (item) {
+                    .string => |s| s,
+                    .object => (try optString(item, "text")) orelse return error.Malformed,
+                    else => return error.Malformed,
+                };
+                out.append(allocator, .{ .kind = .Reasoning, .text = text }) catch return error.OutOfMemory;
+            }
+        } else {
+            return error.Malformed;
+        }
+    }
+}
+
+fn parseDeltaObject(
+    allocator: std.mem.Allocator,
+    delta: std.json.Value,
+    chunk: *StreamChunk,
+) ParseChunkError!void {
+    if (delta != .object) return error.Malformed;
+
+    if (objectField(delta, "content")) |content_val| {
+        switch (content_val) {
+            .string => |s| chunk.content = s,
+            .array => {
+                var parts: std.ArrayList(DeltaPart) = .empty;
+                try contentDeltaParts(allocator, content_val, &parts);
+                chunk.parts = parts.items;
+            },
+            else => return error.Malformed,
+        }
+    }
+
+    const rc = try optString(delta, "reasoning_content");
+    if (rc) |text| {
+        if (text.len > 0) chunk.reasoning = text;
+    }
+    if (chunk.reasoning == null) {
+        const alt = try optString(delta, "reasoning");
+        if (alt) |text| {
+            if (text.len > 0) chunk.reasoning = text;
+        }
+    }
+
+    if (objectField(delta, "tool_calls")) |tc_val| {
+        const tc_arr = switch (tc_val) {
+            .array => |a| a,
+            else => return error.Malformed,
+        };
+        var list: std.ArrayList(ToolCallDelta) = .empty;
+        for (tc_arr.items) |elem| {
+            if (elem == .null) continue;
+            if (elem != .object) return error.Malformed;
+            var d = ToolCallDelta{};
+            if (try optU64(elem, "index")) |idx| d.index = idx;
+            d.id = try optString(elem, "id");
+            if (objectField(elem, "function")) |func| {
+                if (func != .object) return error.Malformed;
+                d.name = try optString(func, "name");
+                d.arguments = try optString(func, "arguments");
+            }
+            list.append(allocator, d) catch return error.OutOfMemory;
+        }
+        chunk.tool_calls = list.items;
+    }
+}
+
 fn parseChunk(allocator: std.mem.Allocator, data: []const u8) ParseChunkError!StreamChunk {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -396,42 +512,9 @@ fn parseChunk(allocator: std.mem.Allocator, data: []const u8) ParseChunkError!St
             if (first != .null) {
                 if (first != .object) return error.Malformed;
                 if (objectField(first, "delta")) |delta| {
-                    if (delta != .object) return error.Malformed;
-
-                    chunk.content = try optString(delta, "content");
-
-                    const rc = try optString(delta, "reasoning_content");
-                    if (rc) |text| {
-                        if (text.len > 0) chunk.reasoning = text;
-                    }
-                    if (chunk.reasoning == null) {
-                        const alt = try optString(delta, "reasoning");
-                        if (alt) |text| {
-                            if (text.len > 0) chunk.reasoning = text;
-                        }
-                    }
-
-                    if (objectField(delta, "tool_calls")) |tc_val| {
-                        const tc_arr = switch (tc_val) {
-                            .array => |a| a,
-                            else => return error.Malformed,
-                        };
-                        var list: std.ArrayList(ToolCallDelta) = .empty;
-                        for (tc_arr.items) |elem| {
-                            if (elem == .null) continue;
-                            if (elem != .object) return error.Malformed;
-                            var d = ToolCallDelta{};
-                            if (try optU64(elem, "index")) |idx| d.index = idx;
-                            d.id = try optString(elem, "id");
-                            if (objectField(elem, "function")) |func| {
-                                if (func != .object) return error.Malformed;
-                                d.name = try optString(func, "name");
-                                d.arguments = try optString(func, "arguments");
-                            }
-                            list.append(allocator, d) catch return error.OutOfMemory;
-                        }
-                        chunk.tool_calls = list.items;
-                    }
+                    try parseDeltaObject(allocator, delta, &chunk);
+                } else if (objectField(first, "message")) |message| {
+                    try parseDeltaObject(allocator, message, &chunk);
                 }
             }
         }
@@ -454,6 +537,71 @@ fn parseChunk(allocator: std.mem.Allocator, data: []const u8) ParseChunkError!St
     }
 
     return chunk;
+}
+
+fn parseStatus(raw: []const u8) ?u16 {
+    const n = std.fmt.parseInt(u16, raw, 10) catch return null;
+    if (n >= 400 and n <= 599) return n;
+    return null;
+}
+
+fn errorCodeStatus(value: std.json.Value) ?u16 {
+    return switch (value) {
+        .integer => |n| if (n >= 400 and n <= 599) @intCast(n) else null,
+        .number_string => |s| parseStatus(s),
+        .string => |s| parseStatus(s),
+        else => null,
+    };
+}
+
+/// An error frame inside a 200 stream. Recognise the `error` object/string so
+/// it becomes a provider error instead of a chunk that silently carries no
+/// content. Unknown shapes read as a 400, like nigiri's SSE error payload.
+fn parseErrorPayload(allocator: std.mem.Allocator, data: []const u8) ?Error {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, data, .{}) catch return null;
+    if (parsed != .object) return null;
+    const err_val = objectField(parsed, "error") orelse return null;
+    switch (err_val) {
+        .string => {},
+        .object => {},
+        else => return null,
+    }
+
+    var status: u16 = 400;
+    if (err_val == .object) {
+        if (objectField(err_val, "code")) |code| {
+            if (errorCodeStatus(code)) |s| status = s;
+        }
+        if (status == 400) {
+            var tag: ?[]const u8 = null;
+            if (objectField(err_val, "type")) |tv| {
+                if (tv == .string) tag = tv.string;
+            }
+            if (objectField(err_val, "metadata")) |mv| {
+                if (objectField(mv, "error_type")) |tv| {
+                    if (tv == .string) tag = tv.string;
+                }
+            }
+            if (tag) |t| {
+                if (containsIgnoreCase(t, "rate_limit")) {
+                    status = 429;
+                } else if (containsIgnoreCase(t, "overload")) {
+                    status = 529;
+                } else if (containsIgnoreCase(t, "service_unavailable")) {
+                    status = 503;
+                } else if (containsIgnoreCase(t, "provider_unavailable")) {
+                    status = 502;
+                } else if (containsIgnoreCase(t, "authentication")) {
+                    status = 401;
+                } else if (containsIgnoreCase(t, "permission")) {
+                    status = 403;
+                } else if (containsIgnoreCase(t, "not_found")) {
+                    status = 404;
+                }
+            }
+        }
+    }
+    return .{ .Status = .{ .status = status, .body = data } };
 }
 
 // ---------------------------------------------------------------------------
@@ -509,12 +657,57 @@ fn requestOom() Error {
     return .{ .Request = .{ .message = "out of memory" } };
 }
 
+fn pushStreamPart(
+    allocator: std.mem.Allocator,
+    on_part: PartCallback,
+    kind: StreamDelta,
+    raw: []const u8,
+    reply_text: *std.ArrayList(u8),
+    has_content: *bool,
+    text_started: *bool,
+) ?Error {
+    var delta = raw;
+    switch (kind) {
+        .Content => {
+            if (delta.len == 0) return null;
+            if (!text_started.*) {
+                text_started.* = true;
+                delta = std.mem.trimStart(u8, delta, " \t\r\n\x0b\x0c");
+            }
+            if (delta.len == 0) return null;
+            if (!on_part.call(on_part.ctx, .Content, delta)) {
+                return .{ .Request = .{ .message = STREAM_STOPPED_MESSAGE } };
+            }
+            reply_text.appendSlice(allocator, delta) catch return requestOom();
+            has_content.* = true;
+        },
+        .Reasoning => {
+            if (delta.len == 0) return null;
+            if (!on_part.call(on_part.ctx, .Reasoning, delta)) {
+                return .{ .Request = .{ .message = STREAM_STOPPED_MESSAGE } };
+            }
+        },
+    }
+    return null;
+}
+
 pub fn streamChatWithToolsParts(
     allocator: std.mem.Allocator,
     cfg: config.ResolvedConfig,
     messages: []const Message,
     tools: []const ToolDef,
     on_part: PartCallback,
+) Result(Reply) {
+    return streamChatWithToolsPartsHooks(allocator, cfg, messages, tools, on_part, null);
+}
+
+pub fn streamChatWithToolsPartsHooks(
+    allocator: std.mem.Allocator,
+    cfg: config.ResolvedConfig,
+    messages: []const Message,
+    tools: []const ToolDef,
+    on_part: PartCallback,
+    on_tool_start: ?ToolStartCallback,
 ) Result(Reply) {
     // Headers: Authorization first, then configured headers so they can
     // override it case-insensitively.
@@ -588,6 +781,7 @@ pub fn streamChatWithToolsParts(
     var reply_text: std.ArrayList(u8) = .empty;
     var usage: ?Usage = null;
     var has_content = false;
+    var text_started = false;
     var builders: std.ArrayList(ToolCallBuilder) = .empty;
     var finished = false;
 
@@ -633,41 +827,34 @@ pub fn streamChatWithToolsParts(
                             finished = true;
                             break;
                         }
+                        if (std.mem.indexOf(u8, ev.data, "\"error\"") != null) {
+                            if (parseErrorPayload(allocator, ev.data)) |err| return .{ .err = err };
+                        }
                         const chunk = parseChunk(allocator, ev.data) catch |err| switch (err) {
                             error.OutOfMemory => return .{ .err = requestOom() },
-                            error.Malformed => return .{ .err = .{ .Malformed = .{
-                                .message = "malformed JSON chunk from provider",
-                            } } },
+                            // A malformed chunk carries nothing we can use, but
+                            // the rest of the stream still can.
+                            error.Malformed => continue,
                         };
 
                         if (chunk.reasoning) |reasoning| {
-                            if (reasoning.len > 0) {
-                                if (!on_part.call(on_part.ctx, .Reasoning, reasoning)) {
-                                    return .{ .err = .{ .Request = .{ .message = STREAM_STOPPED_MESSAGE } } };
-                                }
+                            if (pushStreamPart(allocator, on_part, .Reasoning, reasoning, &reply_text, &has_content, &text_started)) |err| {
+                                return .{ .err = err };
                             }
                         }
                         if (chunk.content) |delta| {
-                            if (delta.len > 0) {
-                                if (!on_part.call(on_part.ctx, .Content, delta)) {
-                                    return .{ .err = .{ .Request = .{ .message = STREAM_STOPPED_MESSAGE } } };
-                                }
-                                reply_text.appendSlice(allocator, delta) catch
-                                    return .{ .err = requestOom() };
-                                has_content = true;
+                            if (pushStreamPart(allocator, on_part, .Content, delta, &reply_text, &has_content, &text_started)) |err| {
+                                return .{ .err = err };
                             }
                         }
-                        if (chunk.usage) |u| {
-                            if (usage) |prev| {
-                                usage = .{
-                                    .input = prev.input + u.input,
-                                    .output = prev.output + u.output,
-                                    .cache_read = prev.cache_read + u.cache_read,
-                                };
-                            } else {
-                                usage = u;
+                        for (chunk.parts) |part| {
+                            if (pushStreamPart(allocator, on_part, part.kind, part.text, &reply_text, &has_content, &text_started)) |err| {
+                                return .{ .err = err };
                             }
                         }
+                        // Providers that report usage on every chunk send the
+                        // running total, so the latest chunk wins.
+                        if (chunk.usage) |u| usage = u;
                         for (chunk.tool_calls) |tc| {
                             if (tc.index >= MAX_STREAM_TOOL_CALLS) continue;
                             var slot: usize = builders.items.len;
@@ -678,10 +865,13 @@ pub fn streamChatWithToolsParts(
                                 }
                             }
                             if (slot == builders.items.len) {
-                                builders.append(allocator, .{ .index = tc.index }) catch
+                                const synthetic_id = newSyntheticToolId(allocator) catch
+                                    return .{ .err = requestOom() };
+                                builders.append(allocator, .{ .index = tc.index, .id = synthetic_id }) catch
                                     return .{ .err = requestOom() };
                             }
                             const builder = &builders.items[slot];
+                            const was_unnamed = builder.name.len == 0;
                             if (tc.id) |id| {
                                 if (id.len > 0) builder.id = id;
                             }
@@ -691,6 +881,13 @@ pub fn streamChatWithToolsParts(
                             if (tc.arguments) |args| {
                                 builder.arguments.appendSlice(allocator, args) catch
                                     return .{ .err = requestOom() };
+                            }
+                            if (was_unnamed and builder.name.len > 0) {
+                                if (on_tool_start) |cb| {
+                                    if (!cb.call(cb.ctx, builder.id, builder.name)) {
+                                        return .{ .err = .{ .Request = .{ .message = STREAM_STOPPED_MESSAGE } } };
+                                    }
+                                }
                             }
                         }
                     }
@@ -704,11 +901,12 @@ pub fn streamChatWithToolsParts(
 
     var tool_calls: std.ArrayList(ToolCall) = .empty;
     for (builders.items) |b| {
+        const name = if (b.name.len == 0) UNKNOWN_TOOL_NAME else b.name;
         tool_calls.append(allocator, .{
             .id = b.id,
             .kind = "function",
             .function = .{
-                .name = b.name,
+                .name = name,
                 .arguments = b.arguments.items,
             },
         }) catch return .{ .err = requestOom() };
@@ -909,6 +1107,7 @@ fn testConfig(headers: []const config.Header) config.ResolvedConfig {
         .headers = headers,
         .context_window = 131_072,
         .max_steps = null,
+        .max_retries = 0,
     };
 }
 
@@ -1112,14 +1311,18 @@ test "stream_chat accepts DeepSeek prompt_cache_hit_tokens" {
     try std.testing.expectEqual(@as(u64, 80), usage.cache_read);
 }
 
-test "malformed JSON chunk still fails with Malformed" {
+test "malformed JSON chunk is skipped and the stream continues" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     http_client.stubReset(4);
 
     const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}]}
+        \\
         \\data: {"choices":
+        \\
+        \\data: {"choices":[{"delta":{"content":"!"}}]}
         \\
         \\data: [DONE]
         \\
@@ -1130,12 +1333,8 @@ test "malformed JSON chunk still fails with Malformed" {
     const out = capture.output();
     const cfg = testConfig(&.{});
     const messages = [_]Message{.{ .role = "user", .content = "hi" }};
-    const err = try unwrapErr(Reply, streamChat(arena, out, cfg, &messages));
-    const caught = switch (err) {
-        .Malformed => true,
-        else => false,
-    };
-    try std.testing.expect(caught);
+    const reply = try unwrapOk(Reply, streamChat(arena, out, cfg, &messages));
+    try std.testing.expectEqualStrings("Hi!", reply.text);
 }
 
 test "stream_chat_with deltas go to the callback without stdout" {
@@ -1478,4 +1677,254 @@ test "non-overflow statuses and errors are not context overflow" {
     try std.testing.expect(!isContextOverflow(.{ .Request = .{ .message = "connection refused" } }));
     try std.testing.expect(!isContextOverflow(.{ .Malformed = .{ .message = "bad json" } }));
     try std.testing.expect(!isContextOverflow(.NoContent));
+}
+
+fn ignorePart(_: ?*anyopaque, _: StreamDelta, _: []const u8) bool {
+    return true;
+}
+
+test "stream trims leading whitespace from only the first text delta" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"  Hel"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":" lo"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"  !"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    var chunks = ChunkList{ .allocator = arena };
+    const reply = try unwrapOk(Reply, streamChatWithTools(
+        arena,
+        cfg,
+        &messages,
+        &[_]ToolDef{},
+        .{ .ctx = &chunks, .call = ChunkList.callback },
+        .{ .ctx = null, .call = alwaysTrue },
+    ));
+    try std.testing.expectEqualStrings("Hel lo  !", reply.text);
+    try std.testing.expectEqual(@as(usize, 3), chunks.items.items.len);
+    try std.testing.expectEqualStrings("Hel", chunks.items.items[0]);
+    try std.testing.expectEqualStrings(" lo", chunks.items.items[1]);
+    try std.testing.expectEqualStrings("  !", chunks.items.items[2]);
+}
+
+test "stream accepts content arrays with text and thinking parts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"why"}," more"]},{"type":"text","text":"\nanswer"}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    var content = ChunkList{ .allocator = arena };
+    var reasoning = ChunkList{ .allocator = arena };
+    const reply = try unwrapOk(Reply, streamChatWithTools(
+        arena,
+        cfg,
+        &messages,
+        &[_]ToolDef{},
+        .{ .ctx = &content, .call = ChunkList.callback },
+        .{ .ctx = &reasoning, .call = ChunkList.callback },
+    ));
+    try std.testing.expectEqualStrings("answer", reply.text);
+    try std.testing.expectEqual(@as(usize, 1), content.items.items.len);
+    try std.testing.expectEqualStrings("answer", content.items.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), reasoning.items.items.len);
+    try std.testing.expectEqualStrings("why", reasoning.items.items[0]);
+    try std.testing.expectEqualStrings(" more", reasoning.items.items[1]);
+}
+
+test "stream falls back to choices[0].message when delta is absent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const body =
+        \\data: {"choices":[{"message":{"content":"  Hi"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    var capture = test_support.Capture.init(arena);
+    defer capture.deinit();
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    const reply = try unwrapOk(Reply, streamChat(arena, capture.output(), cfg, &messages));
+    try std.testing.expectEqualStrings("Hi", reply.text);
+}
+
+test "the latest usage chunk wins instead of summing cumulative usage" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"content":"Hi"}}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50}}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    var capture = test_support.Capture.init(arena);
+    defer capture.deinit();
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    const reply = try unwrapOk(Reply, streamChatWith(
+        arena,
+        capture.output(),
+        cfg,
+        &messages,
+        .{ .ctx = null, .call = alwaysTrue },
+    ));
+    try std.testing.expectEqualStrings("Hi", reply.text);
+    const usage = reply.usage orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 150), usage.input);
+    try std.testing.expectEqual(@as(u64, 20), usage.output);
+    try std.testing.expectEqual(@as(u64, 50), usage.cache_read);
+}
+
+test "SSE error frames become provider errors with an inferred status" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Case = struct { data: []const u8, status: u16 };
+    const cases = [_]Case{
+        .{ .data = "data: {\"error\":{\"type\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\ndata: [DONE]\n\n", .status = 429 },
+        .{ .data = "data: {\"error\":{\"code\":503,\"message\":\"busy\"}}\n\ndata: [DONE]\n\n", .status = 503 },
+        .{ .data = "data: {\"error\":{\"metadata\":{\"error_type\":\"provider_overloaded\"},\"message\":\"busy\"}}\n\ndata: [DONE]\n\n", .status = 529 },
+        .{ .data = "data: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"maximum context length exceeded\"}}\n\ndata: [DONE]\n\n", .status = 400 },
+    };
+    for (cases) |case| {
+        http_client.stubReset(3);
+        http_client.stubOnPost("/v1/chat/completions", 200, case.data);
+        const cfg = testConfig(&.{});
+        const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+        const err = try unwrapErr(Reply, streamChatWithTools(
+            arena,
+            cfg,
+            &messages,
+            &[_]ToolDef{},
+            .{ .ctx = null, .call = alwaysTrue },
+            .{ .ctx = null, .call = alwaysTrue },
+        ));
+        const caught = switch (err) {
+            .Status => |s| s.status == case.status and std.mem.indexOf(u8, s.body, "message") != null,
+            else => false,
+        };
+        try std.testing.expect(caught);
+        if (case.status == 400) {
+            try std.testing.expect(isContextOverflow(err));
+        }
+    }
+}
+
+const ToolStarts = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(Item) = .empty,
+
+    const Item = struct { id: []const u8, name: []const u8 };
+
+    fn call(ctx: ?*anyopaque, id: []const u8, name: []const u8) bool {
+        const self: *ToolStarts = @ptrCast(@alignCast(ctx.?));
+        const id_copy = self.allocator.dupe(u8, id) catch return false;
+        const name_copy = self.allocator.dupe(u8, name) catch return false;
+        self.items.append(self.allocator, .{ .id = id_copy, .name = name_copy }) catch return false;
+        return true;
+    }
+};
+
+test "tool calls get synthetic ids and announce ToolStart while streaming" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(5);
+
+    const body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bash","arguments":""}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":\"ls\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    var starts = ToolStarts{ .allocator = arena };
+    const reply = try unwrapOk(Reply, streamChatWithToolsPartsHooks(
+        arena,
+        cfg,
+        &messages,
+        &[_]ToolDef{},
+        .{ .ctx = null, .call = ignorePart },
+        .{ .ctx = &starts, .call = ToolStarts.call },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), starts.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), reply.tool_calls.len);
+    const call = reply.tool_calls[0];
+    try std.testing.expect(std.mem.startsWith(u8, call.id, "haha_tool_"));
+    try std.testing.expectEqualStrings(call.id, starts.items.items[0].id);
+    try std.testing.expectEqualStrings("bash", starts.items.items[0].name);
+    try std.testing.expectEqualStrings("bash", call.function.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls\"}", call.function.arguments);
+}
+
+test "an unnamed tool call gets a placeholder name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    http_client.stubReset(4);
+
+    const body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, body);
+    const cfg = testConfig(&.{});
+    const messages = [_]Message{.{ .role = "user", .content = "hi" }};
+    const reply = try unwrapOk(Reply, streamChatWithToolsParts(
+        arena,
+        cfg,
+        &messages,
+        &[_]ToolDef{},
+        .{ .ctx = null, .call = ignorePart },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), reply.tool_calls.len);
+    try std.testing.expectEqualStrings("c1", reply.tool_calls[0].id);
+    try std.testing.expectEqualStrings(UNKNOWN_TOOL_NAME, reply.tool_calls[0].function.name);
+}
+
+test "isRetryable covers 429 and 5xx only" {
+    try std.testing.expect(isRetryable(.{ .Status = .{ .status = 429, .body = "" } }));
+    try std.testing.expect(isRetryable(.{ .Status = .{ .status = 500, .body = "" } }));
+    try std.testing.expect(isRetryable(.{ .Status = .{ .status = 529, .body = "" } }));
+    try std.testing.expect(!isRetryable(.{ .Status = .{ .status = 400, .body = "" } }));
+    try std.testing.expect(!isRetryable(.{ .Status = .{ .status = 401, .body = "" } }));
+    try std.testing.expect(!isRetryable(.NoContent));
+    try std.testing.expect(!isRetryable(.{ .Request = .{ .message = "connection refused" } }));
 }
