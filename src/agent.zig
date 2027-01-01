@@ -588,6 +588,7 @@ pub fn runTurn(
         std.mem.eql(u8, history.items[history.items.len - 1].role, "user")) 1 else 0;
     var overflow_recoveries: u64 = 0;
     var step: u64 = 0;
+    var restart = false;
     const max_steps = cfg.max_steps;
     const previous_token = registry.cancel_token;
     if (on_event.control) |ctl| registry.setCancelToken(ctl.cancelToken());
@@ -609,9 +610,10 @@ pub fn runTurn(
                 } };
             }
         }
-        if (step > 0) {
+        if (step > 0 or restart) {
             if (!on_event.call(on_event.ctx, .AssistantStart)) return .{ .err = .Cancelled };
         }
+        restart = false;
         if (context.shouldCompact(local_gauge, cfg.context_window)) {
             const cut = compactionCut(history.items.len, carry_len);
             if (cut > 0 and context.hasProgress(cut)) {
@@ -660,6 +662,7 @@ pub fn runTurn(
                         if (on_event.control) |ctl| {
                             if (ctl.isCancelled()) return .{ .err = .Cancelled };
                             if (ctl.interruptRequested() or ctl.hasMessages()) {
+                                restart = true;
                                 continue :outer;
                             }
                         }
@@ -690,6 +693,7 @@ pub fn runTurn(
                                     local_gauge = compacted.gauge;
                                     total_usage = compacted.usage;
                                     retries_used = 0;
+                                    if (!on_event.call(on_event.ctx, .AssistantStart)) return .{ .err = .Cancelled };
                                     continue;
                                 },
                             }
@@ -2212,6 +2216,30 @@ test "agent run_turn emits ToolPending before ToolCall" {
     try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
 }
 
+const SteerFirstCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *SteerFirstCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *SteerFirstCtx, ev: Event) bool {
+        switch (ev) {
+            .Delta => |e| {
+                if (!self.push("delta:{s}", .{e.text})) return false;
+                if (std.mem.eql(u8, e.text, "ab")) self.control.pushMessage("steer", true) catch {};
+                return true;
+            },
+            .AssistantStart => return self.push("start", .{}),
+            else => return true,
+        }
+    }
+};
+
 const SteeredParallelCtx = struct {
     allocator: std.mem.Allocator,
     control: *TurnControl,
@@ -2287,6 +2315,56 @@ test "agent run_turn emits ToolSkipped for an interrupted sibling tool call" {
         if (std.mem.startsWith(u8, ev, "result:c2:")) c2_results += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), c2_results);
+}
+
+test "agent run_turn emits AssistantStart when steering restarts the first stream" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const aborted_body =
+        \\data: {"choices":[{"delta":{"content":"ab"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"cd"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"new"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ aborted_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteerFirstCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteerFirstCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 3), ctx.events.items.len);
+    try std.testing.expectEqualStrings("delta:ab", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("delta:new", ctx.events.items[2]);
+    try std.testing.expectEqual(@as(usize, 3), outcome.messages.len);
+    try std.testing.expectEqualStrings("steer", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("new", outcome.messages[2].content);
 }
 
 test "agent run_turn retries 5xx only when nothing streamed" {
