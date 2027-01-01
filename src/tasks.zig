@@ -1081,26 +1081,60 @@ pub const TaskManager = struct {
         return false;
     }
 
+    fn decodeSafeFileName(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            if (raw[i] == '%' and i + 2 < raw.len) {
+                const hi = std.fmt.charToDigit(raw[i + 1], 16) catch {
+                    try out.append(allocator, raw[i]);
+                    continue;
+                };
+                const lo = std.fmt.charToDigit(raw[i + 2], 16) catch {
+                    try out.append(allocator, raw[i]);
+                    continue;
+                };
+                try out.append(allocator, hi * 16 + lo);
+                i += 2;
+            } else {
+                try out.append(allocator, raw[i]);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn cleanupExpired(self: *TaskManager) void {
         const keep_days = self.rt.subagents.keep_days;
         if (keep_days < 0) return;
-        const dir = checkpoint.taskDir(self.allocator, self.rt.state_dir, self.chat_id) catch return;
-        defer self.allocator.free(dir);
-        var dir_handle = std.Io.Dir.cwd().openDir(self.io, dir, .{ .iterate = true }) catch return;
-        defer dir_handle.close(self.io);
+        const tasks_dir = std.fs.path.join(self.allocator, &.{ self.rt.state_dir, "tasks" }) catch return;
+        defer self.allocator.free(tasks_dir);
+        var root = std.Io.Dir.cwd().openDir(self.io, tasks_dir, .{ .iterate = true }) catch return;
+        defer root.close(self.io);
         const now_seconds = self.now();
         const cutoff = now_seconds - keep_days * 86_400;
-        var it = dir_handle.iterate();
-        while (it.next(self.io) catch null) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-            const path = std.fs.path.join(self.allocator, &.{ dir, entry.name }) catch continue;
-            defer self.allocator.free(path);
-            const mtime = checkpoint.fileMtimeSeconds(self.io, path) orelse continue;
-            if (mtime < cutoff) {
-                self.mutex.lockUncancelable(self.io);
-                const active = self.isRunningLocked(entry.name[0 .. entry.name.len - ".json".len]);
-                self.mutex.unlock(self.io);
-                if (!active) checkpoint.delete(self.io, path);
+        var chats = root.iterate();
+        while (chats.next(self.io) catch null) |chat_entry| {
+            if (chat_entry.kind != .directory) continue;
+            const chat_dir = std.fs.path.join(self.allocator, &.{ tasks_dir, chat_entry.name }) catch continue;
+            defer self.allocator.free(chat_dir);
+            var dir_handle = std.Io.Dir.cwd().openDir(self.io, chat_dir, .{ .iterate = true }) catch continue;
+            defer dir_handle.close(self.io);
+            var it = dir_handle.iterate();
+            while (it.next(self.io) catch null) |entry| {
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+                const path = std.fs.path.join(self.allocator, &.{ chat_dir, entry.name }) catch continue;
+                defer self.allocator.free(path);
+                const mtime = checkpoint.fileMtimeSeconds(self.io, path) orelse continue;
+                if (mtime < cutoff) {
+                    const base_name = entry.name[0 .. entry.name.len - ".json".len];
+                    const task_id = decodeSafeFileName(self.allocator, base_name) catch continue;
+                    defer self.allocator.free(task_id);
+                    self.mutex.lockUncancelable(self.io);
+                    const active = self.isRunningLocked(task_id);
+                    self.mutex.unlock(self.io);
+                    if (!active) checkpoint.delete(self.io, path);
+                }
             }
         }
     }
@@ -2445,6 +2479,142 @@ test "task manager completion stays active until the result sink returns" {
     }
     try std.testing.expect(!manager.hasActiveTasks());
     try std.testing.expect(blocking.delivered);
+}
+
+test "task manager expiry scans all workspace chat directories" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .keep_days = 7 });
+    var clock = test_support.FakeClock.init(1000);
+    var rt2 = rt;
+    rt2.clock = clock.clock();
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt2, "chat-current", sink_state.sink());
+    defer manager.deinit();
+
+    const make_record = struct {
+        fn make(id: []const u8) checkpoint.Record {
+            return .{
+                .task_id = id,
+                .owner = OWNER,
+                .description = "old",
+                .prompt = "p",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .created_at = 100,
+                .updated_at = 100,
+                .history = &.{},
+            };
+        }
+    }.make;
+    const dead_path = try checkpoint.recordPath(a, base, "dead-workspace", "t-dead");
+    try checkpoint.saveAtomic(a, std.testing.io, dead_path, make_record("t-dead"));
+    const other_path = try checkpoint.recordPath(a, base, "other-chat", "t-other");
+    try checkpoint.saveAtomic(a, std.testing.io, other_path, make_record("t-other"));
+    const real_mtime = checkpoint.fileMtimeSeconds(std.testing.io, dead_path).?;
+    clock.seconds = real_mtime + 8 * 86_400;
+
+    // Keep a running task's checkpoint in another chat directory.
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var receipt = try okReplyJson(a, manager.handleRun(a,
+        \\{"description":"running","prompt":"work","background":true}
+    ));
+    defer receipt.deinit();
+    const running_id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+    const running_path = try checkpoint.recordPath(a, base, "chat-current", running_id);
+    try checkpoint.saveAtomic(a, std.testing.io, running_path, make_record(running_id));
+
+    manager.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, dead_path) == null);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, other_path) == null);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, running_path) != null);
+    manager.shutdown();
+}
+
+test "task manager workspace chat id lists and resumes across restarts and isolates workspaces" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    const chat_a = try checkpoint.workspaceChatId(a, "/workspaces/alpha");
+    const chat_b = try checkpoint.workspaceChatId(a, "/workspaces/beta");
+    try std.testing.expect(!std.mem.eql(u8, chat_a, chat_b));
+    const saved_path = try checkpoint.recordPath(a, base, chat_a, "t-saved");
+    const record = checkpoint.Record{
+        .task_id = "t-saved",
+        .owner = OWNER,
+        .description = "saved workspace task",
+        .prompt = "old prompt",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, saved_path, record);
+
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    {
+        const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, chat_a, sink_state.sink());
+        defer manager.deinit();
+        const infos = try manager.listInfos(a);
+        defer freeInfos(a, infos);
+        var found = false;
+        for (infos) |info| {
+            if (std.mem.eql(u8, info.id, "t-saved")) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    {
+        // Another workspace's manager cannot see it.
+        const manager_b = try TaskManager.init(std.testing.allocator, std.testing.io, rt, chat_b, sink_state.sink());
+        defer manager_b.deinit();
+        const infos = try manager_b.listInfos(a);
+        defer freeInfos(a, infos);
+        for (infos) |info| {
+            try std.testing.expect(!std.mem.eql(u8, info.id, "t-saved"));
+        }
+    }
+    {
+        // Restart in the same workspace lists and resumes it.
+        const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, chat_a, sink_state.sink());
+        defer manager.deinit();
+        const infos = try manager.listInfos(a);
+        freeInfos(a, infos);
+        http_client.stubReset(0);
+        const body =
+            \\data: {"choices":[{"delta":{"content":"resumed"}}]}
+            \\
+            \\data: [DONE]
+            \\
+            \\
+        ;
+        http_client.stubOnPost("/v1/chat/completions", 200, body);
+        var reply = try okReplyJson(a, manager.handleRun(a, "{\"resume\":\"t-saved\",\"prompt\":\"continue\"}"));
+        defer reply.deinit();
+        try expectContains(reply.value.object.get("text").?.string, "resumed");
+    }
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

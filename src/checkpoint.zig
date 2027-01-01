@@ -296,6 +296,28 @@ pub fn safeFileName(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Deterministic, filename-safe chat id for a workspace directory so
+/// checkpoints survive restarts in the same workspace.
+pub fn workspaceChatId(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const trimmed = std.mem.trimEnd(u8, cwd, "/");
+    var base: []const u8 = "workspace";
+    if (trimmed.len > 0) {
+        const candidate = std.fs.path.basename(trimmed);
+        if (candidate.len > 0 and !std.mem.eql(u8, candidate, ".") and !std.mem.eql(u8, candidate, "..")) base = candidate;
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cwd, &digest, .{});
+    const alphabet = "0123456789abcdef";
+    var hexbuf: [16]u8 = undefined;
+    for (digest[0..8], 0..) |byte, i| {
+        hexbuf[i * 2] = alphabet[byte >> 4];
+        hexbuf[i * 2 + 1] = alphabet[byte & 0xf];
+    }
+    const raw = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ base, hexbuf });
+    defer allocator.free(raw);
+    return safeFileName(allocator, raw);
+}
+
 pub fn taskDir(allocator: std.mem.Allocator, state_dir: []const u8, chat_id: []const u8) ![]u8 {
     const safe = try safeFileName(allocator, chat_id);
     defer allocator.free(safe);
@@ -497,4 +519,23 @@ test "checkpoint saved records over the shared size limit keep the previous file
     try std.testing.expectError(error.CheckpointTooLarge, saveAtomic(a, io, path, record));
     const loaded = (try load(a, io, path)).?;
     try std.testing.expectEqualStrings("small", loaded.prompt);
+}
+
+test "checkpoint workspaceChatId is deterministic distinct and filesystem safe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const one = try workspaceChatId(a, "/home/user/project");
+    const two = try workspaceChatId(a, "/home/user/project");
+    const other = try workspaceChatId(a, "/home/user/other");
+    try std.testing.expectEqualStrings(one, two);
+    try std.testing.expect(!std.mem.eql(u8, one, other));
+    try std.testing.expect(std.mem.startsWith(u8, one, "project-"));
+    try std.testing.expect(std.mem.indexOf(u8, one, "/") == null);
+    try std.testing.expect(std.mem.indexOf(u8, one, "..") == null);
+    const root = try workspaceChatId(a, "/");
+    const dot = try workspaceChatId(a, ".");
+    try std.testing.expect(std.mem.startsWith(u8, root, "workspace-"));
+    try std.testing.expect(std.mem.startsWith(u8, dot, "workspace-"));
+    try std.testing.expect(std.mem.indexOf(u8, root, "/") == null);
 }

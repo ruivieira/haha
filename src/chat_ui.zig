@@ -5,6 +5,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const agent = @import("agent.zig");
+const checkpoint = @import("checkpoint.zig");
 const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
@@ -1271,7 +1272,9 @@ pub fn run(
         .permission_channel = &permission_channel,
         .wake = waker,
     };
-    const task_manager = tasks.TaskManager.init(allocator, io, task_runtime, "default", tui_sink.sink()) catch |err| return err;
+    const task_chat_id = try checkpoint.workspaceChatId(allocator, task_runtime.cwd);
+    defer allocator.free(task_chat_id);
+    const task_manager = tasks.TaskManager.init(allocator, io, task_runtime, task_chat_id, tui_sink.sink()) catch |err| return err;
     defer task_manager.deinit();
     defer {
         registry.setSubagentBridge(null);

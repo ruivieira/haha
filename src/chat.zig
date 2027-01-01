@@ -3,6 +3,7 @@
 //! routed through `test_support.Output` instead of global stdio.
 
 const std = @import("std");
+const checkpoint = @import("checkpoint.zig");
 const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const permissions = @import("permissions.zig");
@@ -17,6 +18,7 @@ pub const RunOptions = struct {
     initial_mode: plan.Mode = .build,
     task_runtime: ?tasks.Runtime = null,
     thread_allocator: ?std.mem.Allocator = null,
+    chat_id: ?[]const u8 = null,
 };
 
 const LineSink = struct {
@@ -87,7 +89,9 @@ pub fn runWithOptions(
     const runtime = options.task_runtime orelse tasks.fallbackRuntime(cfg, options.state_dir orelse "", registry.permissions);
     var sink = LineSink{ .allocator = task_allocator, .io = io };
     defer sink.deinit();
-    const manager = try tasks.TaskManager.init(task_allocator, io, runtime, "default", .{
+    const chat_id = options.chat_id orelse try checkpoint.workspaceChatId(task_allocator, runtime.cwd);
+    defer if (options.chat_id == null) task_allocator.free(chat_id);
+    const manager = try tasks.TaskManager.init(task_allocator, io, runtime, chat_id, .{
         .ctx = @ptrCast(&sink),
         .on_result = LineSink.onResult,
     });
