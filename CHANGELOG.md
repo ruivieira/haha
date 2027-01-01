@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Host HTTP body reads now return bytes as soon as they are available instead of waiting for a full 16 KiB buffer, so streamed replies appear incrementally in the TUI.
+- Skill discovery now follows symlinked skill directories and `SKILL.md` files in user/config/home roots, so symlink layouts such as `~/.agents/skills/` are discovered; project roots remain symlink-free.
 
 ## [0.0.1] - 2027-01-01
 

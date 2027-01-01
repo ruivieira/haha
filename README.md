@@ -305,7 +305,7 @@ requires:
 Run the release checklist...
 ```
 
-Recognized keys are `name`, `description`, `tags`, and `requires`; unknown keys and non-string values are ignored. `tags` and `requires` accept a single string or a list (block or inline). A missing `name` falls back to the skill directory name, a missing `description` is empty, and files whose body is empty after trimming are skipped. Discovery ignores missing/unreadable roots, invalid UTF-8 files, and symlinks.
+Recognized keys are `name`, `description`, `tags`, and `requires`; unknown keys and non-string values are ignored. `tags` and `requires` accept a single string or a list (block or inline). A missing `name` falls back to the skill directory name, a missing `description` is empty, and files whose body is empty after trimming are skipped. Discovery skips missing/unreadable roots, invalid UTF-8 files, and broken symlinks. Symlinked skill directories and `SKILL.md` files are followed in user/config/home roots (such as a `~/.agents/skills/` symlink farm) and ignored in project roots.
 
 ### Discovery roots and precedence
 

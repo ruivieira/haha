@@ -81,6 +81,7 @@ pub const FsDiscovery = struct {
         var seen = std.StringHashMap(void).init(allocator);
         for (roots.items) |root| {
             const normalized = normalizePath(allocator, root.path) catch return error.OutOfMemory;
+            if (root.scope == .project and self.fs.isSymlink(normalized)) continue;
             if (seen.contains(normalized)) continue;
             seen.put(normalized, {}) catch return error.OutOfMemory;
             try self.scanSkillDir(allocator, normalized, root.scope, root.trust, &records, 0, true);
@@ -123,9 +124,10 @@ pub const FsDiscovery = struct {
             }
         }.lessThan);
 
+        const follow_symlinks = scope == .user;
         if (!is_root) {
             for (sorted) |entry| {
-                if (entry.kind == .file and std.mem.eql(u8, entry.name, SKILL_FILE)) {
+                if (entry.kind == .file and (follow_symlinks or !entry.symlink) and std.mem.eql(u8, entry.name, SKILL_FILE)) {
                     const location = std.fs.path.join(allocator, &.{ dir, SKILL_FILE }) catch return error.OutOfMemory;
                     try self.readSkill(allocator, dir, location, scope, trust, records);
                 }
@@ -134,6 +136,7 @@ pub const FsDiscovery = struct {
         if (depth >= MAX_SKILL_DEPTH) return;
         for (sorted) |entry| {
             if (entry.kind != .directory) continue;
+            if (!follow_symlinks and entry.symlink) continue;
             if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
             const child = std.fs.path.join(allocator, &.{ dir, entry.name }) catch return error.OutOfMemory;
             try self.scanSkillDir(allocator, child, scope, trust, records, depth + 1, false);
@@ -327,4 +330,98 @@ test "discovery skips unreadable and missing roots" {
         .config_dir = "/missing",
     };
     try std.testing.expectEqual(@as(usize, 0), (try missing.discover(a)).len);
+}
+
+test "discovery follows symlinks in user roots and ignores them in project roots" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const cwd = try std.process.currentPathAlloc(io, a);
+    const root = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..] });
+    const dir = std.Io.Dir.cwd();
+
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    const agents_skills = try std.fs.path.join(a, &.{ home, ".agents", "skills" });
+    const library = try std.fs.path.join(a, &.{ root, "library" });
+
+    const pr_review_dir = try std.fs.path.join(a, &.{ library, "pr-review" });
+    try dir.createDirPath(io, pr_review_dir);
+    const pr_content = "---\nname: pr-review\ndescription: Review pull requests\n---\nreview body\n";
+    const pr_location = try std.fs.path.join(a, &.{ pr_review_dir, "SKILL.md" });
+    try dir.writeFile(io, .{ .sub_path = pr_location, .data = pr_content });
+    try dir.createDirPath(io, agents_skills);
+    try dir.symLink(io, pr_review_dir, try std.fs.path.join(a, &.{ agents_skills, "pr-review" }), .{ .is_directory = true });
+    try dir.symLink(io, try std.fs.path.join(a, &.{ library, "missing" }), try std.fs.path.join(a, &.{ agents_skills, "broken" }), .{ .is_directory = true });
+
+    // Symlinked SKILL.md inside a real user skill directory.
+    const linked_md_dir = try std.fs.path.join(a, &.{ home, ".claude", "skills", "linked-md" });
+    try dir.createDirPath(io, linked_md_dir);
+    const shared_md = try std.fs.path.join(a, &.{ library, "shared.md" });
+    try dir.writeFile(io, .{ .sub_path = shared_md, .data = "---\nname: linked-md\ndescription: Shared file\n---\nshared body\n" });
+    try dir.symLink(io, shared_md, try std.fs.path.join(a, &.{ linked_md_dir, "SKILL.md" }), .{});
+
+    // Project roots: symlinked skill directories and symlinked SKILL.md files are ignored.
+    const repo = try std.fs.path.join(a, &.{ root, "repo" });
+    try dir.createDirPath(io, try std.fs.path.join(a, &.{ repo, ".git" }));
+    const proj_agents = try std.fs.path.join(a, &.{ repo, ".agents", "skills" });
+    try dir.createDirPath(io, proj_agents);
+    const project_skill = try std.fs.path.join(a, &.{ library, "project-skill" });
+    try dir.createDirPath(io, project_skill);
+    try dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ project_skill, "SKILL.md" }), .data = "---\nname: project-linked-dir\ndescription: Project link\n---\nbody\n" });
+    try dir.symLink(io, project_skill, try std.fs.path.join(a, &.{ proj_agents, "linked-dir" }), .{ .is_directory = true });
+
+    const proj_real = try std.fs.path.join(a, &.{ repo, ".claude", "skills", "real-dir" });
+    try dir.createDirPath(io, proj_real);
+    const outside_md = try std.fs.path.join(a, &.{ library, "outside.md" });
+    try dir.writeFile(io, .{ .sub_path = outside_md, .data = "---\nname: project-linked-file\ndescription: Outside file\n---\nouter\n" });
+    try dir.symLink(io, outside_md, try std.fs.path.join(a, &.{ proj_real, "SKILL.md" }), .{});
+
+    var env_map = try test_support.EnvMap.fromPairs(a, &[_][2][]const u8{.{ "HOME", home }});
+    const discovery = FsDiscovery{
+        .fs = (try test_host_fs(a, io)),
+        .env = env_map.env(),
+        .cwd = repo,
+        .config_dir = try std.fs.path.join(a, &.{ root, "cfg" }),
+    };
+    const records = try discovery.discover(a);
+    const catalog = try model.Catalog.fromRecords(a, records);
+
+    const pr = catalog.get("pr-review") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pr.scope == .user);
+    try std.testing.expect(pr.trust == .trusted);
+    const expected_location = try std.fs.path.join(a, &.{ agents_skills, "pr-review", "SKILL.md" });
+    try std.testing.expectEqualStrings(expected_location, pr.location);
+    try std.testing.expectEqual(ContentHash.of(pr_content), pr.content_hash);
+    try std.testing.expect(catalog.get("linked-md") != null);
+    try std.testing.expect(catalog.get("broken") == null);
+    try std.testing.expect(catalog.get("project-linked-dir") == null);
+    try std.testing.expect(catalog.get("project-linked-file") == null);
+
+    // A project root path that is itself a symlink is skipped.
+    const repo2 = try std.fs.path.join(a, &.{ root, "repo2" });
+    try dir.createDirPath(io, try std.fs.path.join(a, &.{ repo2, ".git" }));
+    try dir.createDirPath(io, try std.fs.path.join(a, &.{ repo2, ".agents" }));
+    const root_skills = try std.fs.path.join(a, &.{ library, "project-root-skills" });
+    try dir.createDirPath(io, try std.fs.path.join(a, &.{ root_skills, "inner" }));
+    try dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root_skills, "inner", "SKILL.md" }), .data = "---\nname: project-root-link\ndescription: Project root link\n---\nbody\n" });
+    try dir.symLink(io, root_skills, try std.fs.path.join(a, &.{ repo2, ".agents", "skills" }), .{ .is_directory = true });
+
+    const discovery2 = FsDiscovery{
+        .fs = (try test_host_fs(a, io)),
+        .env = env_map.env(),
+        .cwd = repo2,
+        .config_dir = try std.fs.path.join(a, &.{ root, "cfg" }),
+    };
+    const records2 = try discovery2.discover(a);
+    const catalog2 = try model.Catalog.fromRecords(a, records2);
+    try std.testing.expect(catalog2.get("project-root-link") == null);
+}
+
+fn test_host_fs(allocator: std.mem.Allocator, io: std.Io) !test_support.Fs {
+    const host = try allocator.create(test_support.HostFs);
+    host.* = test_support.HostFs.init(io);
+    return host.fs();
 }

@@ -106,6 +106,7 @@ pub const EntryKind = enum { file, directory, other };
 pub const DirEntry = struct {
     name: []const u8,
     kind: EntryKind,
+    symlink: bool = false,
 };
 
 pub const ListResult = union(enum) {
@@ -119,9 +120,14 @@ pub const Fs = struct {
     exists_fn: *const fn (ctx: ?*anyopaque, path: []const u8) bool,
     read_text_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ReadResult,
     list_dir_fn: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ListResult,
+    is_symlink_fn: *const fn (ctx: ?*anyopaque, path: []const u8) bool,
 
     pub fn exists(self: Fs, path: []const u8) bool {
         return self.exists_fn(self.ctx, path);
+    }
+
+    pub fn isSymlink(self: Fs, path: []const u8) bool {
+        return self.is_symlink_fn(self.ctx, path);
     }
 
     pub fn readText(self: Fs, allocator: std.mem.Allocator, path: []const u8) ReadResult {
@@ -146,6 +152,7 @@ pub const HostFs = struct {
             .exists_fn = existsFn,
             .read_text_fn = readTextFn,
             .list_dir_fn = listDirFn,
+            .is_symlink_fn = isSymlinkFn,
         };
     }
 
@@ -169,6 +176,12 @@ pub const HostFs = struct {
         return .{ .ok = bytes };
     }
 
+    fn isSymlinkFn(ctx: ?*anyopaque, path: []const u8) bool {
+        const self: *HostFs = @ptrCast(@alignCast(ctx.?));
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false }) catch return false;
+        return stat.kind == .sym_link;
+    }
+
     fn listDirFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ListResult {
         const self: *HostFs = @ptrCast(@alignCast(ctx.?));
         var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch |err| switch (err) {
@@ -181,13 +194,27 @@ pub const HostFs = struct {
         var iterator = dir.iterate();
         while (iterator.next(self.io) catch return .unreadable) |entry| {
             if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-            const kind: EntryKind = switch (entry.kind) {
+            var kind: EntryKind = switch (entry.kind) {
                 .file => .file,
                 .directory => .directory,
                 else => .other,
             };
+            var is_symlink = false;
+            if (entry.kind == .sym_link) {
+                is_symlink = true;
+                if (std.fs.path.join(allocator, &.{ path, entry.name })) |child| {
+                    defer allocator.free(child);
+                    if (std.Io.Dir.cwd().statFile(self.io, child, .{ .follow_symlinks = true })) |stat| {
+                        kind = switch (stat.kind) {
+                            .file => .file,
+                            .directory => .directory,
+                            else => .other,
+                        };
+                    } else |_| {}
+                } else |_| {}
+            }
             const name = allocator.dupe(u8, entry.name) catch return .unreadable;
-            entries.append(allocator, .{ .name = name, .kind = kind }) catch return .unreadable;
+            entries.append(allocator, .{ .name = name, .kind = kind, .symlink = is_symlink }) catch return .unreadable;
         }
         sortDirEntries(allocator, entries.items);
         const slice = entries.toOwnedSlice(allocator) catch return .unreadable;
@@ -248,7 +275,12 @@ pub const MemFs = struct {
             .exists_fn = existsFn,
             .read_text_fn = readTextFn,
             .list_dir_fn = listDirFn,
+            .is_symlink_fn = memIsSymlinkFn,
         };
+    }
+
+    fn memIsSymlinkFn(_: ?*anyopaque, _: []const u8) bool {
+        return false;
     }
 
     fn normPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -495,4 +527,56 @@ pub const HostClock = struct {
 
 pub fn freeOptional(allocator: std.mem.Allocator, slice: ?[]const u8) void {
     if (slice) |s| allocator.free(s);
+}
+
+test "host fs resolves symlink entries and detects symlink paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const cwd = try std.process.currentPathAlloc(io, a);
+    const root = try std.fs.path.join(a, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..] });
+    const real_dir = try std.fs.path.join(a, &.{ root, "real-dir" });
+    const real_file = try std.fs.path.join(a, &.{ root, "real-file" });
+    const dir_link = try std.fs.path.join(a, &.{ root, "dir-link" });
+    const file_link = try std.fs.path.join(a, &.{ root, "file-link" });
+    const dangling_link = try std.fs.path.join(a, &.{ root, "dangling" });
+
+    const cwd_dir = std.Io.Dir.cwd();
+    try cwd_dir.createDirPath(io, real_dir);
+    try cwd_dir.writeFile(io, .{ .sub_path = real_file, .data = "hello" });
+    try cwd_dir.symLink(io, real_dir, dir_link, .{ .is_directory = true });
+    try cwd_dir.symLink(io, real_file, file_link, .{});
+    try cwd_dir.symLink(io, try std.fs.path.join(a, &.{ root, "missing-target" }), dangling_link, .{});
+
+    var host = HostFs.init(io);
+    const fs = host.fs();
+    try std.testing.expect(fs.isSymlink(dir_link));
+    try std.testing.expect(fs.isSymlink(file_link));
+    try std.testing.expect(fs.isSymlink(dangling_link));
+    try std.testing.expect(!fs.isSymlink(real_dir));
+    try std.testing.expect(!fs.isSymlink(real_file));
+
+    const list = switch (fs.listDir(a, root)) {
+        .ok => |entries| entries,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 5), list.len);
+    try std.testing.expectEqualStrings("dangling", list[0].name);
+    try std.testing.expect(list[0].kind == .other);
+    try std.testing.expect(list[0].symlink);
+    try std.testing.expectEqualStrings("dir-link", list[1].name);
+    try std.testing.expect(list[1].kind == .directory);
+    try std.testing.expect(list[1].symlink);
+    try std.testing.expectEqualStrings("file-link", list[2].name);
+    try std.testing.expect(list[2].kind == .file);
+    try std.testing.expect(list[2].symlink);
+    try std.testing.expectEqualStrings("real-dir", list[3].name);
+    try std.testing.expect(list[3].kind == .directory);
+    try std.testing.expect(!list[3].symlink);
+    try std.testing.expectEqualStrings("real-file", list[4].name);
+    try std.testing.expect(list[4].kind == .file);
+    try std.testing.expect(!list[4].symlink);
 }
