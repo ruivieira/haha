@@ -62,6 +62,11 @@ pub const Asker = struct {
     ask: ?*const fn (ctx: ?*anyopaque, req: permissions.Prompt) permissions.Answer = null,
 };
 
+pub const CancelHook = struct {
+    ctx: ?*anyopaque = null,
+    call: ?*const fn (ctx: ?*anyopaque) void = null,
+};
+
 /// Thread-safe controller for one agent turn: cancellation, interruption and
 /// steering messages injected into the conversation between rounds.
 pub const TurnControl = struct {
@@ -70,11 +75,27 @@ pub const TurnControl = struct {
     mutex: std.Io.Mutex = .init,
     inbox: std.ArrayList([]u8) = .empty,
     closed: bool = false,
+    cancel_hook: ?CancelHook = null,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) TurnControl {
         return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn setCancelHook(self: *TurnControl, hook: ?CancelHook) void {
+        self.mutex.lockUncancelable(self.io);
+        self.cancel_hook = hook;
+        self.mutex.unlock(self.io);
+    }
+
+    fn fireCancelHook(self: *TurnControl) void {
+        self.mutex.lockUncancelable(self.io);
+        const hook = self.cancel_hook;
+        self.mutex.unlock(self.io);
+        if (hook) |h| {
+            if (h.call) |f| f(h.ctx);
+        }
     }
 
     pub fn deinit(self: *TurnControl) void {
@@ -86,6 +107,7 @@ pub const TurnControl = struct {
     pub fn cancel(self: *TurnControl) void {
         self.cancelled.store(true, .release);
         self.interrupt.store(true, .release);
+        self.fireCancelHook();
     }
 
     fn tokenCancelled(ctx: ?*anyopaque) bool {
@@ -127,7 +149,10 @@ pub const TurnControl = struct {
             return err;
         };
         self.mutex.unlock(self.io);
-        if (interrupt) self.interrupt.store(true, .release);
+        if (interrupt) {
+            self.interrupt.store(true, .release);
+            self.fireCancelHook();
+        }
     }
 
     /// Mark the turn as closed so later steering messages are rejected.
@@ -2963,4 +2988,30 @@ test "agent plan mode runs plan_write and treats user tools as opaque" {
     try history3.append(arena, .{ .role = "user", .content = "use tool" });
     _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history3, user_reply, ignore.callback()));
     try std.testing.expectEqualStrings("user tool ran", history3.items[2].content);
+}
+
+test "agent TurnControl cancel hook fires for cancel and interrupt until cleared" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Hook = struct {
+        count: usize = 0,
+        fn fire(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+    };
+    var hook = Hook{};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    control.setCancelHook(.{ .ctx = &hook, .call = Hook.fire });
+    control.cancel();
+    try std.testing.expectEqual(@as(usize, 1), hook.count);
+    control.pushMessage("interrupt now", true) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
+    control.setCancelHook(null);
+    control.cancel();
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
+    control.pushMessage("after clear", true) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
 }

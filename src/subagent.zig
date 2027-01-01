@@ -272,6 +272,16 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
         .subagent_options = ctx.subagents,
     });
     defer registry.deinit();
+    const CancelHookCtx = struct {
+        registry: *tool.Registry,
+        fn fire(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.registry.interrupt();
+        }
+    };
+    var cancel_hook_ctx = CancelHookCtx{ .registry = &registry };
+    req.control.setCancelHook(.{ .ctx = &cancel_hook_ctx, .call = CancelHookCtx.fire });
+    defer req.control.setCancelHook(null);
     if (capture_ptr) |c| registry.setStructuredOutput(c);
     defer if (capture_ptr != null) registry.clearStructuredOutput();
 
@@ -954,6 +964,79 @@ test "subagent reports checkpoint write failures without failing the run" {
     try expectContains(outcome.text, "ok");
     try std.testing.expect(hook.notices.items.len > 0);
     try expectContains(hook.notices.items[0], "failed to save checkpoint");
+}
+
+test "subagent cancels a busy Janet tool handler promptly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    try tmp.dir.createDirPath(std.testing.io, "tools");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/loop.janet",
+        .data =
+        \\(haha/register-tool
+        \\  {:name "loop"
+        \\   :description "Busy handler"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] (while true nil) "never")})
+        \\
+        ,
+    });
+
+    var te = try TestEnv.init(a, base);
+    te.ctx.config_dir = base;
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"loop","arguments":"{}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const Worker = struct {
+        ctx: *const Context,
+        allocator: std.mem.Allocator,
+        model_cfg: config.ResolvedConfig,
+        control: *agent.TurnControl,
+        out: *?Outcome,
+        fn work(self: *@This()) void {
+            self.out.* = run(self.ctx, self.allocator, .{
+                .task_id = "t-busy",
+                .description = "busy",
+                .prompt = "run loop",
+                .kind = .research,
+                .model_cfg = self.model_cfg,
+                .control = self.control,
+            }) catch null;
+        }
+    };
+    var result: ?Outcome = null;
+    var worker = Worker{
+        .ctx = &te.ctx,
+        .allocator = a,
+        .model_cfg = model_cfg,
+        .control = &control,
+        .out = &result,
+    };
+    const start = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+    const thread = try std.Thread.spawn(.{}, Worker.work, .{&worker});
+    std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+    control.cancel();
+    thread.join();
+    const elapsed = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - start;
+    try std.testing.expect(elapsed < 2_000_000_000);
+    const out = result orelse return error.TestUnexpectedResult;
+    try std.testing.expect(out.is_error);
+    try std.testing.expect(out.cancelled);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
