@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3] - 2027-01-01
+
 ### Added
 
 - Plan mode (`Ctrl+P`, `/plan`, and `--plan`) with a per-session plan file under `<state-dir>/plans/` (`<adj>-<adj>-<noun>.md`), a build/plan prompt-hint segment, and persistent plan state across build/plan switches.
@@ -24,9 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The full-screen TUI now runs on libvaxis 0.6.0: the hand-rolled terminal backend is replaced by vaxis windows and an event loop, prompt input moves to its own module, and terminal sanitization helpers move to `src/text.zig` (dropping the Zellij frame-repair hook).
 - TUI colors now come from semantic theme styles: tool headers render the tool name and argument in separate colors, tool success and error indicators use dedicated indicator colors, permission prompt keys and descriptions use distinct colors, the active `yolo` hint prefix is red while the rest of the hint stays dim, and plan mode uses a `mode_plan` hint/panel style.
 - Line mode `/plan` toggles plan mode and reports `plan mode on (<path>)` / `plan mode off`; `/clear` resets plan state and allocates a fresh plan path while plan mode remains active.
 - The embedded tool list now includes `plan_write` after `todo_write`; existing embedded-tool ordering/count tests were updated accordingly.
+
+### Fixed
+
+- Starting plan implementation from the review form while a turn is still running now shows `wait for the current turn to finish` and keeps the plan state and context intact.
+- The todo panel clips oversized grapheme widths before narrowing so wide graphemes cannot overflow or panic while drawing.
+- Compaction now frees the messages replaced by the compacted summary.
+- Pending todo lists are stored in registry storage so the in-progress list survives across turns.
 
 ## [0.0.2] - 2027-01-01
 
