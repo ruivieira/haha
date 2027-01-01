@@ -68,6 +68,8 @@ fn typeName(value: std.json.Value) []const u8 {
     };
 }
 
+/// Format a JSON number as f64 for validation messages. Comparisons must use
+/// `compareNumbers` instead so large integers are not rounded.
 fn jsonNumber(value: std.json.Value) ?f64 {
     return switch (value) {
         .integer => |i| @floatFromInt(i),
@@ -77,11 +79,126 @@ fn jsonNumber(value: std.json.Value) ?f64 {
     };
 }
 
+const Number = union(enum) {
+    int: i64,
+    float: f64,
+    big_int: []const u8,
+};
+
+fn toNumber(value: std.json.Value) ?Number {
+    return switch (value) {
+        .integer => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        .number_string => |s| blk: {
+            if (std.mem.indexOfAny(u8, s, ".eE") == null) {
+                if (std.fmt.parseInt(i64, s, 10)) |i| break :blk .{ .int = i } else |_| {}
+                break :blk .{ .big_int = s };
+            }
+            const f = std.fmt.parseFloat(f64, s) catch break :blk null;
+            if (std.math.isNan(f)) break :blk null;
+            break :blk .{ .float = f };
+        },
+        else => null,
+    };
+}
+
+const DecimalParts = struct { negative: bool, digits: []const u8 };
+
+fn splitDecimalInteger(s: []const u8) DecimalParts {
+    var digits = s;
+    var negative = false;
+    if (digits.len > 0 and digits[0] == '-') {
+        negative = true;
+        digits = digits[1..];
+    }
+    while (digits.len > 0 and digits[0] == '0') digits = digits[1..];
+    if (digits.len == 0) negative = false;
+    return .{ .negative = negative, .digits = digits };
+}
+
+fn compareDecimalParts(a: DecimalParts, b: DecimalParts) std.math.Order {
+    if (a.negative != b.negative) return if (a.negative) .lt else .gt;
+    const cmp = if (a.digits.len != b.digits.len)
+        (if (a.digits.len < b.digits.len) std.math.Order.lt else std.math.Order.gt)
+    else
+        std.mem.order(u8, a.digits, b.digits);
+    if (cmp == .eq) return .eq;
+    if (a.negative) return if (cmp == .lt) .gt else .lt;
+    return cmp;
+}
+
+fn compareBigToInt(big: []const u8, i: i64) std.math.Order {
+    var buf: [24]u8 = undefined;
+    const formatted = std.fmt.bufPrint(&buf, "{d}", .{i}) catch return .eq;
+    return compareDecimalParts(splitDecimalInteger(big), splitDecimalInteger(formatted));
+}
+
+fn compareBigToFloat(big: []const u8, f: f64) ?std.math.Order {
+    if (std.math.isNan(f)) return null;
+    const parsed = std.fmt.parseFloat(f64, big) catch {
+        return if (splitDecimalInteger(big).negative) .lt else .gt;
+    };
+    return std.math.order(parsed, f);
+}
+
+fn compareIntFloat(i: i64, f: f64) ?std.math.Order {
+    if (std.math.isNan(f)) return null;
+    if (f == std.math.inf(f64)) return .lt;
+    if (f == -std.math.inf(f64)) return .gt;
+    const two_63: f64 = 9223372036854775808.0;
+    if (f >= two_63) return .lt;
+    if (f < -two_63) return .gt;
+    const truncated = @trunc(f);
+    const fi: i64 = @intFromFloat(truncated);
+    if (i < fi) return .lt;
+    if (i > fi) return .gt;
+    const frac = f - truncated;
+    if (frac > 0) return .lt;
+    if (frac < 0) return .gt;
+    return .eq;
+}
+
+/// Compare two JSON numbers exactly, returning null when either is not a
+/// number or is NaN (bounds checks skip those as before).
+fn compareNumbers(a: std.json.Value, b: std.json.Value) ?std.math.Order {
+    const na = toNumber(a) orelse return null;
+    const nb = toNumber(b) orelse return null;
+    switch (na) {
+        .int => |ia| switch (nb) {
+            .int => |ib| return std.math.order(ia, ib),
+            .float => |fb| return compareIntFloat(ia, fb),
+            .big_int => |sb| return ordinalReverse(compareBigToInt(sb, ia)),
+        },
+        .float => |fa| switch (nb) {
+            .int => |ib| return if (compareIntFloat(ib, fa)) |ord| ordinalReverse(ord) else null,
+            .float => |fb| {
+                if (std.math.isNan(fa) or std.math.isNan(fb)) return null;
+                return std.math.order(fa, fb);
+            },
+            .big_int => |sb| return if (compareBigToFloat(sb, fa)) |ord| ordinalReverse(ord) else null,
+        },
+        .big_int => |sa| switch (nb) {
+            .int => |ib| return compareBigToInt(sa, ib),
+            .float => |fb| return compareBigToFloat(sa, fb),
+            .big_int => |sb| return compareDecimalParts(splitDecimalInteger(sa), splitDecimalInteger(sb)),
+        },
+    }
+}
+
+fn ordinalReverse(ord: std.math.Order) std.math.Order {
+    return switch (ord) {
+        .lt => .gt,
+        .eq => .eq,
+        .gt => .lt,
+    };
+}
+
 fn isIntegerValue(value: std.json.Value) bool {
     return switch (value) {
         .integer => true,
         .float => |f| std.math.isFinite(f) and f == @trunc(f),
         .number_string => |s| blk: {
+            if (std.fmt.parseInt(i64, s, 10)) |_| break :blk true else |_| {}
             const f = std.fmt.parseFloat(f64, s) catch break :blk false;
             break :blk std.math.isFinite(f) and f == @trunc(f);
         },
@@ -103,9 +220,7 @@ fn utf8Len(text: []const u8) usize {
 
 fn deepEqual(a: std.json.Value, b: std.json.Value) bool {
     if (@as(std.meta.Tag(std.json.Value), a) != @as(std.meta.Tag(std.json.Value), b)) {
-        const na = jsonNumber(a);
-        const nb = jsonNumber(b);
-        if (na != null and nb != null) return na.? == nb.?;
+        if (compareNumbers(a, b)) |ord| return ord == .eq;
         return false;
     }
     return switch (a) {
@@ -233,7 +348,7 @@ const Known = struct {
             } else if (std.mem.eql(u8, key, "minimum") or std.mem.eql(u8, key, "maximum") or
                 std.mem.eql(u8, key, "exclusiveMinimum") or std.mem.eql(u8, key, "exclusiveMaximum"))
             {
-                if (jsonNumber(value) == null) {
+                if (toNumber(value) == null) {
                     return schemaFail(allocator, "invalid output_schema at {s}.{s}: expected a number", .{ path.text(), key });
                 }
             } else if (std.mem.eql(u8, key, "minLength") or std.mem.eql(u8, key, "maxLength") or
@@ -262,7 +377,7 @@ const Known = struct {
 
 fn typeMatches(schema_type: []const u8, value: std.json.Value) bool {
     if (std.mem.eql(u8, schema_type, "integer")) return isIntegerValue(value);
-    if (std.mem.eql(u8, schema_type, "number")) return jsonNumber(value) != null;
+    if (std.mem.eql(u8, schema_type, "number")) return toNumber(value) != null;
     if (std.mem.eql(u8, schema_type, "object")) return value == .object;
     if (std.mem.eql(u8, schema_type, "array")) return value == .array;
     if (std.mem.eql(u8, schema_type, "string")) return value == .string;
@@ -315,26 +430,24 @@ fn validateAt(
         }
     }
 
-    if (jsonNumber(value)) |number| {
-        if (obj.get("minimum")) |limit_val| {
-            if (jsonNumber(limit_val)) |limit| {
-                if (number < limit) return fail(allocator, "{s}: value must be >= {d}", .{ path.text(), limit });
-            }
+    if (obj.get("minimum")) |limit_val| {
+        if (compareNumbers(value, limit_val)) |ord| {
+            if (ord == .lt) return fail(allocator, "{s}: value must be >= {d}", .{ path.text(), jsonNumber(limit_val) orelse 0 });
         }
-        if (obj.get("maximum")) |limit_val| {
-            if (jsonNumber(limit_val)) |limit| {
-                if (number > limit) return fail(allocator, "{s}: value must be <= {d}", .{ path.text(), limit });
-            }
+    }
+    if (obj.get("maximum")) |limit_val| {
+        if (compareNumbers(value, limit_val)) |ord| {
+            if (ord == .gt) return fail(allocator, "{s}: value must be <= {d}", .{ path.text(), jsonNumber(limit_val) orelse 0 });
         }
-        if (obj.get("exclusiveMinimum")) |limit_val| {
-            if (jsonNumber(limit_val)) |limit| {
-                if (number <= limit) return fail(allocator, "{s}: value must be > {d}", .{ path.text(), limit });
-            }
+    }
+    if (obj.get("exclusiveMinimum")) |limit_val| {
+        if (compareNumbers(value, limit_val)) |ord| {
+            if (ord != .gt) return fail(allocator, "{s}: value must be > {d}", .{ path.text(), jsonNumber(limit_val) orelse 0 });
         }
-        if (obj.get("exclusiveMaximum")) |limit_val| {
-            if (jsonNumber(limit_val)) |limit| {
-                if (number >= limit) return fail(allocator, "{s}: value must be < {d}", .{ path.text(), limit });
-            }
+    }
+    if (obj.get("exclusiveMaximum")) |limit_val| {
+        if (compareNumbers(value, limit_val)) |ord| {
+            if (ord != .lt) return fail(allocator, "{s}: value must be < {d}", .{ path.text(), jsonNumber(limit_val) orelse 0 });
         }
     }
 
@@ -528,4 +641,32 @@ test "schema reports malformed schemas clearly" {
     try std.testing.expect(bad_json == .schema);
     const bad_items = compile(a, "{\"type\":\"array\",\"items\":[]}");
     try std.testing.expect(bad_items == .schema);
+}
+
+test "schema numeric bounds compare without f64 rounding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const max_big = parseValue(a, "{\"type\":\"integer\",\"maximum\":9007199254740992}");
+    const over = validate(a, max_big, parseValue(a, "9007199254740993"));
+    try std.testing.expect(over == .invalid);
+    try std.testing.expect(validate(a, max_big, parseValue(a, "9007199254740992")) == .ok);
+
+    const min_big = parseValue(a, "{\"minimum\":9007199254740992}");
+    try std.testing.expect(validate(a, min_big, parseValue(a, "9007199254740991")) == .invalid);
+    try std.testing.expect(validate(a, min_big, parseValue(a, "9007199254740993")) == .ok);
+
+    const mixed = parseValue(a, "{\"maximum\":1.5,\"exclusiveMinimum\":1}");
+    try std.testing.expect(validate(a, mixed, parseValue(a, "1.5")) == .ok);
+    try std.testing.expect(validate(a, mixed, parseValue(a, "2")) == .invalid);
+    try std.testing.expect(validate(a, mixed, parseValue(a, "1")) == .invalid);
+    try std.testing.expect(validate(a, mixed, parseValue(a, "1.25")) == .ok);
+
+    const max_i64 = parseValue(a, "{\"maximum\":9223372036854775807}");
+    try std.testing.expect(validate(a, max_i64, parseValue(a, "9223372036854775807")) == .ok);
+    try std.testing.expect(validate(a, max_i64, parseValue(a, "9223372036854775808")) == .invalid);
+    const min_i64 = parseValue(a, "{\"minimum\":-9223372036854775808}");
+    try std.testing.expect(validate(a, min_i64, parseValue(a, "-9223372036854775808")) == .ok);
+    try std.testing.expect(validate(a, min_i64, parseValue(a, "-9223372036854775809")) == .invalid);
+    try std.testing.expect(validate(a, min_i64, parseValue(a, "-9223372036854775808.0")) == .ok);
 }
