@@ -226,6 +226,15 @@ pub fn parseArgs(allocator: std.mem.Allocator, value: std.json.Value) std.mem.Al
         }
 
         const content = try text.sanitize(allocator, content_value.string);
+        if (std.mem.trim(u8, content, " \t\r\n").len == 0) {
+            allocator.free(content);
+            failure_message = try std.fmt.allocPrint(
+                allocator,
+                "todo item {d} requires a non-empty string 'content'",
+                .{number},
+            );
+            break;
+        }
         items[filled] = .{
             .content = content,
             .status = status,
@@ -380,6 +389,10 @@ test "todo parse rejects invalid shapes and field values" {
     try expectParseError(try jsonValue(arena, "{\"todos\":[1]}"), "todo item 1 must be an object");
     try expectParseError(try jsonValue(arena, "{\"todos\":[{\"status\":\"pending\"}]}"), "todo item 1 requires a non-empty string 'content'");
     try expectParseError(try jsonValue(arena, "{\"todos\":[{\"content\":\"  \",\"status\":\"pending\"}]}"), "todo item 1 requires a non-empty string 'content'");
+    try expectParseError(
+        try jsonValue(arena, "{\"todos\":[{\"content\":\"ok\",\"status\":\"pending\"},{\"content\":\"\\u001b[31m\",\"status\":\"pending\"}]}"),
+        "todo item 2 requires a non-empty string 'content'",
+    );
     try expectParseError(try jsonValue(arena, "{\"todos\":[{\"content\":1,\"status\":\"pending\"}]}"), "todo item 1 requires a non-empty string 'content'");
     try expectParseError(try jsonValue(arena, "{\"todos\":[{\"content\":\"x\"}]}"), "todo item 1 requires a string 'status'");
     try expectParseError(try jsonValue(arena, "{\"todos\":[{\"content\":\"x\",\"status\":5}]}"), "todo item 1 requires a string 'status'");
