@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - SSE streaming now matches nigiri's behaviour: lone `CR`, `LF`, and `CRLF` line endings, tolerant skipping of malformed JSON chunks, in-stream `{"error": ...}` frames surfaced as provider errors with inferred statuses, `choices[0].message` as a `delta` fallback, content arrays with `text`/`thinking` parts, leading whitespace trimmed from the first text delta, and the latest usage chunk winning over earlier cumulative ones.
+- The `macos-arm64` release build now runs on the `macos-26` runner, since GitHub retired the `macos-14` image on 2026-11-02 and cancellation of that job left releases without a macOS archive.
 
 ## [0.0.1] - 2027-01-01
 

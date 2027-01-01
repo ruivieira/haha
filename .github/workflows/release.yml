@@ -28,7 +28,7 @@ jobs:
             zig_url: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
             zig_sha: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-26
             zig_url: https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
             zig_sha: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
     steps:
