@@ -99,6 +99,7 @@ pub const Outcome = struct {
     annotation: []const u8,
     is_error: bool = false,
     cancelled: bool = false,
+    checkpoint_failed: bool = false,
     stats: Stats = .{},
     history: []provider.Message = &.{},
     capture_json: ?[]const u8 = null,
@@ -149,6 +150,7 @@ const Session = struct {
     registry: *tool.Registry,
     capture: ?*tool.StructuredCapture,
     stats: Stats = .{},
+    checkpoint_failed: bool = false,
     current_text: std.ArrayList(u8) = .empty,
 
     fn onEvent(raw: ?*anyopaque, ev: agent.Event) bool {
@@ -191,7 +193,17 @@ const Session = struct {
             .failed_tool_calls = self.stats.failed_tool_calls,
             .history = @constCast(messages),
         };
-        checkpoint.saveAtomic(self.allocator, self.ctx.io, path, record) catch {};
+        checkpoint.saveAtomic(self.allocator, self.ctx.io, path, record) catch |err| {
+            self.checkpoint_failed = true;
+            if (self.req.hooks.on_event) |hook| {
+                const text = std.fmt.allocPrint(
+                    self.allocator,
+                    "failed to save checkpoint: {s}",
+                    .{@errorName(err)},
+                ) catch "failed to save checkpoint";
+                _ = hook(self.req.hooks.ctx, .{ .Notice = .{ .text = text } });
+            }
+        };
         return true;
     }
 
@@ -441,6 +453,7 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
         .annotation = annotation,
         .is_error = is_error,
         .cancelled = cancelled,
+        .checkpoint_failed = session.checkpoint_failed,
         .stats = stats,
         .history = history_out,
         .capture_json = capture_result,
@@ -881,6 +894,66 @@ test "subagent steering message is injected after tool round" {
     const sent = http_client.stubRequests();
     try std.testing.expectEqual(@as(usize, 2), sent.len);
     try expectContains(sent[1].body, "please also check tests");
+}
+
+test "subagent reports checkpoint write failures without failing the run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocker", .data = "not a directory" });
+    const ckpt_path = try checkpoint.recordPath(a, base, "chat", "..");
+    // Use a checkpoint path whose parent is the regular file.
+    const bad_ckpt = try std.fs.path.join(a, &.{ base, "blocker", "t.json" });
+    _ = ckpt_path;
+
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"ok"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const Hook = struct {
+        allocator: std.mem.Allocator,
+        notices: std.ArrayList([]const u8) = .empty,
+        fn onEvent(ctx: ?*anyopaque, ev: agent.Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev) {
+                .Notice => |n| {
+                    const copy = self.allocator.dupe(u8, n.text) catch return false;
+                    self.notices.append(self.allocator, copy) catch return false;
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var hook = Hook{ .allocator = a };
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-9",
+        .description = "ckpt fail",
+        .prompt = "work",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .checkpoint_path = bad_ckpt,
+        .control = &control,
+        .hooks = .{ .ctx = &hook, .on_event = Hook.onEvent },
+    });
+    try std.testing.expect(!outcome.is_error);
+    try std.testing.expect(outcome.checkpoint_failed);
+    try expectContains(outcome.text, "ok");
+    try std.testing.expect(hook.notices.items.len > 0);
+    try expectContains(hook.notices.items[0], "failed to save checkpoint");
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

@@ -1186,7 +1186,8 @@ fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagen
     }
     if (task.is_resume) manager.releaseClaimLocked(task.id);
     if (task.checkpoint_path) |path| {
-        if ((!task.is_error and !task.cancelled) or task.stop_requested) {
+        const save_failed = if (outcome) |o| o.checkpoint_failed else false;
+        if ((!task.is_error and !task.cancelled and !save_failed) or task.stop_requested) {
             checkpoint.delete(manager.io, path);
         }
     }
