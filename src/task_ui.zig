@@ -536,6 +536,27 @@ pub fn drawTaskTab(state: *State, win: vaxis.Window, th: tui.Theme, task_id: []c
                 first = false;
                 if (at >= content.len) break;
             }
+            if (e.kind == .tool and e.status != .running and e.output.len > 0 and
+                !std.mem.eql(u8, e.output, body))
+            {
+                var out_at: usize = 0;
+                var out_first = true;
+                while (out_at <= e.output.len) {
+                    const out_chunk = textlib.nextWrappedLineWith(
+                        e.output,
+                        @intCast(@max(width -| 12, 1)),
+                        &out_at,
+                        wm,
+                    );
+                    lines.append(a, .{
+                        .prefix = if (out_first) "  │ " else "    ",
+                        .text = a.dupe(u8, out_chunk) catch "",
+                        .style = th.faint,
+                    }) catch {};
+                    out_first = false;
+                    if (out_at >= e.output.len) break;
+                }
+            }
             if (e.kind == .tool and e.status != .running and e.annotation.len > 0) {
                 lines.append(a, .{ .prefix = "  ", .text = a.dupe(u8, e.annotation) catch "", .style = th.faint }) catch {};
             }
@@ -627,7 +648,7 @@ test "task ui draw task tab does not free arena-owned rows" {
     var state = State.init(a);
     defer state.deinit();
     state.onAgentEvent("t-draw", "look around", .tool_call, "c1", "bash", "ls -la", "", "", false);
-    state.onAgentEvent("t-draw", "look around", .tool_result, "c1", "bash", "out", "out", "Exit code: 0", false);
+    state.onAgentEvent("t-draw", "look around", .tool_result, "c1", "bash", "out\nExit code: 0", "out-detail", "Exit code: 0", false);
     state.onAgentEvent("t-draw", "look around", .delta, "", "", "final answer", "", "", false);
     const DrawCtx = struct {
         state: *State,
@@ -642,6 +663,7 @@ test "task ui draw task tab does not free arena-owned rows" {
     var ctx = DrawCtx{ .state = &state, .task_id = "t-draw" };
     try app.drawWith(&ctx, DrawCtx.draw);
     try std.testing.expect(app.contains("ls -la"));
+    try std.testing.expect(app.contains("out-detail"));
     try std.testing.expect(app.contains("final answer"));
 
     state.snapshot = try a.alloc(tasks.TaskInfo, 1);
