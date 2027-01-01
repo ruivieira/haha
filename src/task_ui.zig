@@ -59,6 +59,7 @@ const View = struct {
 
 pub const State = struct {
     allocator: std.mem.Allocator,
+    frame_arena: std.heap.ArenaAllocator,
     manager: ?*tasks.TaskManager = null,
     picker_open: bool = false,
     tab_id: ?[]const u8 = null,
@@ -68,7 +69,7 @@ pub const State = struct {
     views: std.ArrayList(*View) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) State {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .frame_arena = std.heap.ArenaAllocator.init(allocator) };
     }
 
     pub fn deinit(self: *State) void {
@@ -81,6 +82,7 @@ pub const State = struct {
         self.views = .empty;
         if (self.tab_id) |id| self.allocator.free(id);
         self.tab_id = null;
+        self.frame_arena.deinit();
     }
 
     pub fn setManager(self: *State, manager: ?*tasks.TaskManager) void {
@@ -461,6 +463,8 @@ pub fn pickerLine(allocator: std.mem.Allocator, info: tasks.TaskInfo, now: i64) 
 }
 
 pub fn drawPicker(state: *State, win: vaxis.Window, th: tui.Theme, now: i64) void {
+    _ = state.frame_arena.reset(.retain_capacity);
+    const a = state.frame_arena.allocator();
     var row: u16 = 0;
     if (win.height == 0) return;
     tui.printRow(win, row, &.{.{ .text = " Tasks", .style = th.title }});
@@ -472,8 +476,7 @@ pub fn drawPicker(state: *State, win: vaxis.Window, th: tui.Theme, now: i64) voi
         var idx: usize = 0;
         while (idx < count and row + 1 < win.height) : (idx += 1) {
             const info = state.visibleAt(idx) orelse continue;
-            const line = pickerLine(state.allocator, info, now) catch continue;
-            defer state.allocator.free(line);
+            const line = pickerLine(a, info, now) catch continue;
             const selected = idx == state.selected;
             var style = th.text;
             if (selected) style.reverse = true;
@@ -490,22 +493,20 @@ pub fn drawPicker(state: *State, win: vaxis.Window, th: tui.Theme, now: i64) voi
 const DrawLine = struct { prefix: []const u8, text: []const u8, style: vaxis.Style };
 
 pub fn drawTaskTab(state: *State, win: vaxis.Window, th: tui.Theme, task_id: []const u8) void {
+    _ = state.frame_arena.reset(.retain_capacity);
+    const a = state.frame_arena.allocator();
     if (win.height == 0) return;
     const view = state.findView(task_id);
     var row: u16 = 0;
     const wm = tui.widthMethodFor(win.screen.width_method);
     if (view) |v| {
         const status_text: []const u8 = if (v.status == .@"error") "error" else @tagName(v.status);
-        const header = fmtAlloc(state.allocator, "Task {s} · {s} · {s} · {s} · {s}", .{
+        const header = fmtAlloc(a, "Task {s} · {s} · {s} · {s} · {s}", .{
             v.id, v.description, status_text, v.subagent_type, v.model_spec,
         });
-        defer state.allocator.free(header);
         tui.printRow(win, row, &.{.{ .text = header, .style = th.title }});
         row += 1;
         var lines: std.ArrayList(DrawLine) = .empty;
-        var arena = std.heap.ArenaAllocator.init(state.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
         const width: u64 = @max(@as(u64, win.width), 1);
         for (v.entries.items) |e| {
             const label: []const u8 = switch (e.kind) {
@@ -640,5 +641,35 @@ test "task ui draw task tab does not free arena-owned rows" {
     defer app.deinit();
     var ctx = DrawCtx{ .state = &state, .task_id = "t-draw" };
     try app.drawWith(&ctx, DrawCtx.draw);
-    try std.testing.expect(app.row(0).len > 0);
+    try std.testing.expect(app.contains("ls -la"));
+    try std.testing.expect(app.contains("final answer"));
+
+    state.snapshot = try a.alloc(tasks.TaskInfo, 1);
+    state.snapshot[0] = .{
+        .id = try a.dupe(u8, "t-pick"),
+        .description = try a.dupe(u8, "pick me"),
+        .subagent_type = try a.dupe(u8, "research"),
+        .model_spec = try a.dupe(u8, "p/m"),
+        .status = .running,
+        .background = false,
+        .movable = true,
+        .stats = .{},
+        .created_at = 100,
+        .started_at = 100,
+        .finished_at = null,
+        .duration_ns = 0,
+        .result_text = null,
+        .is_error = false,
+        .saved = false,
+    };
+    const PickerCtx = struct {
+        state: *State,
+        fn draw(self: *@This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            drawPicker(self.state, win, th, @intCast(now / 1_000_000_000));
+        }
+    };
+    var picker_ctx = PickerCtx{ .state = &state };
+    try app.drawWith(&picker_ctx, PickerCtx.draw);
+    try std.testing.expect(app.contains("t-pick"));
+    try std.testing.expect(app.contains("pick me"));
 }
