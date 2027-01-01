@@ -1198,7 +1198,6 @@ const TaskHooks = struct {
 fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagent.Outcome, slot_acquired: bool) void {
     manager.mutex.lockUncancelable(manager.io);
     const now = manager.now();
-    task.completed = true;
     task.finished_at = now;
     const created_or_started = task.started_at orelse task.created_at;
     if (now >= created_or_started) task.duration_ns = @intCast(@as(i64, now - created_or_started) * 1_000_000_000);
@@ -1221,11 +1220,6 @@ fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagen
         task.is_error = true;
     }
     task.status = if (task.cancelled) .cancelled else if (task.is_error) .@"error" else .done;
-    if (slot_acquired and task.slot_held) {
-        task.slot_held = false;
-        manager.releaseSlotLocked();
-    }
-    if (task.is_resume) manager.releaseClaimLocked(task.id);
     if (task.checkpoint_path) |path| {
         const save_failed = if (outcome) |o| o.checkpoint_failed else false;
         if ((!task.is_error and !task.cancelled and !save_failed) or task.stop_requested) {
@@ -1260,12 +1254,20 @@ fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagen
         .annotation = task.annotation orelse "",
         .stats = task.stats,
     };
-    manager.cond.broadcast(manager.io);
     manager.mutex.unlock(manager.io);
     manager.emitStatus(update);
     if (background) {
         if (manager.sink.on_result) |f| f(manager.sink.ctx, completion);
     }
+    manager.mutex.lockUncancelable(manager.io);
+    task.completed = true;
+    if (slot_acquired and task.slot_held) {
+        task.slot_held = false;
+        manager.releaseSlotLocked();
+    }
+    if (task.is_resume) manager.releaseClaimLocked(task.id);
+    manager.cond.broadcast(manager.io);
+    manager.mutex.unlock(manager.io);
 }
 
 fn statusRank(status: TaskStatus) u8 {
@@ -2370,6 +2372,79 @@ test "task manager listInfos releases the lock and frees partial infos on OOM" {
     const infos = try manager.listInfos(a);
     defer freeInfos(a, infos);
     try std.testing.expectEqual(@as(usize, 1), infos.len);
+}
+
+test "task manager completion stays active until the result sink returns" {
+    const Blocking = struct {
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        entered: bool = false,
+        release: bool = false,
+        delivered: bool = false,
+
+        fn onStatus(_: ?*anyopaque, _: StatusUpdate) void {}
+        fn onEvent(_: ?*anyopaque, _: []const u8, _: agent.Event) void {}
+        fn onResult(ctx: ?*anyopaque, completion: Completion) void {
+            _ = completion;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.mutex.lockUncancelable(self.io);
+            self.entered = true;
+            self.cond.broadcast(self.io);
+            while (!self.release) self.cond.waitUncancelable(self.io, &self.mutex);
+            self.delivered = true;
+            self.mutex.unlock(self.io);
+        }
+    };
+    var blocking = Blocking{ .io = std.testing.io };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-21", .{
+        .ctx = @ptrCast(&blocking),
+        .on_status = Blocking.onStatus,
+        .on_event = Blocking.onEvent,
+        .on_result = Blocking.onResult,
+    });
+    defer manager.deinit();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"ok"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var reply = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"blocking\",\"prompt\":\"work\",\"background\":true}"));
+    defer reply.deinit();
+    var waited: u64 = 0;
+    while (waited < 2000) : (waited += 5) {
+        blocking.mutex.lockUncancelable(blocking.io);
+        const entered = blocking.entered;
+        blocking.mutex.unlock(blocking.io);
+        if (entered) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(blocking.entered);
+    try std.testing.expect(manager.hasActiveTasks());
+    try std.testing.expect(!blocking.delivered);
+    blocking.mutex.lockUncancelable(blocking.io);
+    blocking.release = true;
+    blocking.cond.broadcast(blocking.io);
+    blocking.mutex.unlock(blocking.io);
+    waited = 0;
+    while (waited < 2000) : (waited += 5) {
+        if (!manager.hasActiveTasks()) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!manager.hasActiveTasks());
+    try std.testing.expect(blocking.delivered);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
