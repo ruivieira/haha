@@ -27,6 +27,10 @@ void jshim_deinit(void) {
     janet_deinit();
 }
 
+void jshim_interrupt(void) {
+    janet_interpreter_interrupt(NULL);
+}
+
 jshim_val jshim_core_env(void) {
     JanetTable *env = janet_core_env(NULL);
     return jshim_to(janet_wrap_table(env));
@@ -175,6 +179,14 @@ jshim_val jshim_number_val(double value) {
     return jshim_to(janet_wrap_number(value));
 }
 
+jshim_val jshim_s64_val(int64_t value) {
+    return jshim_to(janet_wrap_s64(value));
+}
+
+jshim_val jshim_u64_val(uint64_t value) {
+    return jshim_to(janet_wrap_u64(value));
+}
+
 jshim_val jshim_string(const uint8_t *data, int32_t len) {
     return jshim_to(janet_wrap_string(janet_string(data, len)));
 }
@@ -286,30 +298,50 @@ static int32_t jshim_dict_slots(jshim_val value, const JanetKV **data_out) {
     }
 }
 
-int32_t jshim_dict_count(jshim_val value) {
+int jshim_dict_next(jshim_val value, int32_t *cursor, jshim_val *key, jshim_val *value_out) {
     const JanetKV *data = NULL;
     int32_t slots = jshim_dict_slots(value, &data);
-    int32_t count = 0;
-    for (int32_t i = 0; i < slots; i++) {
-        if (!janet_checktype(data[i].key, JANET_NIL)) count++;
+    int32_t start = cursor != NULL ? *cursor : 0;
+    if (start < 0) start = 0;
+    for (int32_t i = start; i < slots; i++) {
+        if (janet_checktype(data[i].key, JANET_NIL)) continue;
+        if (key != NULL) *key = jshim_to(data[i].key);
+        if (value_out != NULL) *value_out = jshim_to(data[i].value);
+        if (cursor != NULL) *cursor = i + 1;
+        return 1;
     }
-    return count;
+    if (cursor != NULL) *cursor = slots;
+    return 0;
 }
 
-int jshim_dict_entry(jshim_val value, int32_t index, jshim_val *key, jshim_val *value_out) {
-    const JanetKV *data = NULL;
-    int32_t slots = jshim_dict_slots(value, &data);
-    int32_t seen = 0;
-    for (int32_t i = 0; i < slots; i++) {
-        if (janet_checktype(data[i].key, JANET_NIL)) continue;
-        if (seen == index) {
-            if (key != NULL) *key = jshim_to(data[i].key);
-            if (value_out != NULL) *value_out = jshim_to(data[i].value);
-            return 1;
-        }
-        seen++;
+uint64_t jshim_identity(jshim_val value) {
+    Janet j = jshim_from(value);
+    switch (janet_type(j)) {
+        case JANET_ARRAY:
+            return (uint64_t)(uintptr_t)janet_unwrap_array(j);
+        case JANET_TUPLE:
+            return (uint64_t)(uintptr_t)janet_unwrap_tuple(j);
+        case JANET_TABLE:
+            return (uint64_t)(uintptr_t)janet_unwrap_table(j);
+        case JANET_STRUCT:
+            return (uint64_t)(uintptr_t)janet_unwrap_struct(j);
+        default:
+            return 0;
     }
-    return 0;
+}
+
+int32_t jshim_int_type(jshim_val value) {
+    Janet j = jshim_from(value);
+    if (janet_type(j) != JANET_ABSTRACT) return 0;
+    return (int32_t)janet_is_int(j);
+}
+
+int64_t jshim_s64(jshim_val value) {
+    return janet_unwrap_s64(jshim_from(value));
+}
+
+uint64_t jshim_u64(jshim_val value) {
+    return janet_unwrap_u64(jshim_from(value));
 }
 
 /* ----- GC ----- */
@@ -364,6 +396,13 @@ int jshim_eval(jshim_val env_value, const uint8_t *bytes, int32_t len, const cha
                 fiber->env = env;
                 Janet value = janet_wrap_nil();
                 JanetSignal signal = janet_continue(fiber, janet_wrap_nil(), &value);
+                if (signal == JANET_SIGNAL_INTERRUPT) {
+                    janet_interpreter_interrupt_handled(NULL);
+                    ret = janet_cstringv("interrupted");
+                    failed = 1;
+                    done = 1;
+                    break;
+                }
                 if (signal != JANET_SIGNAL_OK && signal != JANET_SIGNAL_EVENT) {
                     ret = value;
                     failed = 1;
@@ -451,8 +490,13 @@ int jshim_call(jshim_val fn_value, int32_t argc, const jshim_val *argv, jshim_va
         janet_gcunroot(args[i]);
     }
     free(args);
+    int failed = signal != JANET_SIGNAL_OK;
+    if (signal == JANET_SIGNAL_INTERRUPT) {
+        janet_interpreter_interrupt_handled(NULL);
+        ret = janet_cstringv("interrupted");
+    }
     if (out != NULL) *out = jshim_to(ret);
-    return signal == JANET_SIGNAL_OK ? 0 : 1;
+    return failed;
 }
 
 jshim_val jshim_to_string(jshim_val value) {

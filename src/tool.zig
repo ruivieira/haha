@@ -856,7 +856,12 @@ pub const Registry = struct {
                 setErr(errbuf, "haha/truncate-output: limit must be non-negative", .{});
                 return null;
             }
-            limit = @intFromFloat(n);
+            const max_limit: f64 = @floatFromInt(std.math.maxInt(u64));
+            if (n >= max_limit) {
+                limit = std.math.maxInt(u64);
+            } else {
+                limit = @intFromFloat(n);
+            }
         }
         const text = janet.bytes(args[0]);
         const allocator = self.allocatorFor();
@@ -1213,6 +1218,15 @@ fn validToolName(name: []const u8) bool {
     return true;
 }
 
+fn appendRequiredUnique(required: *std.json.Array, item: std.json.Value) !void {
+    if (item == .string) {
+        for (required.items) |existing| {
+            if (existing == .string and std.mem.eql(u8, existing.string, item.string)) return;
+        }
+    }
+    try required.append(item);
+}
+
 fn normalizeSchema(
     allocator: std.mem.Allocator,
     raw: std.json.Value,
@@ -1243,7 +1257,11 @@ fn normalizeSchema(
                 if (schema.get("required")) |existing_req| {
                     if (existing_req == .array) {
                         for (existing_req.array.items) |item| {
-                            if (item == .string) required.append(item) catch {
+                            if (item != .string) {
+                                setErr(errbuf, "tool '{s}' schema \"required\" entries must be strings", .{tool_name});
+                                return null;
+                            }
+                            appendRequiredUnique(&required, item) catch {
                                 setErr(errbuf, "out of memory", .{});
                                 return null;
                             };
@@ -1279,7 +1297,7 @@ fn normalizeSchema(
                             if (entry_required) {
                                 has_required = true;
                                 const req_item: std.json.Value = .{ .string = entry_name_val.string };
-                                required.append(req_item) catch {
+                                appendRequiredUnique(&required, req_item) catch {
                                     setErr(errbuf, "out of memory", .{});
                                     return null;
                                 };
@@ -1607,6 +1625,67 @@ test "truncate_output keeps short text and splits long output" {
     try expectContains(cut_utf8, "... [10 bytes omitted] ...");
 }
 
+test "host truncate-output clamps limits above u64 range" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    switch (evalInline(&reg, "(haha/truncate-output \"short\" 1e20)")) {
+        .ok => |value| try std.testing.expectEqualStrings("short", janet.bytes(value)),
+        .err => |message| {
+            std.debug.print("truncate limit error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "tool registration rejects invalid required entries and deduplicates names" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const invalid =
+        \\(haha/register-tool
+        \\  {:name "bad"
+        \\   :description "Props with bad required"
+        \\   :schema {:type "object" :properties [] :required [42]}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, invalid)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "required"),
+    }
+    try std.testing.expect(reg.findTool("bad") == null);
+
+    const dedup =
+        \\(haha/register-tool
+        \\  {:name "dedup"
+        \\   :description "Dedup required names"
+        \\   :schema {:type "object"
+        \\            :properties [{:name "path" :required true}]
+        \\            :required ["path"]}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, dedup)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("dedup schema error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tool = reg.findTool("dedup") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        tool.schema_json,
+    );
+}
+
 test "tool registration custom handlers results headers and prompt hints" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1685,6 +1764,49 @@ test "tool registration custom handlers results headers and prompt hints" {
     try std.testing.expectEqual(@as(usize, 2), hints.len);
     try std.testing.expectEqualStrings("hint one", hints[0]);
     try std.testing.expectEqualStrings("hint two", hints[1]);
+}
+
+test "tool execution returns an error when janet is interrupted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "loop"
+        \\   :description "Never returns"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] (while true nil))})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("loop tool error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, out: *?ToolOutcome, failed: *bool) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("loop", "{}")) catch blk: {
+                failed.* = true;
+                break :blk null;
+            };
+        }
+    };
+    var outcome: ?ToolOutcome = null;
+    var failed = false;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg, arena, &outcome, &failed });
+    janet.interrupt();
+    thread.join();
+
+    try std.testing.expect(!failed);
+    const result = outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(result.is_error);
+    try std.testing.expectEqualStrings("interrupted", result.text);
 }
 
 test "tool registration rejects duplicates and invalid schemas" {

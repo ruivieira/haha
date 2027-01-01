@@ -14,6 +14,7 @@ extern "C" {
 
 int jshim_init(void);
 void jshim_deinit(void);
+void jshim_interrupt(void);
 
 jshim_val jshim_core_env(void);
 void jshim_env_set(jshim_val env, const char *name, jshim_val value);
@@ -31,6 +32,8 @@ jshim_val jshim_true(void);
 jshim_val jshim_false(void);
 jshim_val jshim_bool_val(int value);
 jshim_val jshim_number_val(double value);
+jshim_val jshim_s64_val(int64_t value);
+jshim_val jshim_u64_val(uint64_t value);
 jshim_val jshim_string(const uint8_t *data, int32_t len);
 jshim_val jshim_keyword(const uint8_t *data, int32_t len);
 jshim_val jshim_symbol(const uint8_t *data, int32_t len);
@@ -46,8 +49,11 @@ jshim_val jshim_struct_get(jshim_val st, jshim_val key);
 
 int32_t jshim_len(jshim_val value);
 jshim_val jshim_getindex(jshim_val value, int32_t index);
-int32_t jshim_dict_count(jshim_val value);
-int jshim_dict_entry(jshim_val value, int32_t index, jshim_val *key, jshim_val *value_out);
+int jshim_dict_next(jshim_val value, int32_t *cursor, jshim_val *key, jshim_val *value_out);
+uint64_t jshim_identity(jshim_val value);
+int32_t jshim_int_type(jshim_val value);
+int64_t jshim_s64(jshim_val value);
+uint64_t jshim_u64(jshim_val value);
 
 int32_t jshim_gclock(void);
 void jshim_gcunlock(int32_t handle);

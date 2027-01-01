@@ -7,6 +7,7 @@ const agent = @import("agent.zig");
 const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
+const janet = @import("janet.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
@@ -424,6 +425,7 @@ pub fn run(
         ctx.stop.store(true, .release);
         channel.close(io);
         wake.waker().wake();
+        janet.interrupt();
         worker.join();
     }
 

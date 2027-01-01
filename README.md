@@ -108,7 +108,7 @@ User tools execute in-process with the full privileges of the user running `haha
 | `:timeout` | Optional positive timeout in seconds, exposed to handlers through `haha/context`. |
 | `:examples` | Optional metadata stored with the tool. |
 
-Argument JSON is converted to Janet values: objects become structs with keyword keys (`(get input :command)`), arrays become tuples, strings, numbers and booleans map naturally, and `null` maps to `nil`. A handler returns either:
+Argument JSON is converted to Janet values: objects become structs with keyword keys (`(get input :command)`), arrays become tuples, strings, booleans and numbers map naturally, `null` maps to the keyword `:null` (so object members with null values survive round-trips and remain distinguishable from omitted fields), and integers outside the exact double range become `int/s64` or `int/u64` values. `nil` values in Janet structs/tables are omitted on JSON conversion. A handler returns either:
 
 - a string, used as both the LLM text and the displayed output, with no annotation;
 - a struct/table with any of `:llm-output` / `:llm_output` / `:text` (LLM-visible text), `:output` (raw output shown in the tool block body), `:annotation` (tool block footer, such as `Exit code: 0`), and `:is-error` / `:is_error`. When no explicit LLM text is given, `:output` is used as the text and `:annotation` is appended on a new line when present.
@@ -142,7 +142,7 @@ For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`
 
 ### Limitations
 
-- Tool handlers run synchronously in the agent loop; async/background execution, streaming tool progress, and preemption of runaway pure-Janet computation are not supported. `haha/run` enforces command timeouts.
+- Tool handlers run synchronously in the agent loop; async/background execution and streaming tool progress are not supported. Leaving the chat UI interrupts a running Janet handler; `haha/run` enforces command timeouts.
 - Only the global config tools directory is loaded; project-local tools are not discovered.
 - Permission declarations/approval prompts and per-tool trust are not implemented.
 - Rich interactive tool buffers, click hooks, and persisted-session restore callbacks are not implemented; tool blocks remain text-based with a header hook and result annotation.

@@ -35,6 +35,7 @@ pub const HostFn = *const fn (
 pub const shim = struct {
     pub extern fn jshim_init() c_int;
     pub extern fn jshim_deinit() void;
+    pub extern fn jshim_interrupt() void;
     pub extern fn jshim_core_env() Value;
     pub extern fn jshim_env_set(env: Value, name: [*:0]const u8, value: Value) void;
     pub extern fn jshim_env_set_host(env: Value, name: [*:0]const u8, index: i32) void;
@@ -49,6 +50,8 @@ pub const shim = struct {
     pub extern fn jshim_false() Value;
     pub extern fn jshim_bool_val(value: c_int) Value;
     pub extern fn jshim_number_val(value: f64) Value;
+    pub extern fn jshim_s64_val(value: i64) Value;
+    pub extern fn jshim_u64_val(value: u64) Value;
     pub extern fn jshim_string(data: ?[*]const u8, len: i32) Value;
     pub extern fn jshim_keyword(data: ?[*]const u8, len: i32) Value;
     pub extern fn jshim_symbol(data: ?[*]const u8, len: i32) Value;
@@ -62,8 +65,11 @@ pub const shim = struct {
     pub extern fn jshim_struct_get(st: Value, key: Value) Value;
     pub extern fn jshim_len(value: Value) i32;
     pub extern fn jshim_getindex(value: Value, index: i32) Value;
-    pub extern fn jshim_dict_count(value: Value) i32;
-    pub extern fn jshim_dict_entry(value: Value, index: i32, key: *Value, value_out: *Value) c_int;
+    pub extern fn jshim_dict_next(value: Value, cursor: *i32, key: *Value, value_out: *Value) c_int;
+    pub extern fn jshim_identity(value: Value) u64;
+    pub extern fn jshim_int_type(value: Value) c_int;
+    pub extern fn jshim_s64(value: Value) i64;
+    pub extern fn jshim_u64(value: Value) u64;
     pub extern fn jshim_gclock() i32;
     pub extern fn jshim_gcunlock(handle: i32) void;
     pub extern fn jshim_gcroot(value: Value) void;
@@ -76,6 +82,10 @@ pub const shim = struct {
 
 pub fn typeOf(value: Value) c_int {
     return shim.jshim_type(value);
+}
+
+pub fn interrupt() void {
+    shim.jshim_interrupt();
 }
 
 pub fn isType(value: Value, t: c_int) bool {
@@ -211,6 +221,30 @@ pub const Runtime = struct {
 // JSON <-> Janet conversion
 // ---------------------------------------------------------------------------
 
+const SAFE_INT_MIN: i64 = -9007199254740992;
+const SAFE_INT_MAX: i64 = 9007199254740992;
+
+fn integerToJanet(value: i64) Value {
+    if (value >= SAFE_INT_MIN and value <= SAFE_INT_MAX) {
+        return shim.jshim_number_val(@floatFromInt(value));
+    }
+    return shim.jshim_s64_val(value);
+}
+
+fn numberStringToJanet(text: []const u8) !Value {
+    if (std.fmt.parseInt(i64, text, 10)) |value| {
+        return integerToJanet(value);
+    } else |_| {}
+    if (std.mem.indexOfAny(u8, text, ".eE") == null) {
+        if (std.fmt.parseInt(u64, text, 10)) |value| {
+            return shim.jshim_u64_val(value);
+        } else |_| return error.NumberOutOfRange;
+    }
+    const value = std.fmt.parseFloat(f64, text) catch return error.InvalidNumber;
+    if (!std.math.isFinite(value)) return error.NumberOutOfRange;
+    return shim.jshim_number_val(value);
+}
+
 pub fn jsonToJanet(allocator: std.mem.Allocator, value: std.json.Value) !Value {
     const lock = shim.jshim_gclock();
     defer shim.jshim_gcunlock(lock);
@@ -219,11 +253,11 @@ pub fn jsonToJanet(allocator: std.mem.Allocator, value: std.json.Value) !Value {
 
 fn jsonToJanetInner(allocator: std.mem.Allocator, value: std.json.Value) !Value {
     return switch (value) {
-        .null => shim.jshim_nil(),
+        .null => keyword("null"),
         .bool => |b| if (b) shim.jshim_true() else shim.jshim_false(),
-        .integer => |i| shim.jshim_number_val(@floatFromInt(i)),
+        .integer => |i| integerToJanet(i),
         .float => |f| shim.jshim_number_val(f),
-        .number_string => |s| shim.jshim_number_val(std.fmt.parseFloat(f64, s) catch 0),
+        .number_string => |s| try numberStringToJanet(s),
         .string => |s| string(s),
         .array => |arr| blk: {
             var vals = try allocator.alloc(Value, arr.items.len);
@@ -254,7 +288,9 @@ fn jsonToJanetInner(allocator: std.mem.Allocator, value: std.json.Value) !Value 
 }
 
 pub fn janetToJson(allocator: std.mem.Allocator, value: Value) !std.json.Value {
-    return janetToJsonInner(allocator, value);
+    var active = std.AutoHashMap(u64, void).init(allocator);
+    defer active.deinit();
+    return janetToJsonInner(allocator, value, &active);
 }
 
 fn keyToString(allocator: std.mem.Allocator, key: Value) ![]u8 {
@@ -266,7 +302,23 @@ fn keyToString(allocator: std.mem.Allocator, key: Value) ![]u8 {
     return allocator.dupe(u8, bytes(str_value));
 }
 
-fn janetToJsonInner(allocator: std.mem.Allocator, value: Value) anyerror!std.json.Value {
+fn enterContainer(active: *std.AutoHashMap(u64, void), value: Value) !?u64 {
+    const id = shim.jshim_identity(value);
+    if (id == 0) return null;
+    if (active.contains(id)) return error.CyclicContainer;
+    try active.put(id, {});
+    return id;
+}
+
+fn leaveContainer(active: *std.AutoHashMap(u64, void), id: ?u64) void {
+    if (id) |container_id| _ = active.remove(container_id);
+}
+
+fn janetToJsonInner(
+    allocator: std.mem.Allocator,
+    value: Value,
+    active: *std.AutoHashMap(u64, void),
+) anyerror!std.json.Value {
     const t = typeOf(value);
     switch (t) {
         T_NIL => return .null,
@@ -280,28 +332,48 @@ fn janetToJsonInner(allocator: std.mem.Allocator, value: Value) anyerror!std.jso
             }
             return .{ .float = n };
         },
-        T_STRING, T_KEYWORD, T_SYMBOL, T_BUFFER => return .{ .string = try allocator.dupe(u8, bytes(value)) },
+        T_KEYWORD => {
+            const raw = bytes(value);
+            if (std.mem.eql(u8, raw, "null")) return .null;
+            return .{ .string = try allocator.dupe(u8, raw) };
+        },
+        T_STRING, T_SYMBOL, T_BUFFER => return .{ .string = try allocator.dupe(u8, bytes(value)) },
+        T_ABSTRACT => {
+            switch (shim.jshim_int_type(value)) {
+                1 => return .{ .integer = shim.jshim_s64(value) },
+                2 => {
+                    const u = shim.jshim_u64(value);
+                    if (u <= std.math.maxInt(i64)) return .{ .integer = @intCast(u) };
+                    return .{ .number_string = try std.fmt.allocPrint(allocator, "{d}", .{u}) };
+                },
+                else => {},
+            }
+            const str_value = shim.jshim_to_string(value);
+            return .{ .string = try allocator.dupe(u8, bytes(str_value)) };
+        },
         T_ARRAY, T_TUPLE => {
+            const container_id = try enterContainer(active, value);
+            defer leaveContainer(active, container_id);
             const len_i = shim.jshim_len(value);
             const len: usize = if (len_i > 0) @intCast(len_i) else 0;
             var arr = std.json.Array.init(allocator);
             try arr.ensureTotalCapacity(len);
             for (0..len) |i| {
                 const item = shim.jshim_getindex(value, @intCast(i));
-                try arr.append(try janetToJsonInner(allocator, item));
+                try arr.append(try janetToJsonInner(allocator, item, active));
             }
             return .{ .array = arr };
         },
         T_TABLE, T_STRUCT => {
+            const container_id = try enterContainer(active, value);
+            defer leaveContainer(active, container_id);
             var obj: std.json.ObjectMap = .empty;
-            const count_i = shim.jshim_dict_count(value);
-            const count: usize = if (count_i > 0) @intCast(count_i) else 0;
-            for (0..count) |i| {
-                var key: Value = 0;
-                var val: Value = 0;
-                if (shim.jshim_dict_entry(value, @intCast(i), &key, &val) == 0) continue;
+            var cursor: i32 = 0;
+            var key: Value = 0;
+            var val: Value = 0;
+            while (shim.jshim_dict_next(value, &cursor, &key, &val) != 0) {
                 const key_text = try keyToString(allocator, key);
-                const json_val = try janetToJsonInner(allocator, val);
+                const json_val = try janetToJsonInner(allocator, val, active);
                 try obj.put(allocator, key_text, json_val);
             }
             return .{ .object = obj };
@@ -444,7 +516,7 @@ test "janet json roundtrip and keyword keys" {
 
     const output = try janetToCanonicalJson(arena, value);
     try std.testing.expectEqualStrings(
-        "{\"command\":\"ls\",\"flag\":true,\"items\":[1,\"x\"],\"n\":3,\"nested\":{}}",
+        "{\"command\":\"ls\",\"flag\":true,\"items\":[1,\"x\"],\"n\":3,\"nested\":{\"a\":null}}",
         output,
     );
 }
@@ -457,7 +529,7 @@ test "janet reverse conversion handles table arrays and primitives" {
     defer rt.deinit();
 
     const source =
-        \\(def t @{:name "x" :values @[1 2] :flag false :none nil})
+        \\(def t @{:name "x" :values @[1 2] :flag false :none nil :empty :null})
         \\t
     ;
     const result = rt.eval(source, "test.janet");
@@ -469,7 +541,7 @@ test "janet reverse conversion handles table arrays and primitives" {
     defer rt.unroot(value);
     const output = try janetToCanonicalJson(arena, value);
     try std.testing.expectEqualStrings(
-        "{\"flag\":false,\"name\":\"x\",\"values\":[1,2]}",
+        "{\"empty\":null,\"flag\":false,\"name\":\"x\",\"values\":[1,2]}",
         output,
     );
 }
@@ -493,6 +565,105 @@ test "janet canonical schema serialization matches provider payload order" {
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, schema, .{});
         const val = try jsonToJanet(arena, parsed.value);
         try std.testing.expectEqualStrings(expected, try janetToCanonicalJson(arena, val));
+    }
+}
+
+test "janet json preserves integers beyond double precision" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    const input_json = "{\"id\":9007199254740993,\"min\":-9007199254740993}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, input_json, .{});
+    const value = try jsonToJanet(arena, parsed.value);
+    rt.root(value);
+    defer rt.unroot(value);
+
+    const id = shim.jshim_struct_get(value, keyword("id"));
+    try std.testing.expectEqual(T_ABSTRACT, typeOf(id));
+    try std.testing.expectEqual(@as(c_int, 1), shim.jshim_int_type(id));
+    try std.testing.expectEqual(@as(i64, 9007199254740993), shim.jshim_s64(id));
+    try std.testing.expectEqualStrings(input_json, try janetToCanonicalJson(arena, value));
+
+    const min_res = rt.eval("(int/s64 \"-9007199254740993\")", "test.janet");
+    const min_value = switch (min_res) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    const min_json = try janetToJson(arena, min_value);
+    try std.testing.expectEqual(@as(i64, -9007199254740993), min_json.integer);
+
+    const u64_json = "{\"v\":18446744073709551615}";
+    const u64_parsed = try std.json.parseFromSlice(std.json.Value, arena, u64_json, .{});
+    const u64_value = try jsonToJanet(arena, u64_parsed.value);
+    rt.root(u64_value);
+    defer rt.unroot(u64_value);
+    try std.testing.expectEqualStrings(u64_json, try janetToCanonicalJson(arena, u64_value));
+
+    const too_large = try std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        "{\"v\":999999999999999999999999999999}",
+        .{},
+    );
+    try std.testing.expectError(error.NumberOutOfRange, jsonToJanet(arena, too_large.value));
+}
+
+test "janet json rejects cyclic containers and allows shared acyclic values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    const cyclic_array = switch (rt.eval("(let [a @[1]] (array/push a a) a)", "test.janet")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectError(error.CyclicContainer, janetToJson(arena, cyclic_array));
+
+    const cyclic_table = switch (rt.eval("(let [t @{}] (put t :self t) t)", "test.janet")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectError(error.CyclicContainer, janetToJson(arena, cyclic_table));
+
+    const shared = switch (rt.eval("(let [x @[1 2]] [x x])", "test.janet")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("[[1,2],[1,2]]", try janetToCanonicalJson(arena, shared));
+}
+
+test "janet interrupt stops a running handler" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    const loop_fn = switch (rt.eval("(fn [] (while true nil))", "test.janet")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    rt.root(loop_fn);
+    defer rt.unroot(loop_fn);
+
+    const Worker = struct {
+        fn run(runtime: *Runtime, function: Value, out: *EvalResult) void {
+            out.* = runtime.call(function, &.{});
+        }
+    };
+    var result: EvalResult = .{ .err = "" };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &rt, loop_fn, &result });
+    interrupt();
+    thread.join();
+
+    switch (result) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try std.testing.expectEqualStrings("interrupted", message),
     }
 }
 
