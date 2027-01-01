@@ -64,6 +64,8 @@ pub const State = struct {
     picker_open: bool = false,
     tab_id: ?[]const u8 = null,
     selected: usize = 0,
+    picker_offset: usize = 0,
+    picker_visible_rows: usize = 0,
     running_only: bool = false,
     snapshot: []tasks.TaskInfo = &.{},
     views: std.ArrayList(*View) = .empty,
@@ -101,6 +103,9 @@ pub const State = struct {
         self.snapshot = infos;
         sortSnapshot(self.snapshot);
         self.clampSelection();
+        if (self.picker_offset >= self.visibleCount()) {
+            self.picker_offset = if (self.visibleCount() > 0) self.visibleCount() - 1 else 0;
+        }
     }
 
     pub fn clampSelection(self: *State) void {
@@ -143,6 +148,7 @@ pub const State = struct {
         self.running_only = false;
         self.refresh();
         self.selected = 0;
+        self.picker_offset = 0;
         self.clampSelection();
         self.picker_open = true;
         self.closeTab();
@@ -169,6 +175,18 @@ pub const State = struct {
         if (next < 0) next = 0;
         if (next >= @as(i64, @intCast(count))) next = @intCast(count - 1);
         self.selected = @intCast(next);
+        self.ensureSelectedVisible(self.picker_visible_rows);
+    }
+
+    pub fn ensureSelectedVisible(self: *State, visible_rows: usize) void {
+        if (visible_rows == 0) {
+            self.picker_offset = 0;
+            return;
+        }
+        if (self.selected < self.picker_offset) self.picker_offset = self.selected;
+        if (self.selected >= self.picker_offset + visible_rows) {
+            self.picker_offset = self.selected + 1 - visible_rows;
+        }
     }
 
     pub fn openTask(self: *State, id: []const u8) void {
@@ -486,11 +504,15 @@ pub fn drawPicker(state: *State, win: vaxis.Window, th: tui.Theme, now: i64) voi
     tui.printRow(win, row, &.{.{ .text = " Tasks", .style = th.title }});
     row += 1;
     const count = state.visibleCount();
+    const visible_rows: usize = if (win.height > 2) win.height - 2 else 0;
+    state.picker_visible_rows = visible_rows;
     if (count == 0) {
         tui.printRow(win, row, &.{.{ .text = "  No tasks", .style = th.quiet }});
     } else {
-        var idx: usize = 0;
-        while (idx < count and row + 1 < win.height) : (idx += 1) {
+        state.ensureSelectedVisible(visible_rows);
+        var idx: usize = state.picker_offset;
+        var drawn: usize = 0;
+        while (idx < count and drawn < visible_rows and row + 1 < win.height) : (idx += 1) {
             const info = state.visibleAt(idx) orelse continue;
             const line = pickerLine(a, info, now) catch continue;
             const selected = idx == state.selected;
@@ -499,6 +521,7 @@ pub fn drawPicker(state: *State, win: vaxis.Window, th: tui.Theme, now: i64) voi
             if (info.is_error) style.fg = th.danger.fg;
             tui.printRow(win, row, &.{.{ .text = line, .style = style }});
             row += 1;
+            drawn += 1;
         }
     }
     if (row < win.height) {
@@ -778,4 +801,49 @@ test "task ui clamps selection after filtering shrinks visible rows" {
     try std.testing.expect(state.selectedInfo() != null);
     try std.testing.expectEqualStrings("t-0", state.selectedInfo().?.id);
     state.snapshot = &.{};
+}
+
+test "task ui picker scrolls to keep the selected row visible" {
+    const a = std.testing.allocator;
+    var state = State.init(a);
+    defer state.deinit();
+    const infos = try a.alloc(tasks.TaskInfo, 8);
+    for (infos, 0..) |*info, i| {
+        info.* = .{
+            .id = try std.fmt.allocPrint(a, "id-{d}", .{i}),
+            .description = try a.dupe(u8, "desc"),
+            .subagent_type = try a.dupe(u8, "research"),
+            .model_spec = try a.dupe(u8, "p/m"),
+            .status = .running,
+            .background = false,
+            .movable = false,
+            .stats = .{},
+            .created_at = @intCast(8 - i),
+            .started_at = 1,
+            .finished_at = null,
+            .duration_ns = 0,
+            .result_text = null,
+            .is_error = false,
+            .saved = false,
+        };
+    }
+    state.snapshot = infos;
+    state.selected = 0;
+    state.picker_offset = 0;
+    const PickerCtx = struct {
+        state: *State,
+        fn draw(self: *@This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            drawPicker(self.state, win, th, @intCast(now / 1_000_000_000));
+        }
+    };
+    var ctx = PickerCtx{ .state = &state };
+    var app = tui.TestApp(u32).new(a, 60, 5);
+    defer app.deinit();
+    try app.drawWith(&ctx, PickerCtx.draw);
+    try std.testing.expect(app.contains("id-0"));
+    state.pickerMove(6);
+    try app.drawWith(&ctx, PickerCtx.draw);
+    try std.testing.expectEqual(@as(usize, 6), state.selected);
+    try std.testing.expect(app.contains("id-6"));
+    try std.testing.expect(!app.contains("id-0"));
 }
