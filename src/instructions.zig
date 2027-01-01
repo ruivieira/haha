@@ -26,6 +26,16 @@ pub fn buildSystemPrompt(
     instructions_text: []const u8,
     model_spec: []const u8,
 ) ![]u8 {
+    return buildSystemPromptWithHints(allocator, vars, instructions_text, model_spec, &.{});
+}
+
+pub fn buildSystemPromptWithHints(
+    allocator: std.mem.Allocator,
+    vars: template.Vars,
+    instructions_text: []const u8,
+    model_spec: []const u8,
+    prompt_hints: []const []const u8,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, BASE_SYSTEM_PROMPT);
@@ -35,6 +45,10 @@ pub fn buildSystemPrompt(
     try out.appendSlice(allocator, "\n- Model: ");
     try out.appendSlice(allocator, model_spec);
     try out.appendSlice(allocator, instructions_text);
+    for (prompt_hints) |hint| {
+        try out.appendSlice(allocator, "\n\n");
+        try out.appendSlice(allocator, hint);
+    }
     return out.toOwnedSlice(allocator);
 }
 
@@ -218,11 +232,23 @@ pub fn systemPromptFor(
     global_dir: ?[]const u8,
     model_spec: []const u8,
 ) ![]u8 {
+    return systemPromptForWithHints(allocator, fs, clock, cwd, global_dir, model_spec, &.{});
+}
+
+pub fn systemPromptForWithHints(
+    allocator: std.mem.Allocator,
+    fs: test_support.Fs,
+    clock: test_support.Clock,
+    cwd: []const u8,
+    global_dir: ?[]const u8,
+    model_spec: []const u8,
+    prompt_hints: []const []const u8,
+) ![]u8 {
     var vars = try template.hostVars(allocator, cwd, clock);
     defer vars.deinit();
     const instructions_text = try load(allocator, fs, cwd, global_dir);
     defer allocator.free(instructions_text);
-    return buildSystemPrompt(allocator, vars, instructions_text, model_spec);
+    return buildSystemPromptWithHints(allocator, vars, instructions_text, model_spec, prompt_hints);
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
@@ -459,4 +485,31 @@ test "instructions are not template rendered" {
     try std.testing.expect(contains(prompt, "- Model: provider/real-model"));
     try std.testing.expect(!contains(prompt, "Working directory: {cwd}"));
     try std.testing.expect(!contains(prompt, "Model: {model}"));
+}
+
+test "instructions append prompt hints in order after instructions" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var memfs = test_support.MemFs.init(arena);
+    defer memfs.deinit();
+    var fake = test_support.FakeClock.init(0);
+
+    try memfs.makeDirAll("/hints/project");
+    try memfs.writeText("/hints/project/AGENTS.md", "PROJECT_RULES");
+    const hints = [_][]const u8{ "HINT_ONE", "HINT_TWO" };
+    const prompt = try systemPromptForWithHints(
+        arena,
+        memfs.fs(),
+        fake.clock(),
+        "/hints/project",
+        null,
+        "provider/model",
+        &hints,
+    );
+    const rules_pos = std.mem.indexOf(u8, prompt, "PROJECT_RULES") orelse return error.TestUnexpectedResult;
+    const hint_one_pos = std.mem.indexOf(u8, prompt, "HINT_ONE") orelse return error.TestUnexpectedResult;
+    const hint_two_pos = std.mem.indexOf(u8, prompt, "HINT_TWO") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(rules_pos < hint_one_pos and hint_one_pos < hint_two_pos);
+    try std.testing.expect(std.mem.endsWith(u8, prompt, "\n\nHINT_ONE\n\nHINT_TWO"));
 }

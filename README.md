@@ -21,7 +21,7 @@ Extract the archive and put `haha` on your `PATH`.
 
 ### Build from source
 
-Requires Zig 0.17.1 (`minimum_zig_version` is pinned in `build.zig.zon` and in CI); `make` is optional. There are no external package dependencies, C sources, or required C compiler; HTTP/TLS and OS access come from the Zig standard library. The pinned toolchain can be installed from the official Zig tarball (or `brew install zig@0.17` where available). The equivalent build, test, and format commands use the pinned `zig` binary.
+Requires Zig 0.17.1 (`minimum_zig_version` is pinned in `build.zig.zon` and in CI); `make` is optional. There are no external package dependencies or external C compiler: HTTP/TLS and OS access come from the Zig standard library, and the embedded Janet 1.43.1 C sources are vendored under `src/tool_engine/janet/` and compiled by Zig's bundled clang. Janet is distributed under the MIT license (`src/tool_engine/janet/LICENSE`). The pinned toolchain can be installed from the official Zig tarball (or `brew install zig@0.17` where available). The equivalent build, test, and format commands use the pinned `zig` binary.
 
 ```sh
 make build      # release build (ReleaseSafe) at ./haha
@@ -52,9 +52,9 @@ haha --help | -h
 
 ### Agent tool loop
 
-The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and a single OpenAI-compatible function tool named `bash` whose only argument is `command` (a required string). The model can call `bash`, see the result, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash` tool (whose only argument is `command`, a required string) plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
 
-Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
+`bash` is implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`). Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
 
 ### Context management
 
@@ -69,6 +69,84 @@ With piped or redirected stdin, chat uses the line-oriented reader (one message 
 ### Errors and exit codes
 
 Provider errors are shown in the transcript in the TUI or printed to stderr in line mode; the failed turn is removed from history and the loop continues. Exit codes: `0` on success, `1` for configuration, I/O, or chat startup errors, `2` for invalid command-line usage.
+
+## Janet tools
+
+Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (currently `bash`), followed by user tools from the global configuration directory:
+
+- `<config-dir>/tools/*.janet`, where `<config-dir>` follows the XDG config rules below (`$XDG_CONFIG_HOME/haha` or `~/.config/haha`).
+- Only top-level regular `*.janet` files are read, sorted lexicographically. A missing `tools` directory is fine; files larger than 1 MiB are rejected.
+- There is no project-local auto-loading: user tools are never discovered from the current working directory or repository.
+- Each file is evaluated with its path as the source name. On a syntax, runtime, or registration error haha prints a warning to stderr naming the file, rolls back tools and prompt hints registered by that file, and continues with the remaining tools.
+- Duplicate tool names are rejected. A conflicting user tool warns and is skipped; its file is rolled back. Embedded load failures are fatal at startup.
+
+User tools execute in-process with the full privileges of the user running `haha`. Only install tool files you trust.
+
+### Defining a tool
+
+```janet
+(haha/register-tool
+  {:name "echo"
+   :description "Echo a message"
+   :schema {:type "object"
+            :properties {:message {:type "string" :description "Text to echo"}}
+            :required ["message"]}
+   :header (fn [input] (get input :message))
+   :handler (fn [input] (string "echo: " (get input :message)))})
+```
+
+`haha/register-tool` takes one spec table:
+
+| Field | Meaning |
+| --- | --- |
+| `:name` | Required; non-empty tool name using letters, digits, `_` or `-`. |
+| `:description` | Required non-empty description sent to the model. |
+| `:schema` | Required JSON-Schema table describing the tool arguments. The root must be an object with `:type "object"`. A nigiri-style `:properties` array of `{:name ... :type ... :description ... :required true}` entries is also accepted and normalized into a JSON-Schema object. |
+| `:handler` | Required function `(fn [input] ...)`, called synchronously with the parsed arguments. |
+| `:header` | Optional function `(fn [input] summary-string)` that produces the call header summary used in line mode and the TUI. Returning `nil` falls back to the raw argument summary. |
+| `:kind` | Optional tool kind string; defaults to `"function"`. |
+| `:timeout` | Optional positive timeout in seconds, exposed to handlers through `haha/context`. |
+| `:examples` | Optional metadata stored with the tool. |
+
+Argument JSON is converted to Janet values: objects become structs with keyword keys (`(get input :command)`), arrays become tuples, strings, booleans and numbers map naturally, `null` maps to the keyword `:null` (so object members with null values survive round-trips and remain distinguishable from omitted fields), and integers outside the exact double range become `int/s64` or `int/u64` values. `nil` values in Janet structs/tables are omitted on JSON conversion. A handler returns either:
+
+- a string, used as both the LLM text and the displayed output, with no annotation;
+- a struct/table with any of `:llm-output` / `:llm_output` / `:text` (LLM-visible text), `:output` (raw output shown in the tool block body), `:annotation` (tool block footer, such as `Exit code: 0`), and `:is-error` / `:is_error`. When no explicit LLM text is given, `:output` is used as the text and `:annotation` is appended on a new line when present.
+- A Janet runtime error or panic becomes an error tool result containing the error message, so the agent loop continues.
+
+The current synchronous tool context is available through `haha/context`, which returns `{:name :cwd :timeout}`.
+
+### Prompt hints
+
+Tools can register additional system prompt text:
+
+```janet
+(haha/register-prompt-hint "Prefer ripgrep for searching.")
+(haha/register-prompt-hint {:slot "system" :content "Always explain failing commands."})
+```
+
+Hints are appended to the session system prompt in registration order. Supported slots are `tool_usage` (the default for a bare string) and `system`; other slots are ignored. Each hint is capped at 4 KiB and all registered hints at 16 KiB.
+
+### Host API
+
+Host functions are exposed as `haha/...` globals:
+
+- `haha/run` / `haha/exec`: `(haha/run command)` or `(haha/run command {:cwd path :timeout seconds})` runs `command` with `/bin/sh -c` (default timeout 120 seconds) and returns a struct with `:status` (exit code or `nil`), `:stdout`, `:stderr`, `:output` (stdout followed by stderr), `:timed-out`, and signal info (`:signal`, `:stopped`). A spawn failure raises an error.
+- `haha/truncate-output`: `(haha/truncate-output text limit)` trims long output around an omission marker using UTF-8-safe boundaries (the default limit is 16 KiB).
+- `haha/fs`: `read-file`, `write-file`, `append-file`, `exists?`, `stat`, `list-dir`, `mkdir`, `remove`, and `rename` under `haha/fs/...`, throwing descriptive errors on failure.
+- `haha/env`: `haha/env/cwd` and `haha/env/get`.
+- `haha/json`: `haha/json/encode` and `haha/json/decode`, using the same value conversion as tool arguments and results; encoding emits deterministic canonical key ordering.
+- `haha/register-tool`, `haha/register-prompt-hint`, and `haha/context`.
+
+For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`, and `os/execute`, `os/shell`, and `os/spawn` are disabled in favor of `haha/run` (which provides timeout and working-directory control).
+
+### Limitations
+
+- Tool handlers run synchronously in the agent loop; async/background execution and streaming tool progress are not supported. Leaving the chat UI interrupts a running Janet handler; `haha/run` enforces command timeouts.
+- Only the global config tools directory is loaded; project-local tools are not discovered.
+- Permission declarations/approval prompts and per-tool trust are not implemented.
+- Rich interactive tool buffers, click hooks, and persisted-session restore callbacks are not implemented; tool blocks remain text-based with a header hook and result annotation.
+
 
 ## TUI
 

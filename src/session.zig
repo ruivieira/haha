@@ -114,6 +114,7 @@ pub const Session = struct {
     pub fn submit(
         self: *Session,
         io: std.Io,
+        registry: *tool.Registry,
         cfg: config.ResolvedConfig,
         system_prompt: []const u8,
         text: []const u8,
@@ -124,6 +125,7 @@ pub const Session = struct {
         const result = agent.runTurn(
             self.allocator,
             io,
+            registry,
             cfg,
             system_prompt,
             self.history.items,
@@ -170,6 +172,7 @@ pub const Session = struct {
 
     pub fn compact(
         self: *Session,
+        registry: *tool.Registry,
         cfg: config.ResolvedConfig,
         system_prompt: []const u8,
         output: test_support.Output,
@@ -181,6 +184,7 @@ pub const Session = struct {
         var ctx = CompactCtx{ .allocator = self.allocator, .output = output };
         const result = agent.compact(
             self.allocator,
+            registry,
             cfg,
             system_prompt,
             self.history.items,
@@ -358,8 +362,8 @@ fn testConfig() config.ResolvedConfig {
     };
 }
 
-fn testToolsBytes(allocator: std.mem.Allocator) !u64 {
-    const tools = tool.definitions(allocator);
+fn testToolsBytes(allocator: std.mem.Allocator, registry: *tool.Registry) !u64 {
+    const tools = registry.definitions(allocator);
     var total: u64 = 0;
     for (tools) |def| {
         const encoded = try provider.encodeToolDef(allocator, def);
@@ -419,6 +423,8 @@ test "session submit writes line output and finishes turn with usage" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(4);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -435,7 +441,7 @@ test "session submit writes line output and finishes turn with usage" {
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.submit(std.testing.io, testConfig(), system_prompt, "hello", out);
+    try s.submit(std.testing.io, registry, testConfig(), system_prompt, "hello", out);
     const sent = http_client.stubRequests();
     const body_request = requestBody(sent[0]);
     try expectContains(body_request, system_prompt);
@@ -459,6 +465,8 @@ test "session submit reports provider errors and rolls back the user message" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(0);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -467,7 +475,7 @@ test "session submit reports provider errors and rolls back the user message" {
     http_client.stubOnPost("/v1/chat/completions", 500, "boom");
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.submit(std.testing.io, testConfig(), system_prompt, "bad", out);
+    try s.submit(std.testing.io, registry, testConfig(), system_prompt, "bad", out);
     try std.testing.expectEqual(@as(usize, 0), s.history.items.len);
     try std.testing.expect(context.Gauge.empty(s.gauge));
     try std.testing.expectEqualStrings("", capture.stdoutText());
@@ -479,6 +487,8 @@ test "session submit failure preserves existing history and gauge" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(0);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -490,7 +500,7 @@ test "session submit failure preserves existing history and gauge" {
     try s.history.append(arena, .{ .role = "user", .content = "prior question" });
     try s.history.append(arena, .{ .role = "assistant", .content = "prior answer" });
     s.gauge = .{ .measured = 123, .appended = 45 };
-    try s.submit(std.testing.io, testConfig(), system_prompt, "bad", out);
+    try s.submit(std.testing.io, registry, testConfig(), system_prompt, "bad", out);
     try std.testing.expectEqual(@as(usize, 2), s.history.items.len);
     try std.testing.expectEqualStrings("prior question", s.history.items[0].content);
     try std.testing.expectEqualStrings("prior answer", s.history.items[1].content);
@@ -503,6 +513,8 @@ test "session submit auto-compacts, reports notices, and persists gauge" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -524,7 +536,7 @@ test "session submit auto-compacts, reports notices, and persists gauge" {
     try s.history.append(arena, .{ .role = "user", .content = "old question" });
     try s.history.append(arena, .{ .role = "assistant", .content = "old answer" });
     s.gauge = .{ .measured = 5000, .appended = 0 };
-    try s.submit(std.testing.io, cfg, system_prompt, "current question", out);
+    try s.submit(std.testing.io, registry, cfg, system_prompt, "current question", out);
     const current_user = [_]provider.Message{.{ .role = "user", .content = "current question" }};
     const before_tokens = 5000 + context.estimateMessageTokens(&current_user);
     const rebuilt = [_]provider.Message{
@@ -532,7 +544,7 @@ test "session submit auto-compacts, reports notices, and persists gauge" {
         .{ .role = "assistant", .content = "Summary" },
         .{ .role = "user", .content = "current question" },
     };
-    const after_tokens = context.estimatePromptTokens(&rebuilt, system_prompt, try testToolsBytes(arena));
+    const after_tokens = context.estimatePromptTokens(&rebuilt, system_prompt, try testToolsBytes(arena, registry));
     const err = capture.stderrText();
     var expected_notice_before: [128]u8 = undefined;
     const notice_before = try std.fmt.bufPrint(&expected_notice_before, "compacting context: {d} / 8192 tokens", .{before_tokens});
@@ -571,6 +583,8 @@ test "session submit prints tool progress and stops cleanly at the step limit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -587,7 +601,7 @@ test "session submit prints tool progress and stops cleanly at the step limit" {
     cfg.max_steps = 2;
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.submit(std.testing.io, cfg, system_prompt, "run it", out);
+    try s.submit(std.testing.io, registry, cfg, system_prompt, "run it", out);
     try std.testing.expectEqualStrings("\n", capture.stdoutText());
     const err = capture.stderrText();
     try expectContains(err, "$ printf out");
@@ -603,6 +617,8 @@ test "session submit ignores reasoning in line mode" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -619,7 +635,7 @@ test "session submit ignores reasoning in line mode" {
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
     var s = Session.init(arena);
-    try s.submit(std.testing.io, testConfig(), system_prompt, "hello", out);
+    try s.submit(std.testing.io, registry, testConfig(), system_prompt, "hello", out);
     try std.testing.expectEqualStrings("Hi\n", capture.stdoutText());
     try std.testing.expectEqualStrings("", capture.stderrText());
     try expectNotContains(capture.stdoutText(), "secret");
@@ -629,6 +645,8 @@ test "session manual compact summarizes history and replaces state" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -649,12 +667,12 @@ test "session manual compact summarizes history and replaces state" {
     try s.history.append(arena, .{ .role = "assistant", .content = "did work" });
     s.usage = .{ .input = 5, .output = 3, .cache_read = 1 };
     s.gauge = .{ .measured = 900, .appended = 10 };
-    try s.compact(testConfig(), system_prompt, out);
+    try s.compact(registry, testConfig(), system_prompt, out);
     const rebuilt = [_]provider.Message{
         .{ .role = "user", .content = context.SUMMARY_QUESTION },
         .{ .role = "assistant", .content = "Summary" },
     };
-    const after_tokens = context.estimatePromptTokens(&rebuilt, system_prompt, try testToolsBytes(arena));
+    const after_tokens = context.estimatePromptTokens(&rebuilt, system_prompt, try testToolsBytes(arena, registry));
     const err = capture.stderrText();
     try expectContains(err, "compacting context: 910 / 131072 tokens");
     var buf: [128]u8 = undefined;
@@ -682,6 +700,8 @@ test "session manual compact failure preserves state" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(0);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -694,7 +714,7 @@ test "session manual compact failure preserves state" {
     try s.history.append(arena, .{ .role = "assistant", .content = "did work" });
     s.usage = .{ .input = 5, .output = 3, .cache_read = 1 };
     s.gauge = .{ .measured = 900, .appended = 10 };
-    try s.compact(testConfig(), system_prompt, out);
+    try s.compact(registry, testConfig(), system_prompt, out);
     const err = capture.stderrText();
     try expectContains(err, "compacting context: 910 / 131072 tokens");
     try expectContains(err, "error: provider returned HTTP 500: boom");
@@ -710,6 +730,8 @@ test "session manual compact with empty history does nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(0);
     var capture = test_support.Capture.init(arena);
     defer capture.deinit();
@@ -719,10 +741,16 @@ test "session manual compact with empty history does nothing" {
     var s = Session.init(arena);
     s.usage = .{ .input = 5, .output = 3, .cache_read = 1 };
     s.gauge = .{ .measured = 7, .appended = 3 };
-    try s.compact(testConfig(), system_prompt, out);
+    try s.compact(registry, testConfig(), system_prompt, out);
     try std.testing.expectEqualStrings("nothing to compact\n", capture.stderrText());
     try std.testing.expect(s.history.items.len == 0);
     try std.testing.expect(s.usage.input == 5 and s.usage.output == 3 and s.usage.cache_read == 1);
     try std.testing.expect(s.gauge.measured == 7 and s.gauge.appended == 3);
     try std.testing.expectEqual(@as(usize, 0), http_client.stubRequestCount());
+}
+
+fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
 }

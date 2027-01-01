@@ -1,13 +1,21 @@
-//! Tool definitions and bash execution. Ported from the Blood `haha.tool`
-//! module.
+//! Tool registry backed by an embedded Janet tool engine. Embedded tools and
+//! user tools from the global config directory contribute tool definitions,
+//! prompt hints, and host-backed handlers.
 
 const std = @import("std");
+const janet = @import("janet.zig");
 const provider = @import("provider.zig");
+const test_support = @import("test_support.zig");
 const text_mod = @import("text.zig");
+
+const shim = janet.shim;
 
 pub const BASH_TOOL_NAME: []const u8 = "bash";
 pub const BASH_TIMEOUT_NS: u64 = 120_000_000_000;
 pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16_384;
+pub const MAX_USER_TOOL_BYTES: usize = 1024 * 1024;
+pub const MAX_PROMPT_HINT_BYTES: usize = 4096;
+pub const MAX_PROMPT_HINTS_TOTAL_BYTES: usize = 16 * 1024;
 
 pub const ToolOutcome = struct {
     text: []const u8,
@@ -21,44 +29,1340 @@ pub const ToolCallInfo = struct {
     summary: []const u8,
 };
 
-const bash_defs = [_]provider.ToolDef{.{
-    .kind = "function",
-    .function = .{
-        .name = BASH_TOOL_NAME,
-        .description = "Run a shell command with /bin/sh -c in the current working directory.",
-        .parameters = .{
-            .kind = "object",
-            .properties = .{
-                .command = .{
-                    .kind = "string",
-                    .description = "The shell command to execute.",
-                },
-            },
-            .required = &.{"command"},
-        },
-    },
+pub const Options = struct {
+    config_dir: ?[]const u8 = null,
+    env: ?test_support.Env = null,
+    cwd: ?[]const u8 = null,
+    output: ?test_support.Output = null,
+};
+
+const EmbeddedTool = struct {
+    name: []const u8,
+    source_name: []const u8,
+    source: []const u8,
+};
+
+const embedded_tools = [_]EmbeddedTool{.{
+    .name = BASH_TOOL_NAME,
+    .source_name = "<embedded>/bash.janet",
+    .source = @embedFile("tool_engine/tools/bash.janet"),
 }};
 
-pub fn definitions(_: std.mem.Allocator) []provider.ToolDef {
-    return @constCast(&bash_defs);
+const RegisteredTool = struct {
+    name: []const u8,
+    kind: []const u8,
+    description: []const u8,
+    schema_json: []const u8,
+    handler: janet.Value,
+    header: ?janet.Value,
+    timeout_seconds: ?f64,
+    examples_json: ?[]const u8,
+    source: []const u8,
+    builtin: bool,
+};
+
+const ActiveContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tool_name: []const u8,
+    cwd: []const u8,
+    timeout_seconds: ?f64,
+};
+
+const HostIndex = struct {
+    const register_tool: i32 = 0;
+    const register_prompt_hint: i32 = 1;
+    const context: i32 = 2;
+    const run: i32 = 3;
+    const exec: i32 = 4;
+    const truncate_output: i32 = 5;
+    const fs_read_file: i32 = 6;
+    const fs_write_file: i32 = 7;
+    const fs_append_file: i32 = 8;
+    const fs_exists: i32 = 9;
+    const fs_stat: i32 = 10;
+    const fs_list_dir: i32 = 11;
+    const fs_mkdir: i32 = 12;
+    const fs_remove: i32 = 13;
+    const fs_rename: i32 = 14;
+    const env_cwd: i32 = 15;
+    const env_get: i32 = 16;
+    const json_encode: i32 = 17;
+    const json_decode: i32 = 18;
+};
+
+const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
+    .{ .name = "haha/register-tool", .index = HostIndex.register_tool },
+    .{ .name = "haha/register-prompt-hint", .index = HostIndex.register_prompt_hint },
+    .{ .name = "haha/context", .index = HostIndex.context },
+    .{ .name = "haha/run", .index = HostIndex.run },
+    .{ .name = "haha/exec", .index = HostIndex.exec },
+    .{ .name = "haha/truncate-output", .index = HostIndex.truncate_output },
+    .{ .name = "haha/fs/read-file", .index = HostIndex.fs_read_file },
+    .{ .name = "haha/fs/write-file", .index = HostIndex.fs_write_file },
+    .{ .name = "haha/fs/append-file", .index = HostIndex.fs_append_file },
+    .{ .name = "haha/fs/exists?", .index = HostIndex.fs_exists },
+    .{ .name = "haha/fs/stat", .index = HostIndex.fs_stat },
+    .{ .name = "haha/fs/list-dir", .index = HostIndex.fs_list_dir },
+    .{ .name = "haha/fs/mkdir", .index = HostIndex.fs_mkdir },
+    .{ .name = "haha/fs/remove", .index = HostIndex.fs_remove },
+    .{ .name = "haha/fs/rename", .index = HostIndex.fs_rename },
+    .{ .name = "haha/env/cwd", .index = HostIndex.env_cwd },
+    .{ .name = "haha/env/get", .index = HostIndex.env_get },
+    .{ .name = "haha/json/encode", .index = HostIndex.json_encode },
+    .{ .name = "haha/json/decode", .index = HostIndex.json_decode },
+};
+
+pub const Registry = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    runtime: janet.Runtime,
+    tools: std.ArrayList(RegisteredTool) = .empty,
+    tool_defs: std.ArrayList(provider.ToolDef) = .empty,
+    hints: std.ArrayList([]const u8) = .empty,
+    hint_bytes: usize = 0,
+    config_dir: ?[]const u8 = null,
+    cwd: []const u8,
+    env: ?test_support.Env = null,
+    output: ?test_support.Output = null,
+    active: ?*ActiveContext = null,
+    loading_builtin: bool = false,
+    current_source: []const u8 = "",
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Registry {
+        const runtime = try janet.Runtime.init(allocator);
+        var registry = Registry{
+            .allocator = allocator,
+            .io = io,
+            .runtime = runtime,
+            .cwd = undefined,
+        };
+        errdefer registry.deinit();
+
+        const cwd_text: []const u8 = if (options.cwd) |c|
+            try allocator.dupe(u8, c)
+        else blk: {
+            const p = std.process.currentPathAlloc(io, allocator) catch null;
+            break :blk if (p) |path| path else try allocator.dupe(u8, ".");
+        };
+        registry.cwd = cwd_text;
+        registry.config_dir = if (options.config_dir) |d| try allocator.dupe(u8, d) else null;
+        registry.env = options.env;
+        registry.output = options.output;
+        registry.installHostFunctions();
+        registry.loadEmbedded() catch return error.EmbeddedToolLoadFailed;
+        registry.loadUserTools();
+        return registry;
+    }
+
+    pub fn deinit(self: *Registry) void {
+        while (self.tools.pop()) |tool| {
+            if (tool.header) |header| self.runtime.unroot(header);
+            self.runtime.unroot(tool.handler);
+        }
+        self.tool_defs.clearRetainingCapacity();
+        self.tools.clearRetainingCapacity();
+        self.hints.clearRetainingCapacity();
+        self.runtime.deinit();
+    }
+
+    fn bindHost(self: *Registry) void {
+        shim.jshim_set_host_dispatch(hostDispatch, @ptrCast(self));
+    }
+
+    fn installHostFunctions(self: *Registry) void {
+        for (host_functions) |entry| {
+            shim.jshim_env_set_host(self.runtime.env, entry.name.ptr, entry.index);
+        }
+    }
+
+    fn allocatorFor(self: *Registry) std.mem.Allocator {
+        return if (self.active) |a| a.allocator else self.allocator;
+    }
+
+    fn ioFor(self: *Registry) std.Io {
+        return if (self.active) |a| a.io else self.io;
+    }
+
+    fn warn(self: *Registry, comptime fmt: []const u8, args: anytype) void {
+        var buf: [2048]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, fmt, args) catch blk: {
+            const fallback = "warning: tool warning\n";
+            const n = @min(fallback.len, buf.len);
+            @memcpy(buf[0..n], fallback[0..n]);
+            break :blk buf[0..n];
+        };
+        if (self.output) |out| {
+            out.writeErr(text) catch {};
+        } else {
+            std.Io.File.stderr().writeStreamingAll(self.io, text) catch {};
+        }
+    }
+
+    fn loadEmbedded(self: *Registry) !void {
+        self.bindHost();
+        self.loading_builtin = true;
+        defer self.loading_builtin = false;
+        for (embedded_tools) |entry| {
+            self.current_source = entry.source_name;
+            switch (self.runtime.eval(entry.source, entry.source_name)) {
+                .ok => {},
+                .err => |message| {
+                    self.warn("error: failed to load embedded tool '{s}': {s}\n", .{ entry.name, message });
+                    self.current_source = "";
+                    return error.EmbeddedToolLoadFailed;
+                },
+            }
+        }
+        self.current_source = "";
+    }
+
+    fn loadUserTools(self: *Registry) void {
+        const config_dir = self.config_dir orelse return;
+        const tools_dir = std.fs.path.join(self.allocator, &.{ config_dir, "tools" }) catch {
+            self.warn("warning: failed to resolve user tools directory\n", .{});
+            return;
+        };
+        var dir = std.Io.Dir.cwd().openDir(self.io, tools_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return,
+            else => {
+                self.warn("warning: failed to open user tools directory '{s}': {s}\n", .{ tools_dir, @errorName(err) });
+                return;
+            },
+        };
+        defer dir.close(self.io);
+
+        var names: std.ArrayList([]const u8) = .empty;
+        var iterator = dir.iterate();
+        while (iterator.next(self.io) catch |err| {
+            self.warn("warning: failed to read user tools directory '{s}': {s}\n", .{ tools_dir, @errorName(err) });
+            return;
+        }) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".janet")) continue;
+            const name_copy = self.allocator.dupe(u8, entry.name) catch continue;
+            names.append(self.allocator, name_copy) catch continue;
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        for (names.items) |name| {
+            const path = std.fs.path.join(self.allocator, &.{ tools_dir, name }) catch continue;
+            const bytes = std.Io.Dir.cwd().readFileAlloc(
+                self.io,
+                path,
+                self.allocator,
+                .limited(MAX_USER_TOOL_BYTES),
+            ) catch |err| {
+                if (err == error.StreamTooLong) {
+                    self.warn("warning: failed to load tool file '{s}': file exceeds {d} bytes\n", .{ path, MAX_USER_TOOL_BYTES });
+                } else {
+                    self.warn("warning: failed to load tool file '{s}': {s}\n", .{ path, @errorName(err) });
+                }
+                continue;
+            };
+            const tool_count = self.tools.items.len;
+            const hint_count = self.hints.items.len;
+            const previous_source = self.current_source;
+            self.current_source = path;
+            self.loading_builtin = false;
+            self.bindHost();
+            const result = self.runtime.eval(bytes, path);
+            self.current_source = previous_source;
+            switch (result) {
+                .ok => {},
+                .err => |message| {
+                    self.warn("warning: failed to load tool file '{s}': {s}\n", .{ path, message });
+                    self.rollbackRegistrations(tool_count, hint_count);
+                },
+            }
+        }
+    }
+
+    fn rollbackRegistrations(self: *Registry, tool_count: usize, hint_count: usize) void {
+        while (self.tools.items.len > tool_count) {
+            const tool = self.tools.pop().?;
+            if (tool.header) |header| self.runtime.unroot(header);
+            self.runtime.unroot(tool.handler);
+            _ = self.tool_defs.pop();
+        }
+        while (self.hints.items.len > hint_count) {
+            _ = self.hints.pop();
+        }
+        // Recompute the hint byte count conservatively from the remaining hints.
+        var total: usize = 0;
+        for (self.hints.items) |hint| total += hint.len;
+        self.hint_bytes = total;
+    }
+
+    pub fn promptHints(self: *Registry) []const []const u8 {
+        return self.hints.items;
+    }
+
+    pub fn definitions(self: *Registry, _: std.mem.Allocator) []provider.ToolDef {
+        return self.tool_defs.items;
+    }
+
+    fn findTool(self: *Registry, name: []const u8) ?*RegisteredTool {
+        for (self.tools.items) |*tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
+        return null;
+    }
+
+    pub fn callInfo(self: *Registry, allocator: std.mem.Allocator, call: provider.ToolCall) !ToolCallInfo {
+        const name = call.function.name;
+        if (self.findTool(name)) |tool| {
+            if (tool.header) |header| {
+                if (self.headerSummary(allocator, tool, header, call.function.arguments)) |summary| {
+                    return .{
+                        .name = try allocator.dupe(u8, tool.name),
+                        .summary = summary,
+                    };
+                }
+            }
+        }
+        return .{
+            .name = try allocator.dupe(u8, name),
+            .summary = try allocator.dupe(u8, call.function.arguments),
+        };
+    }
+
+    fn headerSummary(
+        self: *Registry,
+        allocator: std.mem.Allocator,
+        tool: *RegisteredTool,
+        header: janet.Value,
+        arguments_json: []const u8,
+    ) ?[]u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch return null;
+        const input = janet.jsonToJanet(allocator, parsed.value) catch return null;
+        const previous_active = self.active;
+        var active = ActiveContext{
+            .allocator = allocator,
+            .io = self.io,
+            .tool_name = tool.name,
+            .cwd = self.cwd,
+            .timeout_seconds = tool.timeout_seconds,
+        };
+        self.active = &active;
+        defer self.active = previous_active;
+        self.bindHost();
+
+        const args = [_]janet.Value{input};
+        const result = self.runtime.call(header, &args);
+        switch (result) {
+            .err => return null,
+            .ok => |value| {
+                shim.jshim_gcroot(value);
+                defer shim.jshim_gcunroot(value);
+                const t = janet.typeOf(value);
+                if (t == janet.T_STRING or t == janet.T_KEYWORD or t == janet.T_SYMBOL or t == janet.T_BUFFER) {
+                    return allocator.dupe(u8, janet.bytes(value)) catch null;
+                }
+                return null;
+            },
+        }
+    }
+
+    pub fn execute(self: *Registry, allocator: std.mem.Allocator, io: std.Io, call: provider.ToolCall) !ToolOutcome {
+        const name = call.function.name;
+        const tool = self.findTool(name) orelse {
+            const message = try std.fmt.allocPrint(allocator, "unknown tool '{s}'", .{name});
+            return errorOutcome(allocator, message);
+        };
+
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, call.function.arguments, .{}) catch |err| {
+            const message = try std.fmt.allocPrint(
+                allocator,
+                "invalid arguments for {s}: {s}",
+                .{ tool.name, @errorName(err) },
+            );
+            return errorOutcome(allocator, message);
+        };
+        const input = try janet.jsonToJanet(allocator, parsed.value);
+
+        var active = ActiveContext{
+            .allocator = allocator,
+            .io = io,
+            .tool_name = tool.name,
+            .cwd = self.cwd,
+            .timeout_seconds = tool.timeout_seconds,
+        };
+        const previous_active = self.active;
+        self.active = &active;
+        defer self.active = previous_active;
+        self.bindHost();
+
+        const args = [_]janet.Value{input};
+        const result = self.runtime.call(tool.handler, &args);
+        switch (result) {
+            .err => |message| return errorOutcome(allocator, message),
+            .ok => |value| {
+                shim.jshim_gcroot(value);
+                defer shim.jshim_gcunroot(value);
+                return outcomeFromJanet(self, allocator, value);
+            },
+        }
+    }
+
+    fn handleHost(self: *Registry, index: i32, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        return switch (index) {
+            HostIndex.register_tool => self.hostRegisterTool(args, errbuf),
+            HostIndex.register_prompt_hint => self.hostRegisterPromptHint(args, errbuf),
+            HostIndex.context => self.hostContext(args, errbuf),
+            HostIndex.run, HostIndex.exec => self.hostRun(args, errbuf),
+            HostIndex.truncate_output => self.hostTruncateOutput(args, errbuf),
+            HostIndex.fs_read_file => self.hostFsReadFile(args, errbuf),
+            HostIndex.fs_write_file => self.hostFsWriteFile(args, errbuf),
+            HostIndex.fs_append_file => self.hostFsAppendFile(args, errbuf),
+            HostIndex.fs_exists => self.hostFsExists(args, errbuf),
+            HostIndex.fs_stat => self.hostFsStat(args, errbuf),
+            HostIndex.fs_list_dir => self.hostFsListDir(args, errbuf),
+            HostIndex.fs_mkdir => self.hostFsMkdir(args, errbuf),
+            HostIndex.fs_remove => self.hostFsRemove(args, errbuf),
+            HostIndex.fs_rename => self.hostFsRename(args, errbuf),
+            HostIndex.env_cwd => self.hostEnvCwd(args, errbuf),
+            HostIndex.env_get => self.hostEnvGet(args, errbuf),
+            HostIndex.json_encode => self.hostJsonEncode(args, errbuf),
+            HostIndex.json_decode => self.hostJsonDecode(args, errbuf),
+            else => blk: {
+                setErr(errbuf, "unknown host function index {d}", .{index});
+                break :blk null;
+            },
+        };
+    }
+
+    fn hostRegisterTool(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            setErr(errbuf, "haha/register-tool expects a spec table", .{});
+            return null;
+        }
+        const spec = args[0];
+        const spec_type = janet.typeOf(spec);
+        if (spec_type != janet.T_TABLE and spec_type != janet.T_STRUCT) {
+            setErr(errbuf, "haha/register-tool expects a spec table", .{});
+            return null;
+        }
+
+        const name_val = getField(spec, "name") orelse {
+            setErr(errbuf, "tool spec requires :name", .{});
+            return null;
+        };
+        if (janet.typeOf(name_val) != janet.T_STRING) {
+            setErr(errbuf, "tool :name must be a string", .{});
+            return null;
+        }
+        const name = janet.bytes(name_val);
+        if (!validToolName(name)) {
+            setErr(errbuf, "invalid tool name '{s}'", .{name});
+            return null;
+        }
+
+        const description_val = getField(spec, "description") orelse {
+            setErr(errbuf, "tool '{s}' requires :description", .{name});
+            return null;
+        };
+        if (janet.typeOf(description_val) != janet.T_STRING) {
+            setErr(errbuf, "tool '{s}' :description must be a string", .{name});
+            return null;
+        }
+        const description = janet.bytes(description_val);
+        if (std.mem.trim(u8, description, " \t\r\n").len == 0) {
+            setErr(errbuf, "tool '{s}' :description must not be empty", .{name});
+            return null;
+        }
+
+        const handler_val = getField(spec, "handler") orelse {
+            setErr(errbuf, "tool '{s}' requires :handler", .{name});
+            return null;
+        };
+        if (janet.typeOf(handler_val) != janet.T_FUNCTION) {
+            setErr(errbuf, "tool '{s}' :handler must be a function", .{name});
+            return null;
+        }
+
+        var header_val: ?janet.Value = null;
+        if (getField(spec, "header")) |hv| {
+            if (janet.typeOf(hv) != janet.T_FUNCTION) {
+                setErr(errbuf, "tool '{s}' :header must be a function", .{name});
+                return null;
+            }
+            header_val = hv;
+        }
+
+        var kind: []const u8 = "function";
+        if (getField(spec, "kind")) |kv| {
+            if (janet.typeOf(kv) != janet.T_STRING or janet.bytes(kv).len == 0) {
+                setErr(errbuf, "tool '{s}' :kind must be a non-empty string", .{name});
+                return null;
+            }
+            kind = janet.bytes(kv);
+        }
+
+        var timeout_seconds: ?f64 = null;
+        if (getField(spec, "timeout")) |tv| {
+            if (janet.typeOf(tv) != janet.T_NUMBER) {
+                setErr(errbuf, "tool '{s}' :timeout must be a number of seconds", .{name});
+                return null;
+            }
+            const secs = shim.jshim_number(tv);
+            if (!std.math.isFinite(secs) or secs <= 0) {
+                setErr(errbuf, "tool '{s}' :timeout must be positive", .{name});
+                return null;
+            }
+            timeout_seconds = secs;
+        }
+
+        if (self.findTool(name) != null) {
+            setErr(errbuf, "duplicate tool '{s}'", .{name});
+            return null;
+        }
+
+        // Schema from :schema, or a nigiri-style top-level :properties array.
+        var schema_value: std.json.Value = undefined;
+        if (getField(spec, "schema")) |schema_val| {
+            const st = janet.typeOf(schema_val);
+            if (st != janet.T_TABLE and st != janet.T_STRUCT) {
+                setErr(errbuf, "tool '{s}' :schema must be a table or struct", .{name});
+                return null;
+            }
+            const json_schema = janet.janetToJson(self.allocator, schema_val) catch {
+                setErr(errbuf, "tool '{s}' :schema could not be converted to JSON", .{name});
+                return null;
+            };
+            schema_value = normalizeSchema(self.allocator, json_schema, errbuf, name) orelse return null;
+        } else if (getField(spec, "properties")) |props_val| {
+            const props_type = janet.typeOf(props_val);
+            if (props_type != janet.T_ARRAY and props_type != janet.T_TUPLE and
+                props_type != janet.T_TABLE and props_type != janet.T_STRUCT)
+            {
+                setErr(errbuf, "tool '{s}' :properties must be a table, struct, or array", .{name});
+                return null;
+            }
+            var schema_obj: std.json.ObjectMap = .empty;
+            schema_obj.put(self.allocator, "type", .{ .string = "object" }) catch {
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+            const props_json = janet.janetToJson(self.allocator, props_val) catch {
+                setErr(errbuf, "tool '{s}' :properties could not be converted to JSON", .{name});
+                return null;
+            };
+            schema_obj.put(self.allocator, "properties", props_json) catch {
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+            if (getField(spec, "required")) |req_val| {
+                const req_json = janet.janetToJson(self.allocator, req_val) catch {
+                    setErr(errbuf, "tool '{s}' :required could not be converted to JSON", .{name});
+                    return null;
+                };
+                schema_obj.put(self.allocator, "required", req_json) catch {
+                    setErr(errbuf, "out of memory", .{});
+                    return null;
+                };
+            }
+            schema_value = normalizeSchema(self.allocator, .{ .object = schema_obj }, errbuf, name) orelse return null;
+        } else {
+            setErr(errbuf, "tool '{s}' requires :schema", .{name});
+            return null;
+        }
+
+        const schema_json = janet.encodeCanonicalJson(self.allocator, schema_value) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        if (!provider.isValidParametersJson(self.allocator, schema_json)) {
+            setErr(errbuf, "tool '{s}' schema is not a JSON object", .{name});
+            return null;
+        }
+
+        var examples_json: ?[]const u8 = null;
+        if (getField(spec, "examples")) |ex_val| {
+            examples_json = janet.janetToCanonicalJson(self.allocator, ex_val) catch null;
+        }
+
+        const name_copy = self.allocator.dupe(u8, name) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const kind_copy = self.allocator.dupe(u8, kind) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const description_copy = self.allocator.dupe(u8, description) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const source_copy = self.allocator.dupe(u8, self.current_source) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+
+        self.tools.ensureUnusedCapacity(self.allocator, 1) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        self.tool_defs.ensureUnusedCapacity(self.allocator, 1) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+
+        self.runtime.root(handler_val);
+        if (header_val) |hv| self.runtime.root(hv);
+        self.tools.appendAssumeCapacity(.{
+            .name = name_copy,
+            .kind = kind_copy,
+            .description = description_copy,
+            .schema_json = schema_json,
+            .handler = handler_val,
+            .header = header_val,
+            .timeout_seconds = timeout_seconds,
+            .examples_json = examples_json,
+            .source = source_copy,
+            .builtin = self.loading_builtin,
+        });
+        self.tool_defs.appendAssumeCapacity(.{
+            .kind = kind_copy,
+            .function = .{
+                .name = name_copy,
+                .description = description_copy,
+                .parameters_json = schema_json,
+            },
+        });
+        return shim.jshim_nil();
+    }
+
+    fn hostRegisterPromptHint(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            setErr(errbuf, "haha/register-prompt-hint expects a string or table", .{});
+            return null;
+        }
+        const arg = args[0];
+        var slot: []const u8 = "tool_usage";
+        var content: []const u8 = "";
+        const arg_type = janet.typeOf(arg);
+        if (arg_type == janet.T_STRING or arg_type == janet.T_SYMBOL or arg_type == janet.T_KEYWORD or arg_type == janet.T_BUFFER) {
+            content = janet.bytes(arg);
+        } else if (arg_type == janet.T_TABLE or arg_type == janet.T_STRUCT) {
+            if (getField(arg, "slot")) |slot_val| {
+                const st = janet.typeOf(slot_val);
+                if (st == janet.T_STRING or st == janet.T_SYMBOL or st == janet.T_KEYWORD) {
+                    slot = janet.bytes(slot_val);
+                } else {
+                    setErr(errbuf, "prompt hint :slot must be a string", .{});
+                    return null;
+                }
+            }
+            const content_val = getField(arg, "content") orelse {
+                setErr(errbuf, "prompt hint requires :content", .{});
+                return null;
+            };
+            const ct = janet.typeOf(content_val);
+            if (ct != janet.T_STRING and ct != janet.T_SYMBOL and ct != janet.T_KEYWORD and ct != janet.T_BUFFER) {
+                setErr(errbuf, "prompt hint :content must be a string", .{});
+                return null;
+            }
+            content = janet.bytes(content_val);
+        } else {
+            setErr(errbuf, "haha/register-prompt-hint expects a string or table", .{});
+            return null;
+        }
+
+        if (!std.mem.eql(u8, slot, "tool_usage") and !std.mem.eql(u8, slot, "system")) {
+            return shim.jshim_nil();
+        }
+        if (content.len == 0) return shim.jshim_nil();
+        if (content.len > MAX_PROMPT_HINT_BYTES) {
+            setErr(errbuf, "prompt hint exceeds {d} bytes", .{MAX_PROMPT_HINT_BYTES});
+            return null;
+        }
+        if (self.hint_bytes + content.len > MAX_PROMPT_HINTS_TOTAL_BYTES) {
+            setErr(errbuf, "prompt hints exceed {d} bytes", .{MAX_PROMPT_HINTS_TOTAL_BYTES});
+            return null;
+        }
+        const copy = self.allocator.dupe(u8, content) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        self.hints.ensureUnusedCapacity(self.allocator, 1) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        self.hints.appendAssumeCapacity(copy);
+        self.hint_bytes += copy.len;
+        return shim.jshim_nil();
+    }
+
+    fn hostContext(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        _ = args;
+        const active = self.active orelse {
+            setErr(errbuf, "no active tool context", .{});
+            return null;
+        };
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "name", .value = janet.string(active.tool_name) },
+            .{ .key = "cwd", .value = janet.string(active.cwd) },
+            .{ .key = "timeout", .value = if (active.timeout_seconds) |t| janet.number(t) else shim.jshim_nil() },
+        };
+        const table = shim.jshim_table_new(@intCast(fields.len));
+        for (fields) |field| {
+            shim.jshim_table_put(table, janet.keyword(field.key), field.value);
+        }
+        return table;
+    }
+
+    fn hostRun(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            setErr(errbuf, "haha/run expects a command string", .{});
+            return null;
+        }
+        if (janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/run: command must be a string", .{});
+            return null;
+        }
+        const command = janet.bytes(args[0]);
+        var cwd_path: ?[]const u8 = if (self.active) |active| active.cwd else self.cwd;
+        var timeout_ns: u64 = BASH_TIMEOUT_NS;
+        if (args.len >= 2 and janet.typeOf(args[1]) != janet.T_NIL) {
+            const opts = args[1];
+            const opts_type = janet.typeOf(opts);
+            if (opts_type != janet.T_TABLE and opts_type != janet.T_STRUCT) {
+                setErr(errbuf, "haha/run: options must be a table or struct", .{});
+                return null;
+            }
+            if (getField(opts, "cwd")) |cwd_val| {
+                if (janet.typeOf(cwd_val) != janet.T_STRING) {
+                    setErr(errbuf, "haha/run: :cwd must be a string", .{});
+                    return null;
+                }
+                cwd_path = janet.bytes(cwd_val);
+            }
+            if (getField(opts, "timeout")) |timeout_val| {
+                if (janet.typeOf(timeout_val) != janet.T_NUMBER) {
+                    setErr(errbuf, "haha/run: :timeout must be a number of seconds", .{});
+                    return null;
+                }
+                const secs = shim.jshim_number(timeout_val);
+                if (!std.math.isFinite(secs) or secs <= 0) {
+                    setErr(errbuf, "haha/run: :timeout must be positive", .{});
+                    return null;
+                }
+                const ns_float = secs * 1_000_000_000.0;
+                if (ns_float >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) {
+                    timeout_ns = std.math.maxInt(u64);
+                } else {
+                    timeout_ns = @intFromFloat(ns_float);
+                }
+            }
+        }
+
+        const allocator = self.allocatorFor();
+        const io = self.ioFor();
+        const argv = [_][]const u8{ "/bin/sh", "-c", command };
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(timeout_ns)),
+            .clock = .awake,
+        } };
+        const cwd_opt: std.process.Child.Cwd = if (cwd_path) |path|
+            .{ .path = path }
+        else
+            .inherit;
+
+        var timed_out = false;
+        var stdout_slice: []const u8 = "";
+        var stderr_slice: []const u8 = "";
+        var status_val: janet.Value = shim.jshim_nil();
+        var signal_val: janet.Value = shim.jshim_nil();
+        var stopped = false;
+
+        const run_result = std.process.run(allocator, io, .{
+            .argv = &argv,
+            .timeout = timeout,
+            .cwd = cwd_opt,
+        }) catch |err| switch (err) {
+            error.Timeout => blk: {
+                timed_out = true;
+                break :blk null;
+            },
+            else => {
+                setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+                return null;
+            },
+        };
+
+        if (run_result) |result| {
+            stdout_slice = result.stdout;
+            stderr_slice = result.stderr;
+            switch (result.term) {
+                .exited => |code| {
+                    status_val = janet.number(@floatFromInt(code));
+                },
+                .signal => |sig| {
+                    signal_val = janet.number(@floatFromInt(@backingInt(sig)));
+                },
+                .stopped => |sig| {
+                    signal_val = janet.number(@floatFromInt(@backingInt(sig)));
+                    stopped = true;
+                },
+                .unknown => {},
+            }
+        }
+
+        const combined = std.mem.concat(allocator, u8, &.{ stdout_slice, stderr_slice }) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "status", .value = status_val },
+            .{ .key = "signal", .value = signal_val },
+            .{ .key = "stopped", .value = janet.boolean(stopped) },
+            .{ .key = "timed-out", .value = janet.boolean(timed_out) },
+            .{ .key = "stdout", .value = janet.string(stdout_slice) },
+            .{ .key = "stderr", .value = janet.string(stderr_slice) },
+            .{ .key = "output", .value = janet.string(combined) },
+        };
+        return makeStructRaw(allocator, &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
+
+    fn hostTruncateOutput(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or args.len > 2) {
+            setErr(errbuf, "haha/truncate-output expects text and an optional limit", .{});
+            return null;
+        }
+        if (janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/truncate-output: text must be a string", .{});
+            return null;
+        }
+        var limit: u64 = MAX_TOOL_OUTPUT_BYTES;
+        if (args.len == 2) {
+            if (janet.typeOf(args[1]) != janet.T_NUMBER) {
+                setErr(errbuf, "haha/truncate-output: limit must be a number", .{});
+                return null;
+            }
+            const n = shim.jshim_number(args[1]);
+            if (!std.math.isFinite(n) or n < 0) {
+                setErr(errbuf, "haha/truncate-output: limit must be non-negative", .{});
+                return null;
+            }
+            const max_limit: f64 = @floatFromInt(std.math.maxInt(u64));
+            if (n >= max_limit) {
+                limit = std.math.maxInt(u64);
+            } else {
+                limit = @intFromFloat(n);
+            }
+        }
+        const text = janet.bytes(args[0]);
+        const allocator = self.allocatorFor();
+        const truncated = truncateOutput(allocator, text, limit) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return janet.string(truncated);
+    }
+
+    fn hostFsReadFile(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/read-file expects a path string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const allocator = self.allocatorFor();
+        const bytes = std.Io.Dir.cwd().readFileAlloc(
+            self.ioFor(),
+            path,
+            allocator,
+            .limited(16 * 1024 * 1024),
+        ) catch |err| {
+            setErr(errbuf, "failed to read '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        return janet.string(bytes);
+    }
+
+    fn hostFsWriteFile(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 2) {
+            setErr(errbuf, "haha/fs/write-file expects a path and data", .{});
+            return null;
+        }
+        if (janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/write-file: path must be a string", .{});
+            return null;
+        }
+        const data_type = janet.typeOf(args[1]);
+        if (data_type != janet.T_STRING and data_type != janet.T_BUFFER) {
+            setErr(errbuf, "haha/fs/write-file: data must be a string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const data = janet.bytes(args[1]);
+        std.Io.Dir.cwd().writeFile(self.ioFor(), .{ .sub_path = path, .data = data }) catch |err| {
+            setErr(errbuf, "failed to write '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        return shim.jshim_nil();
+    }
+
+    fn hostFsAppendFile(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 2) {
+            setErr(errbuf, "haha/fs/append-file expects a path and data", .{});
+            return null;
+        }
+        if (janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/append-file: path must be a string", .{});
+            return null;
+        }
+        const data_type = janet.typeOf(args[1]);
+        if (data_type != janet.T_STRING and data_type != janet.T_BUFFER) {
+            setErr(errbuf, "haha/fs/append-file: data must be a string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const data = janet.bytes(args[1]);
+        const io = self.ioFor();
+        var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
+            setErr(errbuf, "failed to append '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        defer file.close(io);
+        const len = file.length(io) catch |err| {
+            setErr(errbuf, "failed to append '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        file.writePositionalAll(io, data, len) catch |err| {
+            setErr(errbuf, "failed to append '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        return shim.jshim_nil();
+    }
+
+    fn hostFsExists(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/exists? expects a path string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const stat = std.Io.Dir.cwd().statFile(self.ioFor(), path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return janet.boolean(false),
+            else => {
+                setErr(errbuf, "failed to stat '{s}': {s}", .{ path, @errorName(err) });
+                return null;
+            },
+        };
+        _ = stat;
+        return janet.boolean(true);
+    }
+
+    fn hostFsStat(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/stat expects a path string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const stat = std.Io.Dir.cwd().statFile(self.ioFor(), path, .{}) catch |err| {
+            setErr(errbuf, "failed to stat '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        const allocator = self.allocatorFor();
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "size", .value = janet.number(@floatFromInt(stat.size)) },
+            .{ .key = "kind", .value = janet.string(@tagName(stat.kind)) },
+            .{ .key = "is-dir", .value = janet.boolean(stat.kind == .directory) },
+            .{ .key = "is-file", .value = janet.boolean(stat.kind == .file) },
+            .{ .key = "mtime", .value = janet.number(@as(f64, @floatFromInt(stat.mtime.nanoseconds)) / 1_000_000_000.0) },
+        };
+        return makeStructRaw(allocator, &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
+
+    fn hostFsListDir(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        var path: []const u8 = ".";
+        if (args.len >= 1 and janet.typeOf(args[0]) != janet.T_NIL) {
+            if (janet.typeOf(args[0]) != janet.T_STRING) {
+                setErr(errbuf, "haha/fs/list-dir: path must be a string", .{});
+                return null;
+            }
+            path = janet.bytes(args[0]);
+        }
+        const io = self.ioFor();
+        const allocator = self.allocatorFor();
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
+            setErr(errbuf, "failed to list '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        defer dir.close(io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var iterator = dir.iterate();
+        while (iterator.next(io) catch |err| {
+            setErr(errbuf, "failed to list '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        }) |entry| {
+            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            const copy = allocator.dupe(u8, entry.name) catch {
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+            names.append(allocator, copy) catch {
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const arr = shim.jshim_array_new(@intCast(names.items.len));
+        for (names.items) |name| {
+            _ = shim.jshim_array_push(arr, janet.string(name));
+        }
+        return arr;
+    }
+
+    fn hostFsMkdir(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/mkdir expects a path string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        std.Io.Dir.cwd().createDirPath(self.ioFor(), path) catch |err| {
+            setErr(errbuf, "failed to create directory '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        return shim.jshim_nil();
+    }
+
+    fn hostFsRemove(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/remove expects a path string", .{});
+            return null;
+        }
+        const path = janet.bytes(args[0]);
+        const io = self.ioFor();
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+            setErr(errbuf, "failed to remove '{s}': {s}", .{ path, @errorName(err) });
+            return null;
+        };
+        if (stat.kind == .directory) {
+            std.Io.Dir.cwd().deleteTree(io, path) catch |err| {
+                setErr(errbuf, "failed to remove '{s}': {s}", .{ path, @errorName(err) });
+                return null;
+            };
+        } else {
+            std.Io.Dir.cwd().deleteFile(io, path) catch |err| {
+                setErr(errbuf, "failed to remove '{s}': {s}", .{ path, @errorName(err) });
+                return null;
+            };
+        }
+        return shim.jshim_nil();
+    }
+
+    fn hostFsRename(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 2 or janet.typeOf(args[0]) != janet.T_STRING or janet.typeOf(args[1]) != janet.T_STRING) {
+            setErr(errbuf, "haha/fs/rename expects old and new paths", .{});
+            return null;
+        }
+        const old_path = janet.bytes(args[0]);
+        const new_path = janet.bytes(args[1]);
+        const io = self.ioFor();
+        const cwd = std.Io.Dir.cwd();
+        cwd.rename(old_path, cwd, new_path, io) catch |err| {
+            setErr(errbuf, "failed to rename '{s}' to '{s}': {s}", .{ old_path, new_path, @errorName(err) });
+            return null;
+        };
+        return shim.jshim_nil();
+    }
+
+    fn hostEnvCwd(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        _ = args;
+        _ = errbuf;
+        const cwd_text = if (self.active) |active| active.cwd else self.cwd;
+        return janet.string(cwd_text);
+    }
+
+    fn hostEnvGet(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/env/get expects a variable name", .{});
+            return null;
+        }
+        const name = janet.bytes(args[0]);
+        if (self.env) |env| {
+            if (env.get(name)) |value| return janet.string(value);
+        }
+        return shim.jshim_nil();
+    }
+
+    fn hostJsonEncode(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            setErr(errbuf, "haha/json/encode expects a value", .{});
+            return null;
+        }
+        const allocator = self.allocatorFor();
+        const json_value = janet.janetToJson(allocator, args[0]) catch {
+            setErr(errbuf, "failed to encode JSON", .{});
+            return null;
+        };
+        const encoded = janet.encodeCanonicalJson(allocator, json_value) catch {
+            setErr(errbuf, "failed to encode JSON", .{});
+            return null;
+        };
+        return janet.string(encoded);
+    }
+
+    fn hostJsonDecode(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/json/decode expects a JSON string", .{});
+            return null;
+        }
+        const text = janet.bytes(args[0]);
+        const allocator = self.allocatorFor();
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| {
+            setErr(errbuf, "invalid JSON: {s}", .{@errorName(err)});
+            return null;
+        };
+        return janet.jsonToJanet(allocator, parsed.value) catch {
+            setErr(errbuf, "failed to decode JSON", .{});
+            return null;
+        };
+    }
+};
+
+const Field = struct {
+    key: []const u8,
+    value: janet.Value,
+};
+
+fn makeStructRaw(allocator: std.mem.Allocator, fields: []const Field) !janet.Value {
+    if (fields.len == 0) {
+        return shim.jshim_struct_new(null, null, 0);
+    }
+    const keys = try allocator.alloc(janet.Value, fields.len);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(janet.Value, fields.len);
+    defer allocator.free(values);
+    for (fields, 0..) |field, i| {
+        keys[i] = janet.keyword(field.key);
+        values[i] = field.value;
+    }
+    return shim.jshim_struct_new(keys.ptr, values.ptr, @intCast(fields.len));
 }
 
-/// Parse the bash tool arguments, returning a non-empty trimmed command.
-fn parseCommand(allocator: std.mem.Allocator, raw: []const u8) ?[]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{}) catch return null;
-    const obj = switch (parsed) {
-        .object => |o| o,
+fn getField(value: janet.Value, name: []const u8) ?janet.Value {
+    const key = janet.keyword(name);
+    const t = janet.typeOf(value);
+    const result = switch (t) {
+        janet.T_TABLE => shim.jshim_table_get(value, key),
+        janet.T_STRUCT => shim.jshim_struct_get(value, key),
         else => return null,
     };
-    const val = obj.get("command") orelse return null;
-    const cmd = switch (val) {
-        .string => |s| s,
-        else => return null,
+    if (janet.typeOf(result) == janet.T_NIL) return null;
+    return result;
+}
+
+fn setErr(errbuf: []u8, comptime fmt: []const u8, args: anytype) void {
+    if (errbuf.len == 0) return;
+    const text = std.fmt.bufPrint(errbuf[0 .. errbuf.len - 1], fmt, args) catch {
+        const fallback = "error";
+        const n = @min(fallback.len, errbuf.len - 1);
+        @memcpy(errbuf[0..n], fallback[0..n]);
+        errbuf[n] = 0;
+        return;
     };
-    const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    // Blood returns the original (untrimmed) command string when non-blank.
-    return allocator.dupe(u8, cmd) catch null;
+    errbuf[text.len] = 0;
+}
+
+fn hostDispatch(
+    ctx: ?*anyopaque,
+    index: i32,
+    argc: i32,
+    argv: ?[*]const janet.Value,
+    out: *janet.Value,
+    errbuf: [*]u8,
+    errcap: usize,
+) callconv(.c) c_int {
+    const registry: *Registry = @ptrCast(@alignCast(ctx orelse return 1));
+    const args: []const janet.Value = if (argc > 0 and argv != null) argv.?[0..@intCast(argc)] else &.{};
+    const err_slice = errbuf[0..errcap];
+    if (errcap > 0) errbuf[0] = 0;
+    if (registry.handleHost(index, args, err_slice)) |value| {
+        out.* = value;
+        return 0;
+    }
+    return 1;
+}
+
+fn validToolName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn appendRequiredUnique(required: *std.json.Array, item: std.json.Value) !void {
+    if (item == .string) {
+        for (required.items) |existing| {
+            if (existing == .string and std.mem.eql(u8, existing.string, item.string)) return;
+        }
+    }
+    try required.append(item);
+}
+
+fn normalizeSchema(
+    allocator: std.mem.Allocator,
+    raw: std.json.Value,
+    errbuf: []u8,
+    tool_name: []const u8,
+) ?std.json.Value {
+    if (raw != .object) {
+        setErr(errbuf, "tool '{s}' schema must be a JSON object", .{tool_name});
+        return null;
+    }
+    var schema = raw.object;
+
+    const type_val = schema.get("type") orelse {
+        setErr(errbuf, "tool '{s}' schema requires a \"type\" field", .{tool_name});
+        return null;
+    };
+    if (type_val != .string or !std.mem.eql(u8, type_val.string, "object")) {
+        setErr(errbuf, "tool '{s}' schema type must be \"object\"", .{tool_name});
+        return null;
+    }
+
+    if (schema.get("properties")) |props_val| {
+        switch (props_val) {
+            .array => |arr| {
+                var props: std.json.ObjectMap = .empty;
+                var required = std.json.Array.init(allocator);
+                var has_required = schema.get("required") != null;
+                if (schema.get("required")) |existing_req| {
+                    if (existing_req == .array) {
+                        for (existing_req.array.items) |item| {
+                            if (item != .string) {
+                                setErr(errbuf, "tool '{s}' schema \"required\" entries must be strings", .{tool_name});
+                                return null;
+                            }
+                            appendRequiredUnique(&required, item) catch {
+                                setErr(errbuf, "out of memory", .{});
+                                return null;
+                            };
+                        }
+                    } else {
+                        setErr(errbuf, "tool '{s}' schema \"required\" must be an array", .{tool_name});
+                        return null;
+                    }
+                }
+                for (arr.items) |entry| {
+                    if (entry != .object) {
+                        setErr(errbuf, "tool '{s}' schema property entries must be objects", .{tool_name});
+                        return null;
+                    }
+                    const entry_obj = entry.object;
+                    const entry_name_val = entry_obj.get("name") orelse {
+                        setErr(errbuf, "tool '{s}' schema property entry requires \"name\"", .{tool_name});
+                        return null;
+                    };
+                    if (entry_name_val != .string or entry_name_val.string.len == 0) {
+                        setErr(errbuf, "tool '{s}' schema property \"name\" must be a non-empty string", .{tool_name});
+                        return null;
+                    }
+                    var prop: std.json.ObjectMap = .empty;
+                    var it = entry_obj.iterator();
+                    while (it.next()) |kv| {
+                        if (std.mem.eql(u8, kv.key_ptr.*, "name")) continue;
+                        if (std.mem.eql(u8, kv.key_ptr.*, "required")) {
+                            const entry_required = switch (kv.value_ptr.*) {
+                                .bool => |b| b,
+                                else => false,
+                            };
+                            if (entry_required) {
+                                has_required = true;
+                                const req_item: std.json.Value = .{ .string = entry_name_val.string };
+                                appendRequiredUnique(&required, req_item) catch {
+                                    setErr(errbuf, "out of memory", .{});
+                                    return null;
+                                };
+                            }
+                            continue;
+                        }
+                        prop.put(allocator, kv.key_ptr.*, kv.value_ptr.*) catch {
+                            setErr(errbuf, "out of memory", .{});
+                            return null;
+                        };
+                    }
+                    if (prop.get("type") == null) {
+                        prop.put(allocator, "type", .{ .string = "string" }) catch {
+                            setErr(errbuf, "out of memory", .{});
+                            return null;
+                        };
+                    }
+                    props.put(allocator, entry_name_val.string, .{ .object = prop }) catch {
+                        setErr(errbuf, "out of memory", .{});
+                        return null;
+                    };
+                }
+                var rebuilt: std.json.ObjectMap = .empty;
+                var sit = schema.iterator();
+                while (sit.next()) |kv| {
+                    if (std.mem.eql(u8, kv.key_ptr.*, "properties") or std.mem.eql(u8, kv.key_ptr.*, "required")) continue;
+                    rebuilt.put(allocator, kv.key_ptr.*, kv.value_ptr.*) catch {
+                        setErr(errbuf, "out of memory", .{});
+                        return null;
+                    };
+                }
+                rebuilt.put(allocator, "properties", .{ .object = props }) catch {
+                    setErr(errbuf, "out of memory", .{});
+                    return null;
+                };
+                if (has_required and required.items.len > 0) {
+                    rebuilt.put(allocator, "required", .{ .array = required }) catch {
+                        setErr(errbuf, "out of memory", .{});
+                        return null;
+                    };
+                }
+                schema = rebuilt;
+            },
+            .object => {},
+            else => {
+                setErr(errbuf, "tool '{s}' schema properties must be an object or array", .{tool_name});
+                return null;
+            },
+        }
+    }
+
+    if (schema.get("required")) |req| {
+        if (req != .array) {
+            setErr(errbuf, "tool '{s}' schema \"required\" must be an array", .{tool_name});
+            return null;
+        }
+        for (req.array.items) |item| {
+            if (item != .string) {
+                setErr(errbuf, "tool '{s}' schema \"required\" entries must be strings", .{tool_name});
+                return null;
+            }
+        }
+    }
+
+    return .{ .object = schema };
 }
 
 fn errorOutcome(allocator: std.mem.Allocator, message: []const u8) !ToolOutcome {
@@ -71,94 +1375,70 @@ fn errorOutcome(allocator: std.mem.Allocator, message: []const u8) !ToolOutcome 
     };
 }
 
-fn callSummary(allocator: std.mem.Allocator, call: provider.ToolCall) ![]const u8 {
-    if (std.mem.eql(u8, call.function.name, BASH_TOOL_NAME)) {
-        if (parseCommand(allocator, call.function.arguments)) |command| {
-            return std.fmt.allocPrint(allocator, "$ {s}", .{command});
-        }
+fn fieldBytes(value: janet.Value) ?[]const u8 {
+    const t = janet.typeOf(value);
+    if (t == janet.T_STRING or t == janet.T_KEYWORD or t == janet.T_SYMBOL or t == janet.T_BUFFER) {
+        return janet.bytes(value);
     }
-    return std.fmt.allocPrint(allocator, "{s} {s}", .{ call.function.name, call.function.arguments });
+    return null;
 }
 
-pub fn callInfo(allocator: std.mem.Allocator, call: provider.ToolCall) !ToolCallInfo {
-    if (std.mem.eql(u8, call.function.name, BASH_TOOL_NAME)) {
-        if (parseCommand(allocator, call.function.arguments)) |command| {
-            return .{ .name = BASH_TOOL_NAME, .summary = command };
-        }
+fn outcomeFromJanet(registry: *Registry, allocator: std.mem.Allocator, value: janet.Value) !ToolOutcome {
+    const t = janet.typeOf(value);
+    if (t == janet.T_STRING or t == janet.T_KEYWORD or t == janet.T_SYMBOL or t == janet.T_BUFFER) {
+        const text = try allocator.dupe(u8, janet.bytes(value));
+        return .{
+            .text = text,
+            .output = text,
+            .annotation = "",
+            .is_error = false,
+        };
     }
+    if (t == janet.T_TABLE or t == janet.T_STRUCT) {
+        const llm_field = if (getField(value, "llm-output")) |v| fieldBytes(v) else null;
+        const llm_field2 = if (llm_field == null) (if (getField(value, "llm_output")) |v| fieldBytes(v) else null) else llm_field;
+        const llm_field3 = if (llm_field2 == null) (if (getField(value, "text")) |v| fieldBytes(v) else null) else llm_field2;
+        const output_field = if (getField(value, "output")) |v| fieldBytes(v) else null;
+        const annotation_field = if (getField(value, "annotation")) |v| fieldBytes(v) else null;
+        const annotation: []const u8 = annotation_field orelse "";
+        const is_error = if (getField(value, "is-error")) |v|
+            janet.isTruthy(v)
+        else if (getField(value, "is_error")) |v|
+            janet.isTruthy(v)
+        else
+            false;
+
+        const output_src: []const u8 = output_field orelse llm_field3 orelse "";
+        const output = try allocator.dupe(u8, output_src);
+        const annotation_copy = try allocator.dupe(u8, annotation);
+        const text = if (llm_field3) |explicit|
+            try allocator.dupe(u8, explicit)
+        else
+            try combineOutputAnnotation(allocator, output, annotation_copy);
+        return .{
+            .text = text,
+            .output = output,
+            .annotation = annotation_copy,
+            .is_error = is_error,
+        };
+    }
+    const text = try registry.runtime.valueToOwnedString(value);
     return .{
-        .name = try allocator.dupe(u8, call.function.name),
-        .summary = try allocator.dupe(u8, call.function.arguments),
+        .text = text,
+        .output = text,
+        .annotation = "",
+        .is_error = false,
     };
 }
 
-pub fn execute(allocator: std.mem.Allocator, io: std.Io, call: provider.ToolCall) !ToolOutcome {
-    if (!std.mem.eql(u8, call.function.name, BASH_TOOL_NAME)) {
-        const msg = try std.fmt.allocPrint(allocator, "unknown tool '{s}'", .{call.function.name});
-        return errorOutcome(allocator, msg);
+fn combineOutputAnnotation(allocator: std.mem.Allocator, output: []const u8, annotation: []const u8) ![]u8 {
+    if (annotation.len == 0) return allocator.dupe(u8, output);
+    if (output.len == 0) return allocator.dupe(u8, annotation);
+    const needs_newline = !std.mem.endsWith(u8, output, "\n");
+    if (needs_newline) {
+        return std.mem.concat(allocator, u8, &.{ output, "\n", annotation });
     }
-    const command: []const u8 = parseCommand(allocator, call.function.arguments) orelse {
-        return errorOutcome(allocator, "invalid arguments for bash: expected a JSON object with a non-empty string field 'command'");
-    };
-
-    const argv = [_][]const u8{ "/bin/sh", "-c", command };
-    const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromNanoseconds(@intCast(BASH_TIMEOUT_NS)),
-        .clock = .awake,
-    } };
-    const run_result = std.process.run(allocator, io, .{
-        .argv = &argv,
-        .timeout = timeout,
-    }) catch |err| switch (err) {
-        error.Timeout => {
-            return .{
-                .text = try allocator.dupe(u8, "Timed out"),
-                .output = try allocator.dupe(u8, ""),
-                .annotation = try allocator.dupe(u8, "Timed out"),
-                .is_error = true,
-            };
-        },
-        else => {
-            const msg = try std.fmt.allocPrint(allocator, "failed to run command: {s}", .{@errorName(err)});
-            return errorOutcome(allocator, msg);
-        },
-    };
-
-    var annotation: []const u8 = "";
-    var is_error = false;
-    switch (run_result.term) {
-        .exited => |code| {
-            annotation = try std.fmt.allocPrint(allocator, "Exit code: {d}", .{code});
-            if (code != 0) is_error = true;
-        },
-        .signal => |sig| {
-            annotation = try std.fmt.allocPrint(allocator, "Terminated by signal {d}", .{@backingInt(sig)});
-            is_error = true;
-        },
-        .stopped => |sig| {
-            annotation = try std.fmt.allocPrint(allocator, "Terminated by signal {d}", .{@backingInt(sig)});
-            is_error = true;
-        },
-        .unknown => {
-            annotation = try allocator.dupe(u8, "Unknown exit status");
-            is_error = true;
-        },
-    }
-
-    const output_text = try std.mem.concat(allocator, u8, &.{ run_result.stdout, run_result.stderr });
-    var combined: std.ArrayList(u8) = .empty;
-    try combined.appendSlice(allocator, output_text);
-    if (combined.items.len > 0 and !std.mem.endsWith(u8, combined.items, "\n")) {
-        try combined.append(allocator, '\n');
-    }
-    try combined.appendSlice(allocator, annotation);
-
-    return .{
-        .text = try truncateOutput(allocator, combined.items, MAX_TOOL_OUTPUT_BYTES),
-        .output = try truncateOutput(allocator, output_text, MAX_TOOL_OUTPUT_BYTES),
-        .annotation = try allocator.dupe(u8, annotation),
-        .is_error = is_error,
-    };
+    return std.mem.concat(allocator, u8, &.{ output, annotation });
 }
 
 pub fn truncateOutput(allocator: std.mem.Allocator, text: []const u8, limit: u64) ![]u8 {
@@ -177,7 +1457,7 @@ pub fn truncateOutput(allocator: std.mem.Allocator, text: []const u8, limit: u64
 }
 
 // ---------------------------------------------------------------------------
-// Tests (ported one-for-one from Blood)
+// Tests
 // ---------------------------------------------------------------------------
 
 fn testCall(name: []const u8, arguments: []const u8) provider.ToolCall {
@@ -201,80 +1481,127 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
 }
 
-test "tool definitions describe the bash function schema" {
-    const arena = std.testing.allocator;
-    const defs = definitions(arena);
+fn tempPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    return std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+}
+
+fn evalInline(reg: *Registry, source: []const u8) janet.EvalResult {
+    const tool_count = reg.tools.items.len;
+    const hint_count = reg.hints.items.len;
+    reg.loading_builtin = false;
+    reg.current_source = "inline.janet";
+    reg.bindHost();
+    const result = reg.runtime.eval(source, "inline.janet");
+    if (result == .err) {
+        reg.rollbackRegistrations(tool_count, hint_count);
+    }
+    return result;
+}
+
+test "tool definitions describe the embedded bash function schema" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const defs = reg.definitions(arena);
     try std.testing.expectEqual(@as(usize, 1), defs.len);
     const def = defs[0];
     try std.testing.expectEqualStrings("function", def.kind);
     try std.testing.expectEqualStrings(BASH_TOOL_NAME, def.function.name);
     try std.testing.expect(def.function.description.len > 0);
-    const params = def.function.parameters;
-    try std.testing.expectEqualStrings("object", params.kind);
-    try std.testing.expectEqual(@as(usize, 1), params.required.len);
-    try std.testing.expectEqualStrings("command", params.required[0]);
-    try std.testing.expectEqualStrings("string", params.properties.command.kind);
-    try std.testing.expect(params.properties.command.description.len > 0);
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The shell command to execute.\"}},\"required\":[\"command\"]}",
+        def.function.parameters_json,
+    );
     const encoded = try provider.encodeToolDef(arena, def);
-    defer arena.free(encoded);
     try expectContains(encoded, "\"type\":\"function\"");
     try expectContains(encoded, "\"name\":\"bash\"");
-    try expectContains(encoded, "\"parameters\":{\"type\":\"object\"");
-    try expectContains(encoded, "\"required\":[\"command\"]");
+    try expectContains(encoded, "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The shell command to execute.\"}},\"required\":[\"command\"]}");
 }
 
-test "tool call summary renders parsed commands and fallbacks" {
+test "tool call summary renders parsed bash commands and fallbacks" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("$ ls -la", try callSummary(arena, testCall("bash", "{\"command\":\"ls -la\"}")));
-    try std.testing.expectEqualStrings("bash {broken", try callSummary(arena, testCall("bash", "{broken")));
-    try std.testing.expectEqualStrings("read {\"path\":\"x\"}", try callSummary(arena, testCall("read", "{\"path\":\"x\"}")));
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const parsed = try reg.callInfo(arena, testCall("bash", "{\"command\":\"ls -la\"}"));
+    try std.testing.expectEqualStrings("bash", parsed.name);
+    try std.testing.expectEqualStrings("ls -la", parsed.summary);
+    const malformed = try reg.callInfo(arena, testCall("bash", "{broken"));
+    try std.testing.expectEqualStrings("bash", malformed.name);
+    try std.testing.expectEqualStrings("{broken", malformed.summary);
+    const unknown = try reg.callInfo(arena, testCall("read", "{\"path\":\"x\"}"));
+    try std.testing.expectEqualStrings("read", unknown.name);
+    try std.testing.expectEqualStrings("{\"path\":\"x\"}", unknown.summary);
 }
 
 test "tool execute rejects malformed missing empty and unknown calls" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
     const io = std.testing.io;
 
-    const malformed = try execute(arena, io, testCall("bash", "{broken"));
+    const malformed = try reg.execute(arena, io, testCall("bash", "{broken"));
     try std.testing.expect(malformed.is_error and std.mem.indexOf(u8, malformed.text, "invalid arguments") != null);
 
-    const missing = try execute(arena, io, testCall("bash", "{}"));
+    const missing = try reg.execute(arena, io, testCall("bash", "{}"));
     try std.testing.expect(missing.is_error and std.mem.indexOf(u8, missing.text, "invalid arguments") != null);
 
-    const empty = try execute(arena, io, testCall("bash", "{\"command\":\"\"}"));
+    const empty = try reg.execute(arena, io, testCall("bash", "{\"command\":\"\"}"));
     try std.testing.expect(empty.is_error and std.mem.indexOf(u8, empty.text, "invalid arguments") != null);
+    try std.testing.expectEqualStrings(
+        "invalid arguments for bash: expected a JSON object with a non-empty string field 'command'",
+        empty.text,
+    );
 
-    const blank = try execute(arena, io, testCall("bash", "{\"command\":\"   \"}"));
+    const blank = try reg.execute(arena, io, testCall("bash", "{\"command\":\"   \"}"));
     try std.testing.expect(blank.is_error and std.mem.indexOf(u8, blank.text, "invalid arguments") != null);
 
-    const unknown = try execute(arena, io, testCall("read", "{\"path\":\"x\"}"));
+    const unknown = try reg.execute(arena, io, testCall("read", "{\"path\":\"x\"}"));
     try std.testing.expect(unknown.is_error and std.mem.indexOf(u8, unknown.text, "unknown tool 'read'") != null);
 }
 
-test "tool execute runs commands through /bin/sh and annotates output" {
+test "tool execute runs bash commands through /bin/sh and annotates output" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
     const io = std.testing.io;
 
-    const ok = try execute(arena, io, testCall("bash", "{\"command\":\"printf 'out'; printf 'err' >&2\"}"));
+    const ok = try reg.execute(arena, io, testCall("bash", "{\"command\":\"printf 'out'; printf 'err' >&2\"}"));
     try std.testing.expect(!ok.is_error);
     try std.testing.expectEqualStrings("outerr\nExit code: 0", ok.text);
+    try std.testing.expectEqualStrings("outerr", ok.output);
+    try std.testing.expectEqualStrings("Exit code: 0", ok.annotation);
 
-    const silent = try execute(arena, io, testCall("bash", "{\"command\":\"true\"}"));
+    const silent = try reg.execute(arena, io, testCall("bash", "{\"command\":\"true\"}"));
     try std.testing.expect(!silent.is_error);
     try std.testing.expectEqualStrings("Exit code: 0", silent.text);
+    try std.testing.expectEqualStrings("", silent.output);
+    try std.testing.expectEqualStrings("Exit code: 0", silent.annotation);
 
-    const failed = try execute(arena, io, testCall("bash", "{\"command\":\"printf 'x'; exit 3\"}"));
+    const failed = try reg.execute(arena, io, testCall("bash", "{\"command\":\"printf 'x'; exit 3\"}"));
     try std.testing.expect(failed.is_error);
     try std.testing.expectEqualStrings("x\nExit code: 3", failed.text);
+    try std.testing.expectEqualStrings("x", failed.output);
+    try std.testing.expectEqualStrings("Exit code: 3", failed.annotation);
 
-    const stderr_only = try execute(arena, io, testCall("bash", "{\"command\":\"printf 'oops' >&2\"}"));
+    const stderr_only = try reg.execute(arena, io, testCall("bash", "{\"command\":\"printf 'oops' >&2\"}"));
     try std.testing.expect(!stderr_only.is_error);
     try std.testing.expectEqualStrings("oops\nExit code: 0", stderr_only.text);
+
+    const big = try reg.execute(arena, io, testCall("bash", "{\"command\":\"printf '%020000d' 1\"}"));
+    try std.testing.expect(!big.is_error);
+    try expectContains(big.text, "bytes omitted");
+    try expectContains(big.output, "bytes omitted");
+    try std.testing.expectEqualStrings("Exit code: 0", big.annotation);
 }
 
 test "truncate_output keeps short text and splits long output" {
@@ -298,53 +1625,520 @@ test "truncate_output keeps short text and splits long output" {
     try expectContains(cut_utf8, "... [10 bytes omitted] ...");
 }
 
-test "tool call_info exposes structured name and summary" {
+test "host truncate-output clamps limits above u64 range" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
 
-    const parsed = try callInfo(arena, testCall("bash", "{\"command\":\"ls -la\"}"));
-    try std.testing.expectEqualStrings("bash", parsed.name);
-    try std.testing.expectEqualStrings("ls -la", parsed.summary);
-    const malformed = try callInfo(arena, testCall("bash", "{broken"));
-    try std.testing.expectEqualStrings("bash", malformed.name);
-    try std.testing.expectEqualStrings("{broken", malformed.summary);
-    const unknown = try callInfo(arena, testCall("read", "{\"path\":\"x\"}"));
-    try std.testing.expectEqualStrings("read", unknown.name);
-    try std.testing.expectEqualStrings("{\"path\":\"x\"}", unknown.summary);
+    switch (evalInline(&reg, "(haha/truncate-output \"short\" 1e20)")) {
+        .ok => |value| try std.testing.expectEqualStrings("short", janet.bytes(value)),
+        .err => |message| {
+            std.debug.print("truncate limit error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
-test "tool outcome carries output and annotation matching text" {
+test "tool registration rejects invalid required entries and deduplicates names" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const invalid =
+        \\(haha/register-tool
+        \\  {:name "bad"
+        \\   :description "Props with bad required"
+        \\   :schema {:type "object" :properties [] :required [42]}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, invalid)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "required"),
+    }
+    try std.testing.expect(reg.findTool("bad") == null);
+
+    const dedup =
+        \\(haha/register-tool
+        \\  {:name "dedup"
+        \\   :description "Dedup required names"
+        \\   :schema {:type "object"
+        \\            :properties [{:name "path" :required true}]
+        \\            :required ["path"]}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, dedup)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("dedup schema error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tool = reg.findTool("dedup") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        tool.schema_json,
+    );
+}
+
+test "tool registration custom handlers results headers and prompt hints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
     const io = std.testing.io;
 
-    const ok = try execute(arena, io, testCall("bash", "{\"command\":\"printf 'out'; printf 'err' >&2\"}"));
-    try std.testing.expectEqualStrings("outerr", ok.output);
-    try std.testing.expectEqualStrings("Exit code: 0", ok.annotation);
-    try std.testing.expectEqualStrings("outerr\nExit code: 0", ok.text);
+    const source =
+        \\(haha/register-tool
+        \\  {:name "echo"
+        \\   :description "Echo a message"
+        \\   :schema {:type "object" :properties {:msg {:type "string"}} :required ["msg"]}
+        \\   :header (fn [input] (when (get input :msg) (string "H:" (get input :msg))))
+        \\   :handler (fn [input] (string "echo:" (get input :msg)))})
+        \\(haha/register-tool
+        \\  {:name "struct_result"
+        \\   :description "Return a structured result"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] {:text "llm text" :output "raw out" :annotation "done" :is-error true})})
+        \\(haha/register-tool
+        \\  {:name "derived_result"
+        \\   :description "Return output and annotation"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] {:output "raw" :annotation "note"})})
+        \\(haha/register-tool
+        \\  {:name "error_tool"
+        \\   :description "Raise an error"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] (error "kaboom"))})
+        \\(haha/register-prompt-hint "hint one")
+        \\(haha/register-prompt-hint {:slot "system" :content "hint two"})
+        \\(haha/register-prompt-hint {:slot "unknown" :content "ignored"})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("inline source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
 
-    const silent = try execute(arena, io, testCall("bash", "{\"command\":\"true\"}"));
-    try std.testing.expectEqualStrings("", silent.output);
-    try std.testing.expectEqualStrings("Exit code: 0", silent.annotation);
-    try std.testing.expectEqualStrings(silent.annotation, silent.text);
+    const echo_out = try reg.execute(arena, io, testCall("echo", "{\"msg\":\"hi\"}"));
+    try std.testing.expect(!echo_out.is_error);
+    try std.testing.expectEqualStrings("echo:hi", echo_out.text);
+    try std.testing.expectEqualStrings("echo:hi", echo_out.output);
+    try std.testing.expectEqualStrings("", echo_out.annotation);
 
-    const failed = try execute(arena, io, testCall("bash", "{\"command\":\"printf 'x'; exit 3\"}"));
-    try std.testing.expect(failed.is_error);
-    try std.testing.expectEqualStrings("x", failed.output);
-    try std.testing.expectEqualStrings("Exit code: 3", failed.annotation);
-    try std.testing.expectEqualStrings("x\nExit code: 3", failed.text);
+    const echo_info = try reg.callInfo(arena, testCall("echo", "{\"msg\":\"hi\"}"));
+    try std.testing.expectEqualStrings("echo", echo_info.name);
+    try std.testing.expectEqualStrings("H:hi", echo_info.summary);
+    const echo_bad_info = try reg.callInfo(arena, testCall("echo", "{broken"));
+    try std.testing.expectEqualStrings("{broken", echo_bad_info.summary);
+    const echo_no_msg = try reg.callInfo(arena, testCall("echo", "{}"));
+    try std.testing.expectEqualStrings("{}", echo_no_msg.summary);
 
-    const malformed = try execute(arena, io, testCall("bash", "{broken"));
-    try std.testing.expect(malformed.is_error);
-    try std.testing.expectEqualStrings("", malformed.annotation);
-    try std.testing.expectEqualStrings(malformed.text, malformed.output);
-    try expectContains(malformed.text, "invalid arguments");
+    const structured = try reg.execute(arena, io, testCall("struct_result", "{}"));
+    try std.testing.expect(structured.is_error);
+    try std.testing.expectEqualStrings("llm text", structured.text);
+    try std.testing.expectEqualStrings("raw out", structured.output);
+    try std.testing.expectEqualStrings("done", structured.annotation);
 
-    const unknown = try execute(arena, io, testCall("read", "{\"path\":\"x\"}"));
-    try std.testing.expect(unknown.is_error);
-    try std.testing.expectEqualStrings("", unknown.annotation);
-    try std.testing.expectEqualStrings(unknown.text, unknown.output);
-    try expectContains(unknown.text, "unknown tool 'read'");
+    const derived = try reg.execute(arena, io, testCall("derived_result", "{}"));
+    try std.testing.expect(!derived.is_error);
+    try std.testing.expectEqualStrings("raw\nnote", derived.text);
+    try std.testing.expectEqualStrings("raw", derived.output);
+    try std.testing.expectEqualStrings("note", derived.annotation);
+
+    const errored = try reg.execute(arena, io, testCall("error_tool", "{}"));
+    try std.testing.expect(errored.is_error);
+    try expectContains(errored.text, "kaboom");
+    try std.testing.expectEqualStrings("", errored.annotation);
+
+    const hints = reg.promptHints();
+    try std.testing.expectEqual(@as(usize, 2), hints.len);
+    try std.testing.expectEqualStrings("hint one", hints[0]);
+    try std.testing.expectEqualStrings("hint two", hints[1]);
+}
+
+test "tool execution returns an error when janet is interrupted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "loop"
+        \\   :description "Never returns"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] (while true nil))})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("loop tool error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, out: *?ToolOutcome, failed: *bool) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("loop", "{}")) catch blk: {
+                failed.* = true;
+                break :blk null;
+            };
+        }
+    };
+    var outcome: ?ToolOutcome = null;
+    var failed = false;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg, arena, &outcome, &failed });
+    janet.interrupt();
+    thread.join();
+
+    try std.testing.expect(!failed);
+    const result = outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(result.is_error);
+    try std.testing.expectEqualStrings("interrupted", result.text);
+}
+
+test "tool registration rejects duplicates and invalid schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const duplicate_src =
+        \\(haha/register-tool {:name "dup" :description "One" :schema {:type "object"} :handler (fn [input] "a")})
+        \\(haha/register-tool {:name "dup" :description "Two" :schema {:type "object"} :handler (fn [input] "b")})
+        \\
+    ;
+    switch (evalInline(&reg, duplicate_src)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "duplicate tool 'dup'"),
+    }
+    try std.testing.expect(reg.findTool("dup") == null);
+
+    const invalid_sources = [_][]const u8{
+        "(haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"string\"} :handler (fn [input] \"a\")})",
+        "(haha/register-tool {:name \"bad\" :description \"x\" :schema {} :handler (fn [input] \"a\")})",
+        "(haha/register-tool {:name \"bad\" :description \"x\" :schema \"nope\" :handler (fn [input] \"a\")})",
+        "(haha/register-tool {:name \"bad name\" :description \"x\" :schema {:type \"object\"} :handler (fn [input] \"a\")})",
+        "(haha/register-tool {:name \"bad\" :description \"\" :schema {:type \"object\"} :handler (fn [input] \"a\")})",
+        "(haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"object\"} :handler 3})",
+        "(haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"object\"} :handler (fn [input] \"a\")}) (haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"object\"} :handler (fn [input] \"b\")})",
+    };
+    for (invalid_sources) |source| {
+        switch (evalInline(&reg, source)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => {},
+        }
+        try std.testing.expect(reg.findTool("bad") == null);
+    }
+}
+
+test "tool registration accepts properties array schema and rejects oversized prompt hints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "props"
+        \\   :description "Properties array schema"
+        \\   :schema {:type "object"
+        \\            :properties [{:name "path" :type "string" :description "A path" :required true}
+        \\                         {:name "count" :type "integer"}]}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("props schema error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tool = reg.findTool("props") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\",\"description\":\"A path\"}},\"required\":[\"path\"]}",
+        tool.schema_json,
+    );
+
+    const big_hint = try repeated(arena, "x", MAX_PROMPT_HINT_BYTES + 1);
+    const hint_source = try std.fmt.allocPrint(
+        arena,
+        "(haha/register-prompt-hint \"{s}\")",
+        .{big_hint},
+    );
+    switch (evalInline(&reg, hint_source)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "prompt hint"),
+    }
+}
+
+test "host run context env json and fs helpers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "work");
+    const root = try tempPath(arena, &tmp);
+    const work_path = try std.fs.path.join(arena, &.{ root, "work" });
+
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{
+        .{ "HAHA_TEST_ENV", "probe-value" },
+    });
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .env = env_map.env(),
+        .cwd = root,
+    });
+    defer reg.deinit();
+    const io = std.testing.io;
+
+    const source = try std.fmt.allocPrint(arena,
+        \\(haha/register-tool
+        \\  {{:name "probe"
+        \\   :description "Probe host functions"
+        \\   :timeout 5
+        \\   :schema {{:type "object"}}
+        \\   :handler (fn [input]
+        \\     (def ctx (haha/context))
+        \\     (def cwdres (haha/run "pwd" {{:cwd "{s}"}}))
+        \\     (def timeoutres (haha/run "sleep 2" {{:timeout 0.05}}))
+        \\     (def decoded (haha/json/decode "{{\"b\":2,\"a\":[1,true,\"x\"]}}"))
+        \\     (def data
+        \\       {{:context-name (get ctx :name)
+        \\         :context-cwd (get ctx :cwd)
+        \\         :context-timeout (get ctx :timeout)
+        \\         :cwd-output (string/trim (get cwdres :output))
+        \\         :cwd-status (get cwdres :status)
+        \\         :timed-out (get timeoutres :timed-out)
+        \\         :encoded (haha/json/encode decoded)
+        \\         :env-val (haha/env/get "HAHA_TEST_ENV")
+        \\         :env-missing (haha/env/get "HAHA_MISSING_ENV")
+        \\         :env-cwd (haha/env/cwd)}})
+        \\     {{:text (haha/json/encode data) :output "ok"}})
+        \\  }})
+        \\
+    , .{work_path});
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("probe source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const out = try reg.execute(arena, io, testCall("probe", "{}"));
+    try std.testing.expect(!out.is_error);
+    try expectContains(out.text, "\"context-name\":\"probe\"");
+    try expectContains(out.text, "\"context-cwd\":");
+    try expectContains(out.text, root);
+    try expectContains(out.text, "\"context-timeout\":5");
+    try expectContains(out.text, "\"cwd-status\":0");
+    try expectContains(out.text, "\"timed-out\":true");
+    try expectContains(out.text, "\"encoded\":\"{\\\"a\\\":[1,true,\\\"x\\\"],\\\"b\\\":2}\"");
+    try expectContains(out.text, "\"env-val\":\"probe-value\"");
+    try expectContains(out.text, "\"env-cwd\":");
+    try expectContains(out.text, "work");
+
+    // Filesystem helper tool.
+    const fs_source = try std.fmt.allocPrint(arena,
+        \\(haha/register-tool
+        \\  {{:name "fsprobe"
+        \\   :description "Probe fs helpers"
+        \\   :schema {{:type "object"}}
+        \\   :handler (fn [input]
+        \\     (def base "{s}")
+        \\     (haha/fs/mkdir (string base "/fsdir"))
+        \\     (haha/fs/write-file (string base "/fsdir/a.txt") "hello")
+        \\     (haha/fs/append-file (string base "/fsdir/a.txt") " world")
+        \\     (def content (haha/fs/read-file (string base "/fsdir/a.txt")))
+        \\     (def st (haha/fs/stat (string base "/fsdir/a.txt")))
+        \\     (haha/fs/rename (string base "/fsdir/a.txt") (string base "/fsdir/b.txt"))
+        \\     (def names (haha/fs/list-dir (string base "/fsdir")))
+        \\     (def exists_before (haha/fs/exists? (string base "/fsdir/b.txt")))
+        \\     (haha/fs/remove (string base "/fsdir/b.txt"))
+        \\     (def exists_after (haha/fs/exists? (string base "/fsdir/b.txt")))
+        \\     (def data
+        \\       {{:content content
+        \\         :size (get st :size)
+        \\         :kind (get st :kind)
+        \\         :is-file (get st :is-file)
+        \\         :names names
+        \\         :exists-before exists_before
+        \\         :exists-after exists_after}})
+        \\     {{:text (haha/json/encode data) :output "fs"}})
+        \\  }})
+        \\
+    , .{root});
+    switch (evalInline(&reg, fs_source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("fs source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const fs_out = try reg.execute(arena, io, testCall("fsprobe", "{}"));
+    try std.testing.expect(!fs_out.is_error);
+    try expectContains(fs_out.text, "\"content\":\"hello world\"");
+    try expectContains(fs_out.text, "\"size\":11");
+    try expectContains(fs_out.text, "\"kind\":\"file\"");
+    try expectContains(fs_out.text, "\"is-file\":true");
+    try expectContains(fs_out.text, "\"names\":[\"b.txt\"]");
+    try expectContains(fs_out.text, "\"exists-before\":true");
+    try expectContains(fs_out.text, "\"exists-after\":false");
+}
+
+test "user tools directory loads valid tools and skips missing directories" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+
+    // Missing tools directory is fine.
+    {
+        var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
+        defer reg.deinit();
+        try std.testing.expectEqual(@as(usize, 1), reg.definitions(arena).len);
+    }
+
+    try tmp.dir.createDirPath(std.testing.io, "tools");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/a_valid.janet",
+        .data =
+        \\(haha/register-tool
+        \\  {:name "valid"
+        \\   :description "Valid user tool"
+        \\   :schema {:type "object" :properties {:x {:type "string"}}}
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-prompt-hint "user hint")
+        \\
+        ,
+    });
+    var cap = test_support.Capture.init(arena);
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .config_dir = root,
+        .output = cap.output(),
+    });
+    defer reg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    try std.testing.expect(reg.findTool("bash") != null);
+    try std.testing.expect(reg.findTool("valid") != null);
+    const tool = reg.findTool("valid").?;
+    try std.testing.expect(!tool.builtin);
+    try std.testing.expectEqualStrings("user hint", reg.promptHints()[0]);
+}
+
+test "user tools directory warns and rolls back syntax and runtime errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+    try tmp.dir.createDirPath(std.testing.io, "tools");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/a_valid.janet",
+        .data =
+        \\(haha/register-tool {:name "valid" :description "Valid" :schema {:type "object"} :handler (fn [input] "ok")})
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/b_syntax.janet",
+        .data = "(haha/register-tool {:name \"broken\"",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/c_partial.janet",
+        .data =
+        \\(haha/register-tool {:name "partial" :description "Partial" :schema {:type "object"} :handler (fn [input] "ok")})
+        \\(haha/register-prompt-hint "partial hint")
+        \\(error "boom")
+        \\
+        ,
+    });
+
+    var cap = test_support.Capture.init(arena);
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .config_dir = root,
+        .output = cap.output(),
+    });
+    defer reg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    try std.testing.expect(reg.findTool("valid") != null);
+    try std.testing.expect(reg.findTool("broken") == null);
+    try std.testing.expect(reg.findTool("partial") == null);
+    try std.testing.expectEqual(@as(usize, 0), reg.promptHints().len);
+    const warnings = cap.stderrText();
+    try std.testing.expect(std.mem.indexOf(u8, warnings, "a_valid.janet") == null);
+    try expectContains(warnings, "b_syntax.janet");
+    try expectContains(warnings, "c_partial.janet");
+    try expectContains(warnings, "warning:");
+    try expectContains(warnings, "boom");
+}
+
+test "user tools directory warns on duplicate tools and preserves the winner" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+    try tmp.dir.createDirPath(std.testing.io, "tools");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/a_first.janet",
+        .data =
+        \\(haha/register-tool {:name "winner" :description "First" :schema {:type "object"} :handler (fn [input] "first")})
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/b_second.janet",
+        .data =
+        \\(haha/register-tool {:name "winner" :description "Second" :schema {:type "object"} :handler (fn [input] "second")})
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tools/c_conflict.janet",
+        .data =
+        \\(haha/register-tool {:name "other" :description "Other" :schema {:type "object"} :handler (fn [input] "other")})
+        \\(haha/register-tool {:name "bash" :description "Conflict" :schema {:type "object"} :handler (fn [input] "conflict")})
+        \\
+        ,
+    });
+    var cap = test_support.Capture.init(arena);
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .config_dir = root,
+        .output = cap.output(),
+    });
+    defer reg.deinit();
+    const winner = reg.findTool("winner").?;
+    try std.testing.expectEqualStrings("First", winner.description);
+    const bash = reg.findTool("bash").?;
+    try std.testing.expectEqualStrings(
+        "Run a shell command with /bin/sh -c in the current working directory.",
+        bash.description,
+    );
+    try std.testing.expect(reg.findTool("other") == null);
+    try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+    const warnings = cap.stderrText();
+    try expectContains(warnings, "duplicate tool 'winner'");
+    try expectContains(warnings, "b_second.janet");
+    try expectContains(warnings, "duplicate tool 'bash'");
+    try expectContains(warnings, "c_conflict.janet");
 }

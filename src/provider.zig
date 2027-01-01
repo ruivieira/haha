@@ -74,22 +74,7 @@ pub const ToolDef = struct {
 pub const ToolFunctionDef = struct {
     name: []const u8,
     description: []const u8,
-    parameters: ToolParameters,
-};
-
-pub const ToolParameters = struct {
-    kind: []const u8,
-    properties: ToolProperties,
-    required: []const []const u8,
-};
-
-pub const ToolProperties = struct {
-    command: ToolProperty,
-};
-
-pub const ToolProperty = struct {
-    kind: []const u8,
-    description: []const u8,
+    parameters_json: []const u8,
 };
 
 pub const StreamDelta = enum { Content, Reasoning };
@@ -293,25 +278,26 @@ fn appendMessage(out: *std.ArrayList(u8), allocator: std.mem.Allocator, m: Messa
     try out.append(allocator, '}');
 }
 
+/// Validate that a serialized tool parameter schema is a JSON object.
+pub fn isValidParametersJson(allocator: std.mem.Allocator, text: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
+}
+
 fn appendToolDef(out: *std.ArrayList(u8), allocator: std.mem.Allocator, def: ToolDef) !void {
+    if (!isValidParametersJson(allocator, def.function.parameters_json)) {
+        return error.InvalidToolParameters;
+    }
     try out.appendSlice(allocator, "{\"type\":");
     try appendJsonString(out, allocator, def.kind);
     try out.appendSlice(allocator, ",\"function\":{\"name\":");
     try appendJsonString(out, allocator, def.function.name);
     try out.appendSlice(allocator, ",\"description\":");
     try appendJsonString(out, allocator, def.function.description);
-    try out.appendSlice(allocator, ",\"parameters\":{\"type\":");
-    try appendJsonString(out, allocator, def.function.parameters.kind);
-    try out.appendSlice(allocator, ",\"properties\":{\"command\":{\"type\":");
-    try appendJsonString(out, allocator, def.function.parameters.properties.command.kind);
-    try out.appendSlice(allocator, ",\"description\":");
-    try appendJsonString(out, allocator, def.function.parameters.properties.command.description);
-    try out.appendSlice(allocator, "}},\"required\":[");
-    for (def.function.parameters.required, 0..) |req, i| {
-        if (i > 0) try out.append(allocator, ',');
-        try appendJsonString(out, allocator, req);
-    }
-    try out.appendSlice(allocator, "]}}}");
+    try out.appendSlice(allocator, ",\"parameters\":");
+    try out.appendSlice(allocator, def.function.parameters_json);
+    try out.appendSlice(allocator, "}}");
 }
 
 pub fn encodeToolDef(allocator: std.mem.Allocator, def: ToolDef) ![]u8 {
@@ -1427,13 +1413,7 @@ test "tool definitions are serialized when provided" {
         .function = .{
             .name = "bash",
             .description = "Run",
-            .parameters = .{
-                .kind = "object",
-                .properties = .{
-                    .command = .{ .kind = "string", .description = "Command" },
-                },
-                .required = &[_][]const u8{"command"},
-            },
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command\"}},\"required\":[\"command\"]}",
         },
     }};
     const reply = try unwrapOk(Reply, streamChatWithTools(
@@ -1927,4 +1907,19 @@ test "isRetryable covers 429 and 5xx only" {
     try std.testing.expect(!isRetryable(.{ .Status = .{ .status = 401, .body = "" } }));
     try std.testing.expect(!isRetryable(.NoContent));
     try std.testing.expect(!isRetryable(.{ .Request = .{ .message = "connection refused" } }));
+}
+
+test "tool definitions reject invalid parameter JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const def = ToolDef{
+        .kind = "function",
+        .function = .{
+            .name = "bad",
+            .description = "Bad",
+            .parameters_json = "[]",
+        },
+    };
+    try std.testing.expectError(error.InvalidToolParameters, encodeToolDef(arena, def));
 }
