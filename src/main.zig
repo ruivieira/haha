@@ -9,6 +9,7 @@ const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const instructions = @import("instructions.zig");
 const test_support = @import("test_support.zig");
+const tool = @import("tool.zig");
 
 pub const CliArgs = struct {
     command: []const u8 = "chat",
@@ -179,14 +180,32 @@ pub fn main(init: std.process.Init) u8 {
     const cwd_owned: ?[:0]u8 = std.process.currentPathAlloc(io, arena) catch null;
     const cwd: []const u8 = if (cwd_owned) |p| p else ".";
     const global_dir: ?[]const u8 = config.config_dir_optional(arena, env);
-    const system_prompt = instructions.systemPromptFor(arena, fs, clock, cwd, global_dir, cfg.model_spec) catch |err| {
+    var registry = tool.Registry.init(arena, io, .{
+        .config_dir = global_dir,
+        .env = env,
+        .cwd = cwd,
+        .output = out,
+    }) catch |err| {
+        printErr(arena, out, "error: failed to initialize tool engine: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer registry.deinit();
+    const system_prompt = instructions.systemPromptForWithHints(
+        arena,
+        fs,
+        clock,
+        cwd,
+        global_dir,
+        cfg.model_spec,
+        registry.promptHints(),
+    ) catch |err| {
         printErr(arena, out, "error: {s}\n", .{@errorName(err)});
         return 1;
     };
 
     const is_tty = std.Io.File.stdin().isTty(io) catch false;
     if (is_tty) {
-        chat_ui.run(init.gpa, io, env, cfg, system_prompt) catch |err| {
+        chat_ui.run(init.gpa, io, env, &registry, cfg, system_prompt) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
@@ -195,7 +214,7 @@ pub fn main(init: std.process.Init) u8 {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };
-        chat.run(arena, io, cfg, system_prompt, input, false, out) catch |err| {
+        chat.run(arena, io, &registry, cfg, system_prompt, input, false, out) catch |err| {
             printErr(arena, out, "error: {s}\n", .{@errorName(err)});
             return 1;
         };

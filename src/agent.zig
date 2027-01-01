@@ -186,6 +186,7 @@ fn compactPrefix(
 fn applyReply(
     allocator: std.mem.Allocator,
     io: std.Io,
+    registry: *tool.Registry,
     history: *std.ArrayList(provider.Message),
     reply: provider.Reply,
     on_event: EventCallback,
@@ -211,7 +212,7 @@ fn applyReply(
     }) catch return .{ .err = oomError() };
 
     for (reply.tool_calls) |call| {
-        const info = tool.callInfo(allocator, call) catch return .{ .err = oomError() };
+        const info = registry.callInfo(allocator, call) catch return .{ .err = oomError() };
         const call_event = Event{ .ToolCall = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
             .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
@@ -219,7 +220,7 @@ fn applyReply(
         } };
         if (!on_event.call(on_event.ctx, call_event)) return .{ .err = .Cancelled };
 
-        const outcome = tool.execute(allocator, io, call) catch return .{ .err = oomError() };
+        const outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
         const result_event = Event{ .ToolResult = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
             .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
@@ -293,6 +294,7 @@ fn retryDelayMs(cfg: config.ResolvedConfig, retry_number: u32) u64 {
 pub fn runTurn(
     allocator: std.mem.Allocator,
     io: std.Io,
+    registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
     messages: []const provider.Message,
@@ -306,7 +308,7 @@ pub fn runTurn(
     }
     var local_gauge = gauge;
     var total_usage: ?provider.Usage = null;
-    const tools = tool.definitions(allocator);
+    const tools = registry.definitions(allocator);
     const tools_bytes = toolsSize(allocator, tools) catch return .{ .err = oomError() };
     if (context.Gauge.empty(local_gauge)) {
         local_gauge.reset(history.items, system_prompt, tools_bytes);
@@ -427,7 +429,7 @@ pub fn runTurn(
             local_gauge.record(u.input + u.cache_read);
         }
         const before_len = history.items.len;
-        const outcome_res = applyReply(allocator, io, &history, reply, on_event);
+        const outcome_res = applyReply(allocator, io, registry, &history, reply, on_event);
         const outcome = switch (outcome_res) {
             .ok => |o| o,
             .err => |e| return .{ .err = e },
@@ -453,6 +455,7 @@ pub fn runTurn(
 
 pub fn compact(
     allocator: std.mem.Allocator,
+    registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
     messages: []const provider.Message,
@@ -468,7 +471,7 @@ pub fn compact(
             .limit_reached = null,
         } };
     }
-    const tools = tool.definitions(allocator);
+    const tools = registry.definitions(allocator);
     const tools_bytes = toolsSize(allocator, tools) catch return .{ .err = oomError() };
     const cut: u64 = messages.len;
     const compacted_res = compactPrefix(
@@ -926,12 +929,14 @@ test "agent apply_reply final answer appends assistant message" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
 
     var history: std.ArrayList(provider.Message) = .empty;
     try history.append(arena, .{ .role = "user", .content = "hi" });
     var rec = Recorder{ .allocator = arena };
     const reply = provider.Reply{ .text = "Hello", .usage = null, .tool_calls = &.{} };
-    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, rec.callback()));
     try std.testing.expectEqual(StepOutcome.Done, outcome);
     try std.testing.expectEqual(@as(usize, 0), rec.events.items.len);
     try std.testing.expectEqual(@as(usize, 2), history.items.len);
@@ -945,13 +950,15 @@ test "agent apply_reply executes tool calls and feeds results back" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
 
     var history: std.ArrayList(provider.Message) = .empty;
     try history.append(arena, .{ .role = "user", .content = "hi" });
     var rec = Recorder{ .allocator = arena };
     const calls = [_]provider.ToolCall{testCall("call_1", "bash", "{\"command\":\"printf out\"}")};
     const reply = provider.Reply{ .text = "checking", .usage = null, .tool_calls = &calls };
-    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, rec.callback()));
     try std.testing.expectEqual(StepOutcome.Continue, outcome);
     try std.testing.expectEqual(@as(usize, 2), rec.events.items.len);
     try std.testing.expectEqualStrings("call:$ printf out", rec.events.items[0]);
@@ -971,6 +978,8 @@ test "agent apply_reply turns malformed and unknown calls into error tool result
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
 
     var history: std.ArrayList(provider.Message) = .empty;
     try history.append(arena, .{ .role = "user", .content = "hi" });
@@ -980,7 +989,7 @@ test "agent apply_reply turns malformed and unknown calls into error tool result
         testCall("call_2", "read", "{}"),
     };
     const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
-    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, rec.callback()));
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, rec.callback()));
     try std.testing.expectEqual(StepOutcome.Continue, outcome);
     try std.testing.expectEqual(@as(usize, 4), rec.events.items.len);
     try std.testing.expectEqualStrings("call:bash {broken", rec.events.items[0]);
@@ -1000,6 +1009,8 @@ test "agent run_turn completes after more than eight tool rounds without a defau
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const tool_body =
@@ -1012,6 +1023,7 @@ test "agent run_turn completes after more than eight tool rounds without a defau
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1030,6 +1042,8 @@ test "agent run_turn stops cleanly at an explicit step limit and keeps history" 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const tool_body =
@@ -1043,6 +1057,7 @@ test "agent run_turn stops cleanly at an explicit step limit and keeps history" 
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1072,6 +1087,8 @@ test "agent run_turn sends system prompt and tools and returns final usage" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1090,6 +1107,7 @@ test "agent run_turn sends system prompt and tools and returns final usage" {
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1115,6 +1133,8 @@ test "agent run_turn maps cancelled callback to Error.Cancelled" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const body =
@@ -1128,7 +1148,7 @@ test "agent run_turn maps cancelled callback to Error.Cancelled" {
     const system_prompt = "test system prompt";
     const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
     var ctx = RejectCtx{};
-    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const res = runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
     const caught = switch (res) {
         .ok => false,
         .err => |err| err == .Cancelled,
@@ -1140,13 +1160,15 @@ test "agent apply_reply emits structured tool call and result fields" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
 
     var history: std.ArrayList(provider.Message) = .empty;
     try history.append(arena, .{ .role = "user", .content = "hi" });
     var ctx = StructuredCtx{ .allocator = arena };
     const calls = [_]provider.ToolCall{testCall("call_1", "bash", "{\"command\":\"printf out\"}")};
     const reply = provider.Reply{ .text = "checking", .usage = null, .tool_calls = &calls };
-    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, &history, reply, ctx.callback()));
+    const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, ctx.callback()));
     try std.testing.expectEqual(StepOutcome.Continue, outcome);
     try std.testing.expectEqualStrings("call_1", ctx.call_id);
     try std.testing.expectEqualStrings("bash", ctx.call_name);
@@ -1163,6 +1185,8 @@ test "agent run_turn emits ThinkingDelta before Delta and keeps reasoning out of
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1181,6 +1205,7 @@ test "agent run_turn emits ThinkingDelta before Delta and keeps reasoning out of
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1219,6 +1244,8 @@ test "agent run_turn sends the same supplied system prompt across tool loop requ
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const tool_body =
@@ -1237,6 +1264,7 @@ test "agent run_turn sends the same supplied system prompt across tool loop requ
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1260,6 +1288,8 @@ test "agent run_turn below threshold records measured tokens and appends reply" 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1278,6 +1308,7 @@ test "agent run_turn below threshold records measured tokens and appends reply" 
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1296,6 +1327,8 @@ test "agent run_turn auto-compacts long prior history before the first request" 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const summary_body =
@@ -1320,6 +1353,7 @@ test "agent run_turn auto-compacts long prior history before the first request" 
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1362,6 +1396,8 @@ test "agent run_turn auto-compacts after a tool round and appends a continue pro
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const tool_body =
@@ -1383,6 +1419,7 @@ test "agent run_turn auto-compacts after a tool round and appends a continue pro
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1421,6 +1458,8 @@ test "agent run_turn recovers once from a context overflow" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
@@ -1456,6 +1495,7 @@ test "agent run_turn recovers once from a context overflow" {
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1489,6 +1529,8 @@ test "agent run_turn surfaces a second context overflow as Error.Provider" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
@@ -1516,6 +1558,7 @@ test "agent run_turn surfaces a second context overflow as Error.Provider" {
     const res = runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1543,6 +1586,8 @@ test "agent run_turn skips compaction when cut is zero at threshold" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1561,6 +1606,7 @@ test "agent run_turn skips compaction when cut is zero at threshold" {
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1578,6 +1624,8 @@ test "agent run_turn fails overflow without recovery when cut is zero" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const overflow_body = "{\"error\":{\"message\":\"maximum context length exceeded\"}}";
@@ -1590,6 +1638,7 @@ test "agent run_turn fails overflow without recovery when cut is zero" {
     const res = runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1615,6 +1664,8 @@ test "agent run_turn summary failure leaves supplied history and gauge unchanged
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1637,6 +1688,7 @@ test "agent run_turn summary failure leaves supplied history and gauge unchanged
     const res = runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1665,6 +1717,8 @@ test "agent run_turn cancels when compaction callback rejects started" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     var cfg = testConfig();
@@ -1680,6 +1734,7 @@ test "agent run_turn cancels when compaction callback rejects started" {
     const res = runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1698,6 +1753,8 @@ test "agent compact summarizes whole history and resets gauge without continue p
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(5);
 
     const body =
@@ -1719,7 +1776,7 @@ test "agent compact summarizes whole history and resets gauge without continue p
     };
     const gauge = context.Gauge{ .measured = 123, .appended = 45 };
     var ctx = CompactCtx{ .allocator = arena };
-    const outcome = try expectOk(Outcome, compact(arena, cfg, system_prompt, &messages, gauge, ctx.callback()));
+    const outcome = try expectOk(Outcome, compact(arena, registry, cfg, system_prompt, &messages, gauge, ctx.callback()));
     try std.testing.expectEqual(@as(usize, 2), outcome.messages.len);
     try std.testing.expectEqualStrings("user", outcome.messages[0].role);
     try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
@@ -1728,7 +1785,7 @@ test "agent compact summarizes whole history and resets gauge without continue p
     try expectNotContains(outcome.messages[1].content, context.CONTINUE_PROMPT);
     const usage = outcome.usage orelse return error.TestUnexpectedResult;
     try std.testing.expect(usage.input == 80 and usage.output == 10 and usage.cache_read == 20);
-    const tools = tool.definitions(arena);
+    const tools = registry.definitions(arena);
     const tools_bytes = try toolsSize(arena, tools);
     const expected_appended = context.estimatePromptTokens(outcome.messages, system_prompt, tools_bytes);
     try std.testing.expectEqual(@as(u64, 0), outcome.gauge.measured);
@@ -1755,6 +1812,8 @@ test "agent compact empty messages returns unchanged with no request or events" 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(0);
 
     const cfg = testConfig();
@@ -1762,7 +1821,7 @@ test "agent compact empty messages returns unchanged with no request or events" 
     const messages = [_]provider.Message{};
     const gauge = context.Gauge{ .measured = 7, .appended = 3 };
     var ctx = CompactEmptyCtx{ .allocator = arena };
-    const outcome = try expectOk(Outcome, compact(arena, cfg, system_prompt, &messages, gauge, ctx.callback()));
+    const outcome = try expectOk(Outcome, compact(arena, registry, cfg, system_prompt, &messages, gauge, ctx.callback()));
     try std.testing.expectEqual(@as(usize, 0), outcome.messages.len);
     try std.testing.expect(outcome.usage == null);
     try std.testing.expect(outcome.gauge.measured == 7 and outcome.gauge.appended == 3);
@@ -1809,6 +1868,8 @@ test "agent run_turn emits ToolPending before ToolCall" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const tool_body =
@@ -1833,6 +1894,7 @@ test "agent run_turn emits ToolPending before ToolCall" {
     const outcome = try expectOk(Outcome, runTurn(
         arena,
         std.testing.io,
+        registry,
         cfg,
         system_prompt,
         &messages,
@@ -1852,6 +1914,8 @@ test "agent run_turn retries 5xx only when nothing streamed" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(3);
 
     http_client.stubOnPost("/v1/chat/completions", 503, "down");
@@ -1861,7 +1925,7 @@ test "agent run_turn retries 5xx only when nothing streamed" {
     const system_prompt = "test system prompt";
     const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
     var ctx = DetailedCtx{ .allocator = arena };
-    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const res = runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
     const caught = switch (res) {
         .ok => false,
         .err => |err| switch (err) {
@@ -1881,6 +1945,8 @@ test "agent run_turn does not retry after a delta was streamed" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
     http_client.stubReset(3);
 
     const body =
@@ -1898,7 +1964,7 @@ test "agent run_turn does not retry after a delta was streamed" {
     const system_prompt = "test system prompt";
     const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
     var ctx = DetailedCtx{ .allocator = arena };
-    const res = runTurn(arena, std.testing.io, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
+    const res = runTurn(arena, std.testing.io, registry, cfg, system_prompt, &messages, context.Gauge.new(), ctx.callback());
     const caught = switch (res) {
         .ok => false,
         .err => |err| switch (err) {
@@ -1925,4 +1991,10 @@ test "agent retry delay grows with a cap" {
     try std.testing.expectEqual(@as(u64, 350), retryDelayMs(cfg, 10));
     cfg.retry_base_ms = 0;
     try std.testing.expectEqual(@as(u64, 0), retryDelayMs(cfg, 1));
+}
+
+fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
 }

@@ -7,10 +7,12 @@ const config = @import("config.zig");
 const http_client = @import("http_client.zig");
 const session = @import("session.zig");
 const test_support = @import("test_support.zig");
+const tool = @import("tool.zig");
 
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
+    registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
     input_text: []const u8,
@@ -27,8 +29,8 @@ pub fn run(
         const text = std.mem.trim(u8, line, " \t\r\n");
         if (text.len == 0) continue;
         switch (session.classify(text)) {
-            .None => try s.submit(io, cfg, system_prompt, text, output),
-            .Compact => try s.compact(cfg, system_prompt, output),
+            .None => try s.submit(io, registry, cfg, system_prompt, text, output),
+            .Compact => try s.compact(registry, cfg, system_prompt, output),
             else => |cmd| {
                 if (!try s.handleSlash(cmd, output)) break;
             },
@@ -68,6 +70,8 @@ test "chat streams replies, clears history, and exits on /exit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(4);
     var cap = test_support.Capture.init(a);
     defer cap.deinit();
@@ -81,7 +85,7 @@ test "chat streams replies, clears history, and exits on /exit" {
     ;
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
-    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/clear\nsecond\n/exit\nignored\n", false, cap.output());
+    try run(a, std.testing.io, registry, testConfig(), system_prompt, "hello\n/clear\nsecond\n/exit\nignored\n", false, cap.output());
     try std.testing.expectEqualStrings("Hi\nHi\n", cap.stdoutText());
     const sent = http_client.stubRequests();
     try std.testing.expectEqual(@as(usize, 2), sent.len);
@@ -102,13 +106,15 @@ test "chat reports provider errors and keeps the REPL alive" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(0);
     var cap = test_support.Capture.init(a);
     defer cap.deinit();
 
     http_client.stubOnPost("/v1/chat/completions", 500, "server exploded");
     const system_prompt = "test system prompt";
-    try run(a, std.testing.io, testConfig(), system_prompt, "bad\n/usage\n/exit\n", false, cap.output());
+    try run(a, std.testing.io, registry, testConfig(), system_prompt, "bad\n/usage\n/exit\n", false, cap.output());
     try std.testing.expectEqualStrings("input: 0, output: 0, cache read: 0, total: 0\n", cap.stdoutText());
     try expectContains(cap.stderrText(), "error: provider returned HTTP 500: server exploded");
     try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
@@ -118,6 +124,8 @@ test "chat tracks usage, /usage prints totals without a request, and /clear keep
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(5);
     var cap = test_support.Capture.init(a);
     defer cap.deinit();
@@ -133,7 +141,7 @@ test "chat tracks usage, /usage prints totals without a request, and /clear keep
     ;
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
-    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/usage\n/clear\n/usage\nsecond\n/usage\n/exit\n", false, cap.output());
+    try run(a, std.testing.io, registry, testConfig(), system_prompt, "hello\n/usage\n/clear\n/usage\nsecond\n/usage\n/exit\n", false, cap.output());
     const expected = "Hi\ninput: 60, output: 10, cache read: 40, total: 110\ninput: 60, output: 10, cache read: 40, total: 110\nHi\ninput: 120, output: 20, cache read: 80, total: 220\n";
     try std.testing.expectEqualStrings(expected, cap.stdoutText());
     try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
@@ -144,12 +152,14 @@ test "chat /compact with empty history reports and keeps the REPL alive" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(0);
     var cap = test_support.Capture.init(a);
     defer cap.deinit();
 
     const system_prompt = "test system prompt";
-    try run(a, std.testing.io, testConfig(), system_prompt, "/compact\n/exit\n", false, cap.output());
+    try run(a, std.testing.io, registry, testConfig(), system_prompt, "/compact\n/exit\n", false, cap.output());
     const err = cap.stderrText();
     try expectContains(err, "nothing to compact");
     try std.testing.expect(std.mem.indexOf(u8, err, "error:") == null);
@@ -161,6 +171,8 @@ test "chat line-mode /compact summarizes history and updates /usage" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(4);
     var cap = test_support.Capture.init(a);
     defer cap.deinit();
@@ -176,7 +188,7 @@ test "chat line-mode /compact summarizes history and updates /usage" {
     ;
     http_client.stubOnPost("/v1/chat/completions", 200, body);
     const system_prompt = "test system prompt";
-    try run(a, std.testing.io, testConfig(), system_prompt, "hello\n/compact\n/usage\n/exit\n", false, cap.output());
+    try run(a, std.testing.io, registry, testConfig(), system_prompt, "hello\n/compact\n/usage\n/exit\n", false, cap.output());
     try std.testing.expectEqualStrings("Hi\ninput: 120, output: 20, cache read: 80, total: 220\n", cap.stdoutText());
     const err = cap.stderrText();
     try expectContains(err, "compacting context:");
@@ -195,4 +207,10 @@ test "chat line-mode /compact summarizes history and updates /usage" {
     try expectContains(second, "hello");
     try std.testing.expect(std.mem.indexOf(u8, second, "\"tools\"") == null);
     try std.testing.expectEqual(@as(usize, 0), http_client.stubOpenBodyCount());
+}
+
+fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
 }

@@ -9,11 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Embedded Janet 1.43.1 tool engine (vendored C amalgamation compiled by Zig's bundled clang, with no external package or C compiler dependency).
+- Janet-defined tools with `haha/register-tool`, schema/normalization and prompt hints, synchronous `header` summaries, and host namespaces for command execution, filesystem access, environment lookup, JSON conversion, output truncation, and tool context. User tools are loaded from `<config-dir>/tools/*.janet` with per-file error isolation and rollback.
+- `haha/run`/`haha/exec` shell execution through the same `/bin/sh -c` primitive with working-directory and timeout options.
 - Streaming tool calls now emit a pending event as soon as the tool name streams, so the TUI shows the tool block before its arguments finish. Providers that omit tool-call ids get synthetic ids, and unnamed calls get a placeholder name.
 - Retryable provider failures (`429` and `5xx`) are retried with bounded exponential backoff when nothing has streamed yet, configured per provider with `max_retries`, `retry_base_ms`, and `retry_max_ms`.
 
 ### Changed
 
+- The built-in `bash` tool is now implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`) with the same schema, description, timeout, truncation, annotation, and display behavior.
+- Provider tool definitions now carry a generic serialized JSON-Schema `parameters_json` instead of bash-specific parameter types.
 - SSE streaming now matches nigiri's behaviour: lone `CR`, `LF`, and `CRLF` line endings, tolerant skipping of malformed JSON chunks, in-stream `{"error": ...}` frames surfaced as provider errors with inferred statuses, `choices[0].message` as a `delta` fallback, content arrays with `text`/`thinking` parts, leading whitespace trimmed from the first text delta, and the latest usage chunk winning over earlier cumulative ones.
 - The `macos-arm64` release build now runs on the `macos-26` runner, since GitHub retired the `macos-14` image on 2026-11-02 and cancellation of that job left releases without a macOS archive.
 

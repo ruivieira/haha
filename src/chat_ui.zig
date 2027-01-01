@@ -12,6 +12,7 @@ const provider = @import("provider.zig");
 const session = @import("session.zig");
 const terminal = @import("terminal.zig");
 const test_support = @import("test_support.zig");
+const tool = @import("tool.zig");
 const tui = @import("tui.zig");
 const ui = @import("ui.zig");
 
@@ -289,6 +290,7 @@ fn onUiEvent(s: *ui.UiState, ev: terminal.Event, rx: []const u8) tui.Action {
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
     channel: *ChatChannel,
@@ -325,6 +327,7 @@ fn workerMain(ctx: *WorkerCtx) void {
         if (req.compact) {
             switch (agent.compact(
                 ctx.allocator,
+                ctx.registry,
                 ctx.cfg,
                 ctx.system_prompt,
                 req.messages,
@@ -350,6 +353,7 @@ fn workerMain(ctx: *WorkerCtx) void {
             switch (agent.runTurn(
                 ctx.allocator,
                 ctx.io,
+                ctx.registry,
                 ctx.cfg,
                 ctx.system_prompt,
                 req.messages,
@@ -387,6 +391,7 @@ pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     env: test_support.Env,
+    registry: *tool.Registry,
     cfg: config.ResolvedConfig,
     system_prompt: []const u8,
 ) !void {
@@ -404,6 +409,7 @@ pub fn run(
     var ctx = WorkerCtx{
         .allocator = allocator,
         .io = io,
+        .registry = registry,
         .cfg = cfg,
         .system_prompt = system_prompt,
         .channel = &channel,
@@ -709,6 +715,8 @@ test "chat ui end to end streams reasoning and tool events into blocks" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const tool_body =
@@ -740,6 +748,7 @@ test "chat ui end to end streams reasoning and tool events into blocks" {
     const outcome = try expectOk(agent.Outcome, agent.runTurn(
         a,
         std.testing.io,
+        registry,
         testConfig(),
         system_prompt,
         &messages,
@@ -877,6 +886,8 @@ test "chat ui end to end compact streams notices and rebuilds session" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
     http_client.stubReset(4);
 
     const summary_body =
@@ -900,6 +911,7 @@ test "chat ui end to end compact streams notices and rebuilds session" {
     var ctx = CompactCtx{ .s = &s };
     const outcome = try expectOk(agent.Outcome, agent.compact(
         a,
+        registry,
         testConfig(),
         system_prompt,
         compact_messages,
@@ -929,4 +941,10 @@ test "chat ui end to end compact streams notices and rebuilds session" {
         }
     }
     try std.testing.expect(has_started and has_done);
+}
+
+fn testRegistry(allocator: std.mem.Allocator) !*tool.Registry {
+    const registry = try allocator.create(tool.Registry);
+    registry.* = try tool.Registry.init(allocator, std.testing.io, .{});
+    return registry;
 }
