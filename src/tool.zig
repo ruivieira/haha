@@ -1322,13 +1322,13 @@ pub const Registry = struct {
             setErr(errbuf, "failed to read todo list", .{});
             return null;
         };
-        const parsed = todo.parseArgs(allocator, json_value) catch {
+        const parsed = todo.parseArgs(self.allocator, json_value) catch {
             setErr(errbuf, "out of memory", .{});
             return null;
         };
         var list = switch (parsed) {
             .err => |message| {
-                defer allocator.free(message);
+                defer self.allocator.free(message);
                 setErr(errbuf, "{s}", .{message});
                 return null;
             },
@@ -2613,6 +2613,41 @@ test "todo_write execute updates pending list with summary body and alias" {
     try std.testing.expectEqual(todo.Status.completed, pending.items[0].status);
     try std.testing.expectEqual(todo.Status.in_progress, pending.items[1].status);
     try std.testing.expect(reg.takeTodoUpdate() == null);
+}
+
+test "todo_write header update survives temporary allocator release" {
+    var reg_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reg_arena_state.deinit();
+    const reg_allocator = reg_arena_state.allocator();
+    var reg = try Registry.init(reg_allocator, std.testing.io, .{});
+    defer reg.deinit();
+
+    const source =
+        \\(haha/register-tool
+        \\  {:name "header_todo"
+        \\   :description "Header updates todo"
+        \\   :schema {:type "object"}
+        \\   :header (fn [input] (do (haha/todo/update {:todos [{:content "from header" :status "pending"}]}) "header"))
+        \\   :handler (fn [input] "ok")})
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("header todo registration error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    var temp_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const temp = temp_state.allocator();
+    const info = try reg.callInfo(temp, testCall("header_todo", "{}"));
+    try std.testing.expectEqualStrings("header", info.summary);
+    temp_state.deinit();
+
+    var pending = reg.takeTodoUpdate() orelse return error.TestUnexpectedResult;
+    defer pending.deinit();
+    try std.testing.expect(pending.allocator.ptr == reg_allocator.ptr);
+    try std.testing.expectEqualStrings("from header", pending.items[0].content);
 }
 
 test "todo_write execute clears the list and malformed calls leave no pending update" {
