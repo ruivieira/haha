@@ -10,6 +10,8 @@ const provider = @import("provider.zig");
 const session = @import("session.zig");
 const context = @import("context.zig");
 const prompt = @import("prompt.zig");
+const todo = @import("todo.zig");
+const todo_ui = @import("todo_ui.zig");
 
 // ============================================================================
 // Public types
@@ -93,6 +95,7 @@ pub const UiMsg = union(enum) {
         annotation: []const u8,
         is_error: bool,
     },
+    TodoList: struct { items: []const todo.Item },
     AssistantStart,
     Notice: struct { text: []const u8 },
     Done: struct {
@@ -152,6 +155,10 @@ pub const UiMsg = union(enum) {
                     .is_error = m.is_error,
                 } };
             },
+            .TodoList => |m| blk: {
+                const items = try todo.cloneItems(allocator, m.items);
+                break :blk .{ .TodoList = .{ .items = items } };
+            },
             .AssistantStart => .AssistantStart,
             .Notice => |m| .{ .Notice = .{ .text = try allocator.dupe(u8, m.text) } },
             .Done => |m| .{ .Done = .{
@@ -202,6 +209,7 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.output);
                 allocator.free(m.annotation);
             },
+            .TodoList => |m| todo.freeItems(allocator, m.items),
             .AssistantStart => {},
             .Notice => |m| allocator.free(m.text),
             .Done => |m| provider.freeMessages(allocator, m.messages),
@@ -232,6 +240,8 @@ pub const UiState = struct {
     turn_start: ?u64 = null,
     view_h: u16 = 0,
     model_spec: []const u8,
+    todos: todo.List,
+    todos_hidden: bool = false,
     line_arena: std.heap.ArenaAllocator,
     quit: bool = false,
     repaint: bool = false,
@@ -246,6 +256,7 @@ pub const UiState = struct {
             .session = sess,
             .prompt = prompt.PromptState.new(allocator, hint),
             .model_spec = model_copy,
+            .todos = todo.List.init(allocator),
             .line_arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
@@ -256,6 +267,7 @@ pub const UiState = struct {
         self.entries = .empty;
         self.prompt.deinit();
         self.session.deinit();
+        self.todos.deinit();
         self.allocator.free(self.model_spec);
         self.model_spec = "";
         self.line_arena.deinit();
@@ -264,9 +276,40 @@ pub const UiState = struct {
     }
 
     pub fn refreshHint(self: *UiState) void {
-        const hint = buildPromptHint(self.allocator, self.model_spec, &self.session);
-        defer self.allocator.free(hint);
-        self.prompt.setHint(hint) catch {};
+        const base = buildPromptHint(self.allocator, self.model_spec, &self.session);
+        defer self.allocator.free(base);
+        if (self.todos_hidden and self.todos.items.len > 0) {
+            const hint = fmtAlloc(self.allocator, "{s} · todos {d}/{d} · Ctrl+T", .{
+                base,
+                self.todos.countDone(),
+                self.todos.items.len,
+            });
+            defer self.allocator.free(hint);
+            self.prompt.setHint(hint) catch {};
+            return;
+        }
+        self.prompt.setHint(base) catch {};
+    }
+
+    pub fn onTodoList(self: *UiState, items: []const todo.Item) void {
+        self.todos.replace(items) catch @panic("out of memory");
+        self.refreshHint();
+        self.repaint = true;
+    }
+
+    pub fn toggleTodos(self: *UiState) bool {
+        if (self.todos.items.len == 0) return false;
+        self.todos_hidden = !self.todos_hidden;
+        self.refreshHint();
+        self.repaint = true;
+        return true;
+    }
+
+    pub fn retireFinishedTodos(self: *UiState) void {
+        if (!self.todos.retireIfFinished()) return;
+        self.todos_hidden = false;
+        self.refreshHint();
+        self.repaint = true;
     }
 
     pub fn pushEntry(self: *UiState, kind: EntryKind, src: []const u8) u64 {
@@ -567,6 +610,7 @@ pub const UiState = struct {
         self.prompt.locked = false;
         self.clampFocus();
         self.lines_dirty = true;
+        self.retireFinishedTodos();
         self.refreshHint();
     }
 
@@ -665,6 +709,8 @@ pub const UiState = struct {
         self.turn_start = null;
         self.scroll = 0;
         self.follow_tail = true;
+        self.todos.clear();
+        self.todos_hidden = false;
         _ = self.pushEntry(.System, "Conversation history cleared.");
         self.refreshHint();
     }
@@ -790,6 +836,7 @@ pub const UiState = struct {
             .ToolPending => |m| self.onToolPending(m.id, m.name),
             .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
+            .TodoList => |m| self.onTodoList(m.items),
             .AssistantStart => self.onAssistantStart(),
             .Notice => |m| self.onNotice(m.text),
             .Done => |m| self.onDone(m.messages, m.usage, m.gauge),
@@ -1413,7 +1460,8 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
     const cols = win.width;
     const rows = win.height;
     const prompt_h = prompt.panelHeight(&s.prompt, rows);
-    const view_h: u16 = if (rows > prompt_h) rows - prompt_h else 0;
+    const todo_h = todo_ui.panelHeight(s.todos.items, s.todos_hidden, rows, prompt_h);
+    const view_h: u16 = rows -| prompt_h -| todo_h;
     const wrap_w: u16 = if (cols > 2) cols - 2 else 1;
     ensureLines(s, wrap_w, tui.widthMethodFor(win.screen.width_method));
     updateScroll(s, view_h);
@@ -1440,7 +1488,8 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
         const row: u16 = @intCast(i - start);
         drawLine(&segs, s.allocator, transcript, row, s.lines.items[@intCast(i)], th, now, focused);
     }
-    prompt.draw(&s.prompt, win, th);
+    if (todo_h > 0) todo_ui.draw(s.todos.items, win, th, view_h, todo_h);
+    prompt.drawAt(&s.prompt, win, th, view_h + todo_h);
 }
 
 fn blockIsFocused(line: Line, focused: ?u64) bool {
@@ -2850,4 +2899,93 @@ test "ui state releases transcript session prompt and line cache allocations" {
     s.showUsage();
     _ = s.onMsg(.{ .CompactFailed = .{ .message = "compact boom" } });
     try app_narrow.drawWith(&s, draw);
+}
+
+test "ui todo list message replaces items and owns cloned allocations" {
+    const a = std.testing.allocator;
+    const items = [_]todo.Item{
+        .{ .content = "first", .status = .completed },
+        .{ .content = "second", .status = .in_progress },
+        .{ .content = "third", .status = .pending },
+    };
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), s.todos.items.len);
+    _ = s.onMsg(.{ .TodoList = .{ .items = &items } });
+    try std.testing.expectEqual(@as(usize, 3), s.todos.items.len);
+    try std.testing.expectEqualStrings("first", s.todos.items[0].content);
+    try std.testing.expectEqual(todo.Status.in_progress, s.todos.items[1].status);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+
+    const replacement = [_]todo.Item{.{ .content = "only", .status = .cancelled }};
+    _ = s.onMsg(.{ .TodoList = .{ .items = &replacement } });
+    try std.testing.expectEqual(@as(usize, 1), s.todos.items.len);
+    try std.testing.expectEqualStrings("only", s.todos.items[0].content);
+
+    const msg = UiMsg{ .TodoList = .{ .items = &items } };
+    const cloned = try msg.clone(a);
+    var owned = cloned;
+    owned.deinit(a);
+}
+
+test "ui todo toggle flips visibility and hidden hint suffix" {
+    const a = std.testing.allocator;
+    const items = [_]todo.Item{
+        .{ .content = "done", .status = .completed },
+        .{ .content = "doing", .status = .in_progress },
+        .{ .content = "todo", .status = .pending },
+    };
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+
+    try std.testing.expect(!s.toggleTodos());
+    _ = s.onMsg(.{ .TodoList = .{ .items = &items } });
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+    try std.testing.expect(s.toggleTodos());
+    try std.testing.expect(s.todos_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, " · todos 1/3 · Ctrl+T") != null);
+    try std.testing.expect(s.toggleTodos());
+    try std.testing.expect(!s.todos_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+
+    // A cleared list has no toggle, and a hidden flag alone adds no suffix.
+    _ = s.onMsg(.{ .TodoList = .{ .items = &.{} } });
+    try std.testing.expect(!s.toggleTodos());
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+}
+
+test "ui done retires finished todos while failed and open lists remain" {
+    const a = std.testing.allocator;
+    const finished = [_]todo.Item{
+        .{ .content = "done", .status = .completed },
+        .{ .content = "skip", .status = .cancelled },
+    };
+    const open = [_]todo.Item{.{ .content = "still", .status = .pending }};
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+
+    _ = s.onMsg(.{ .TodoList = .{ .items = &finished } });
+    try std.testing.expect(s.toggleTodos());
+    try std.testing.expect(s.todos_hidden);
+    _ = s.onMsg(.{ .Failed = .{ .message = "boom" } });
+    try std.testing.expectEqual(@as(usize, 2), s.todos.items.len);
+    try std.testing.expect(s.todos_hidden);
+
+    _ = s.onMsg(.{ .TodoList = .{ .items = &open } });
+    _ = s.onMsg(.{ .Done = .{ .messages = &.{}, .usage = null, .gauge = .{} } });
+    try std.testing.expectEqual(@as(usize, 1), s.todos.items.len);
+    try std.testing.expectEqualStrings("still", s.todos.items[0].content);
+
+    _ = s.onMsg(.{ .TodoList = .{ .items = &finished } });
+    try std.testing.expect(s.todos_hidden);
+    _ = s.onMsg(.{ .Done = .{ .messages = &.{}, .usage = null, .gauge = .{} } });
+    try std.testing.expectEqual(@as(usize, 0), s.todos.items.len);
+    try std.testing.expect(!s.todos_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+
+    _ = s.onMsg(.{ .TodoList = .{ .items = &open } });
+    s.clearConversation();
+    try std.testing.expectEqual(@as(usize, 0), s.todos.items.len);
+    try std.testing.expect(!s.todos_hidden);
 }

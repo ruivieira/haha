@@ -8,6 +8,7 @@ const provider = @import("provider.zig");
 const skills = @import("skills.zig");
 const test_support = @import("test_support.zig");
 const text_mod = @import("text.zig");
+const todo = @import("todo.zig");
 
 const shim = janet.shim;
 
@@ -54,6 +55,11 @@ const embedded_tools = [_]EmbeddedTool{
         .name = "skill",
         .source_name = "<embedded>/skill.janet",
         .source = @embedFile("tool_engine/tools/skill.janet"),
+    },
+    .{
+        .name = "todo_write",
+        .source_name = "<embedded>/todo_write.janet",
+        .source = @embedFile("tool_engine/tools/todo_write.janet"),
     },
 };
 
@@ -102,6 +108,7 @@ const HostIndex = struct {
     const skills_catalog: i32 = 20;
     const skills_search: i32 = 21;
     const skills_load: i32 = 22;
+    const todo_update: i32 = 23;
 };
 
 const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
@@ -128,6 +135,7 @@ const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
     .{ .name = "haha/skills/catalog", .index = HostIndex.skills_catalog },
     .{ .name = "haha/skills/search", .index = HostIndex.skills_search },
     .{ .name = "haha/skills/load", .index = HostIndex.skills_load },
+    .{ .name = "haha/todo/update", .index = HostIndex.todo_update },
 };
 
 pub const Registry = struct {
@@ -146,6 +154,7 @@ pub const Registry = struct {
     active: ?*ActiveContext = null,
     loading_builtin: bool = false,
     current_source: []const u8 = "",
+    pending_todo: ?todo.List = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Registry {
         const runtime = try janet.Runtime.init(allocator);
@@ -175,6 +184,7 @@ pub const Registry = struct {
     }
 
     pub fn deinit(self: *Registry) void {
+        self.clearPendingTodo();
         while (self.tools.pop()) |tool| {
             if (tool.header) |header| self.runtime.unroot(header);
             self.runtime.unroot(tool.handler);
@@ -325,6 +335,18 @@ pub const Registry = struct {
         return self.tool_defs.items;
     }
 
+    fn clearPendingTodo(self: *Registry) void {
+        if (self.pending_todo) |*list| list.deinit();
+        self.pending_todo = null;
+    }
+
+    /// Transfer ownership of the latest todo list produced by a tool call.
+    pub fn takeTodoUpdate(self: *Registry) ?todo.List {
+        const pending = self.pending_todo;
+        self.pending_todo = null;
+        return pending;
+    }
+
     fn findTool(self: *Registry, name: []const u8) ?*RegisteredTool {
         for (self.tools.items) |*tool| {
             if (std.mem.eql(u8, tool.name, name)) return tool;
@@ -388,6 +410,8 @@ pub const Registry = struct {
     }
 
     pub fn execute(self: *Registry, allocator: std.mem.Allocator, io: std.Io, call: provider.ToolCall) !ToolOutcome {
+        self.clearPendingTodo();
+        errdefer self.clearPendingTodo();
         const name = call.function.name;
         const tool = self.findTool(name) orelse {
             const message = try std.fmt.allocPrint(allocator, "unknown tool '{s}'", .{name});
@@ -419,11 +443,16 @@ pub const Registry = struct {
         const args = [_]janet.Value{input};
         const result = self.runtime.call(tool.handler, &args);
         switch (result) {
-            .err => |message| return errorOutcome(allocator, message),
+            .err => |message| {
+                self.clearPendingTodo();
+                return errorOutcome(allocator, message);
+            },
             .ok => |value| {
                 shim.jshim_gcroot(value);
                 defer shim.jshim_gcunroot(value);
-                return outcomeFromJanet(self, allocator, value);
+                const outcome = try outcomeFromJanet(self, allocator, value);
+                if (outcome.is_error) self.clearPendingTodo();
+                return outcome;
             },
         }
     }
@@ -452,6 +481,7 @@ pub const Registry = struct {
             HostIndex.skills_catalog => self.hostSkillsCatalog(args, errbuf),
             HostIndex.skills_search => self.hostSkillsSearch(args, errbuf),
             HostIndex.skills_load => self.hostSkillsLoad(args, errbuf),
+            HostIndex.todo_update => self.hostTodoUpdate(args, errbuf),
             else => blk: {
                 setErr(errbuf, "unknown host function index {d}", .{index});
                 break :blk null;
@@ -1281,6 +1311,62 @@ pub const Registry = struct {
             return null;
         };
     }
+
+    fn hostTodoUpdate(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            setErr(errbuf, "haha/todo/update expects an input object", .{});
+            return null;
+        }
+        const allocator = self.allocatorFor();
+        const json_value = janet.janetToJson(allocator, args[0]) catch {
+            setErr(errbuf, "failed to read todo list", .{});
+            return null;
+        };
+        const parsed = todo.parseArgs(allocator, json_value) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        var list = switch (parsed) {
+            .err => |message| {
+                defer allocator.free(message);
+                setErr(errbuf, "{s}", .{message});
+                return null;
+            },
+            .ok => |value| value,
+        };
+        const summary = todo.summary(allocator, list.items) catch {
+            list.deinit();
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        defer allocator.free(summary);
+        const body = if (list.items.len == 0)
+            allocator.dupe(u8, "Todos cleared") catch {
+                list.deinit();
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            }
+        else
+            todo.bodyText(allocator, list.items) catch {
+                list.deinit();
+                setErr(errbuf, "out of memory", .{});
+                return null;
+            };
+        defer allocator.free(body);
+        self.clearPendingTodo();
+        self.pending_todo = list;
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "text", .value = janet.string(summary) },
+            .{ .key = "output", .value = janet.string(body) },
+        };
+        return makeStructRaw(allocator, &fields) catch {
+            self.clearPendingTodo();
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
 };
 
 const Field = struct {
@@ -1645,7 +1731,8 @@ test "tool definitions describe the embedded bash function schema" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 2), defs.len);
+    try std.testing.expectEqual(@as(usize, 3), defs.len);
+    try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
     const def = defs[0];
     try std.testing.expectEqualStrings("function", def.kind);
     try std.testing.expectEqualStrings(BASH_TOOL_NAME, def.function.name);
@@ -1900,9 +1987,10 @@ test "tool registration custom handlers results headers and prompt hints" {
     try std.testing.expectEqualStrings("", errored.annotation);
 
     const hints = reg.promptHints();
-    try std.testing.expectEqual(@as(usize, 2), hints.len);
-    try std.testing.expectEqualStrings("hint one", hints[0]);
-    try std.testing.expectEqualStrings("hint two", hints[1]);
+    try std.testing.expectEqual(@as(usize, 3), hints.len);
+    try std.testing.expect(std.mem.indexOf(u8, hints[0], "todo_write") != null);
+    try std.testing.expectEqualStrings("hint one", hints[1]);
+    try std.testing.expectEqualStrings("hint two", hints[2]);
 }
 
 test "tool execution returns an error when janet is interrupted" {
@@ -2152,7 +2240,7 @@ test "user tools directory loads valid tools and skips missing directories" {
     {
         var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
         defer reg.deinit();
-        try std.testing.expectEqual(@as(usize, 2), reg.definitions(arena).len);
+        try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
     }
 
     try tmp.dir.createDirPath(std.testing.io, "tools");
@@ -2174,13 +2262,14 @@ test "user tools directory loads valid tools and skips missing directories" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("bash") != null);
     try std.testing.expect(reg.findTool("skill") != null);
     try std.testing.expect(reg.findTool("valid") != null);
     const tool = reg.findTool("valid").?;
     try std.testing.expect(!tool.builtin);
-    try std.testing.expectEqualStrings("user hint", reg.promptHints()[0]);
+    try std.testing.expectEqual(@as(usize, 2), reg.promptHints().len);
+    try std.testing.expectEqualStrings("user hint", reg.promptHints()[1]);
 }
 
 test "user tools directory warns and rolls back syntax and runtime errors" {
@@ -2218,11 +2307,12 @@ test "user tools directory warns and rolls back syntax and runtime errors" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("valid") != null);
     try std.testing.expect(reg.findTool("broken") == null);
     try std.testing.expect(reg.findTool("partial") == null);
-    try std.testing.expectEqual(@as(usize, 0), reg.promptHints().len);
+    try std.testing.expectEqual(@as(usize, 1), reg.promptHints().len);
+    try std.testing.expect(std.mem.indexOf(u8, reg.promptHints()[0], "todo_write") != null);
     const warnings = cap.stderrText();
     try std.testing.expect(std.mem.indexOf(u8, warnings, "a_valid.janet") == null);
     try expectContains(warnings, "b_syntax.janet");
@@ -2275,7 +2365,7 @@ test "user tools directory warns on duplicate tools and preserves the winner" {
         bash.description,
     );
     try std.testing.expect(reg.findTool("other") == null);
-    try std.testing.expectEqual(@as(usize, 3), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
     const warnings = cap.stderrText();
     try expectContains(warnings, "duplicate tool 'winner'");
     try expectContains(warnings, "b_second.janet");
@@ -2317,10 +2407,11 @@ test "embedded skill tool definition and schema vary by preset" {
         var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
         defer reg.deinit();
         const defs = reg.definitions(arena);
-        try std.testing.expectEqual(@as(usize, 2), defs.len);
+        try std.testing.expectEqual(@as(usize, 3), defs.len);
         try std.testing.expectEqualStrings("bash", defs[0].function.name);
+        try std.testing.expectEqualStrings("skill", defs[1].function.name);
+        try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
         const def = defs[1];
-        try std.testing.expectEqualStrings("skill", def.function.name);
         try expectContains(def.function.description, "Load a skill that provides instructions and workflows for specific tasks.");
         if (case.preset == .catalog) {
             try expectContains(def.function.description, "- release: Cut a tagged release");
@@ -2417,8 +2508,9 @@ test "registry without skills service exposes empty catalog defaults" {
     var reg = try Registry.init(arena, std.testing.io, .{});
     defer reg.deinit();
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 2), defs.len);
+    try std.testing.expectEqual(@as(usize, 3), defs.len);
     try expectContains(defs[1].function.description, "No skills available.");
+    try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
 
     const missing = try reg.execute(arena, std.testing.io, testCall("skill", "{\"name\":\"anything\"}"));
     try std.testing.expect(missing.is_error);
@@ -2446,4 +2538,125 @@ test "registry without skills service exposes empty catalog defaults" {
     try std.testing.expect(!probe.is_error);
     try expectContains(probe.text, "No skills available.");
     try expectContains(probe.text, "|0|nil");
+}
+
+test "embedded todo_write tool definition schema description and prompt hint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const defs = reg.definitions(arena);
+    try std.testing.expectEqual(@as(usize, 3), defs.len);
+    const def = defs[2];
+    try std.testing.expectEqualStrings("todo_write", def.function.name);
+    try expectContains(def.function.description, "Create or update a structured todo list to track tasks.");
+    try expectContains(def.function.description, "**Use after EACH completed step!**");
+    try expectContains(def.function.description, "- Send the complete list each time (replace-all semantics).");
+    try expectContains(def.function.parameters_json, "\"required\":[\"todos\"]");
+    try expectContains(def.function.parameters_json, "\"content\"");
+    try expectContains(def.function.parameters_json, "\"pending\",\"in_progress\",\"completed\",\"cancelled\"");
+    try expectContains(def.function.parameters_json, "\"high\",\"medium\",\"low\"");
+
+    const hints = reg.promptHints();
+    try std.testing.expectEqual(@as(usize, 1), hints.len);
+    try std.testing.expectEqualStrings(
+        "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.",
+        hints[0],
+    );
+}
+
+test "todo_write callInfo header and fallback" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const two = try reg.callInfo(
+        arena,
+        testCall("todo_write", "{\"todos\":[{\"content\":\"a\",\"status\":\"pending\"},{\"content\":\"b\",\"status\":\"done\"}]}"),
+    );
+    try std.testing.expectEqualStrings("todo_write", two.name);
+    try std.testing.expectEqualStrings("2 todos", two.summary);
+
+    const empty = try reg.callInfo(arena, testCall("todo_write", "{\"todos\":[]}"));
+    try std.testing.expectEqualStrings("0 todos", empty.summary);
+
+    const fallback = try reg.callInfo(arena, testCall("todo_write", "{\"todos\":\"nope\"}"));
+    try std.testing.expectEqualStrings("{\"todos\":\"nope\"}", fallback.summary);
+
+    const broken = try reg.callInfo(arena, testCall("todo_write", "{broken"));
+    try std.testing.expectEqualStrings("{broken", broken.summary);
+}
+
+test "todo_write execute updates pending list with summary body and alias" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+    const io = std.testing.io;
+
+    const args =
+        "{\"todos\":[{\"content\":\"write code\",\"status\":\"done\"},{\"content\":\"test it\",\"status\":\"in_progress\",\"priority\":\"high\"}]}";
+    const outcome = try reg.execute(arena, io, testCall("todo_write", args));
+    try std.testing.expect(!outcome.is_error);
+    try std.testing.expectEqualStrings("Todos updated: 1 completed, 1 in progress", outcome.text);
+    try std.testing.expectEqualStrings("[✓] write code\n[•] test it", outcome.output);
+    try std.testing.expectEqualStrings("", outcome.annotation);
+
+    var pending = reg.takeTodoUpdate() orelse return error.TestUnexpectedResult;
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 2), pending.items.len);
+    try std.testing.expectEqual(todo.Status.completed, pending.items[0].status);
+    try std.testing.expectEqual(todo.Status.in_progress, pending.items[1].status);
+    try std.testing.expect(reg.takeTodoUpdate() == null);
+}
+
+test "todo_write execute clears the list and malformed calls leave no pending update" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+    const io = std.testing.io;
+
+    const cleared = try reg.execute(arena, io, testCall("todo_write", "{\"todos\":[]}"));
+    try std.testing.expect(!cleared.is_error);
+    try std.testing.expectEqualStrings("Todos cleared", cleared.text);
+    try std.testing.expectEqualStrings("Todos cleared", cleared.output);
+    try std.testing.expect(cleared.annotation.len == 0);
+    var pending_empty = reg.takeTodoUpdate() orelse return error.TestUnexpectedResult;
+    defer pending_empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), pending_empty.items.len);
+
+    const invalid = try reg.execute(
+        arena,
+        io,
+        testCall("todo_write", "{\"todos\":[{\"content\":\"x\",\"status\":\"foo\"}]}"),
+    );
+    try std.testing.expect(invalid.is_error);
+    try std.testing.expectEqualStrings(
+        "invalid arguments for todo_write: todo item 1 has invalid status 'foo'",
+        invalid.text,
+    );
+    try std.testing.expectEqualStrings(invalid.text, invalid.output);
+    try std.testing.expect(reg.takeTodoUpdate() == null);
+
+    const missing = try reg.execute(arena, io, testCall("todo_write", "{}"));
+    try std.testing.expect(missing.is_error);
+    try std.testing.expectEqualStrings(
+        "invalid arguments for todo_write: expected a JSON object with a 'todos' array",
+        missing.text,
+    );
+    try std.testing.expect(reg.takeTodoUpdate() == null);
+
+    // A later successful call is cleared when the next tool call fails.
+    const ok = try reg.execute(arena, io, testCall("todo_write", "{\"todos\":[{\"content\":\"a\",\"status\":\"pending\"}]}"));
+    try std.testing.expect(!ok.is_error);
+    const broken = try reg.execute(arena, io, testCall("bash", "{broken"));
+    try std.testing.expect(broken.is_error);
+    try std.testing.expect(reg.takeTodoUpdate() == null);
 }

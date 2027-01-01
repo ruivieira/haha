@@ -40,6 +40,10 @@ pub const Theme = struct {
     link: Style = .{},
     border: Style = .{},
     faint: Style = .{},
+    todo_completed: Style = .{},
+    todo_in_progress: Style = .{},
+    todo_pending: Style = .{},
+    todo_cancelled: Style = .{},
     block_bg: Color = .default,
 
     pub fn dark(depth: ColorDepth) Theme {
@@ -52,6 +56,9 @@ pub const Theme = struct {
         const link_style = mkStyle(depth, .{ 0x93, 0xba, 0xed }, 110, .{ .ansi = .{ .n = 4, .bold = false } });
         const ok_style = mkStyle(depth, .{ 0x7c, 0xcd, 0x8e }, 114, .{ .ansi = .{ .n = 2, .bold = true } });
         const danger_style = mkStyle(depth, .{ 0xfb, 0x98, 0x90 }, 210, .{ .ansi = .{ .n = 1, .bold = true } });
+        const in_progress_style = mkStyle(depth, .{ 0xe5, 0xc0, 0x7b }, 179, .{ .ansi = .{ .n = 3, .bold = true } });
+        var cancelled_style = danger_style;
+        cancelled_style.strikethrough = true;
         const border_style = Style{ .fg = faint_style.fg };
         const block_bg: Color = switch (depth) {
             .Truecolor => .{ .rgb = .{ 0x1c, 0x1f, 0x26 } },
@@ -68,6 +75,10 @@ pub const Theme = struct {
             .link = link_style,
             .border = border_style,
             .faint = faint_style,
+            .todo_completed = ok_style,
+            .todo_in_progress = in_progress_style,
+            .todo_pending = quiet_style,
+            .todo_cancelled = cancelled_style,
             .block_bg = block_bg,
         };
     }
@@ -379,10 +390,20 @@ test "theme and ink mapping across depths" {
     try testing.expect(Color.eql(tc.text.fg, tc.ink(.Text).fg));
     try testing.expect(Color.eql(tc.danger.fg, tc.ink(.Danger).fg));
 
+    try testing.expect(Color.eql(tc.ok.fg, tc.todo_completed.fg));
+    try testing.expect(Color.eql(.{ .rgb = .{ 0xe5, 0xc0, 0x7b } }, tc.todo_in_progress.fg));
+    try testing.expect(Color.eql(tc.quiet.fg, tc.todo_pending.fg));
+    try testing.expect(Color.eql(tc.danger.fg, tc.todo_cancelled.fg));
+    try testing.expect(tc.todo_cancelled.strikethrough);
+    try testing.expect(!tc.todo_in_progress.bold);
+
     const a256 = Theme.dark(.Ansi256);
     try expectIndexed(a256.text.fg, 254);
     try expectIndexed(a256.accent.fg, 167);
     try expectIndexed(a256.border.fg, 244);
+    try expectIndexed(a256.todo_in_progress.fg, 179);
+    try expectIndexed(a256.todo_pending.fg, 247);
+    try testing.expect(a256.todo_cancelled.strikethrough);
 
     const a16 = Theme.dark(.Ansi16);
     try testing.expect(isDefaultColor(a16.text.fg));
@@ -394,6 +415,11 @@ test "theme and ink mapping across depths" {
     try testing.expect(a16.ok.bold);
     try expectIndexed(a16.danger.fg, 1);
     try testing.expect(a16.danger.bold);
+    try expectIndexed(a16.todo_in_progress.fg, 3);
+    try testing.expect(a16.todo_in_progress.bold);
+    try testing.expect(a16.todo_pending.dim);
+    try expectIndexed(a16.todo_cancelled.fg, 1);
+    try testing.expect(a16.todo_cancelled.strikethrough);
 
     const none = Theme.dark(.None);
     try testing.expect(isDefaultColor(none.text.fg));

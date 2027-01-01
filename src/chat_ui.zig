@@ -13,6 +13,7 @@ const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
 const tool = @import("tool.zig");
+const todo = @import("todo.zig");
 const tui = @import("tui.zig");
 const ui = @import("ui.zig");
 
@@ -135,6 +136,7 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
             .annotation = e.annotation,
             .is_error = e.is_error,
         } },
+        .TodoList => |e| .{ .TodoList = .{ .items = e.items } },
         .AssistantStart => .AssistantStart,
         .CompactionStarted => |e| .{ .CompactionStarted = .{
             .before_tokens = e.before_tokens,
@@ -175,6 +177,9 @@ pub fn handleEvent(s: *ui.UiState, ev: tui.Event, ch: *ChatChannel) tui.Action {
             if (key.matches('o', .{ .ctrl = true })) {
                 _ = s.toggleFocusedBlock();
                 return .Redraw;
+            }
+            if (key.matches('t', .{ .ctrl = true })) {
+                if (s.toggleTodos()) return .Redraw;
             }
         },
         .mouse => |m| {
@@ -1301,4 +1306,48 @@ test "chat ui drain processes queued done without a wake" {
     const d2 = drainUiQueue(&state, &q, a);
     try std.testing.expect(!d2.changed);
     try std.testing.expect(!d2.quit);
+}
+
+test "chat ui ctrl-t toggles todos only when the list is non-empty" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+
+    // Empty list: the key passes through without toggling.
+    const empty_act = handleEvent(&s, keyEvent('t', .{ .ctrl = true }), &ch);
+    try std.testing.expect(empty_act != .Quit);
+    try std.testing.expect(!s.todos_hidden);
+
+    const items = [_]todo.Item{
+        .{ .content = "a", .status = .pending },
+        .{ .content = "b", .status = .completed },
+    };
+    _ = ui.onMsg(&s, .{ .TodoList = .{ .items = &items } });
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('t', .{ .ctrl = true }), &ch));
+    try std.testing.expect(s.todos_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, " · todos 1/2 · Ctrl+T") != null);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent('t', .{ .ctrl = true }), &ch));
+    try std.testing.expect(!s.todos_hidden);
+    try std.testing.expect(std.mem.indexOf(u8, s.prompt.hint, "todos ") == null);
+}
+
+test "chat ui event_msg maps TodoList and clones items" {
+    const a = std.testing.allocator;
+    const items = [_]todo.Item{
+        .{ .content = "a", .status = .pending },
+        .{ .content = "b", .status = .completed },
+    };
+    const msg = eventMsg(.{ .TodoList = .{ .items = &items } });
+    switch (msg) {
+        .TodoList => |m| {
+            try std.testing.expectEqual(@as(usize, 2), m.items.len);
+            try std.testing.expectEqualStrings("a", m.items[0].content);
+            const cloned = try msg.clone(a);
+            var owned = cloned;
+            owned.deinit(a);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }
