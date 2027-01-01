@@ -30,6 +30,44 @@ fn terminateChildTree(io: std.Io, child: *std.process.Child) void {
     }
 }
 
+fn statusToTerm(status: u32) std.process.Child.Term {
+    if (std.posix.W.IFEXITED(status)) return .{ .exited = std.posix.W.EXITSTATUS(status) };
+    if (std.posix.W.IFSIGNALED(status)) return .{ .signal = std.posix.W.TERMSIG(status) };
+    if (std.posix.W.IFSTOPPED(status)) return .{ .stopped = std.posix.W.STOPSIG(status) };
+    return .{ .unknown = status };
+}
+
+fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
+    if (child.stdin) |stdin| {
+        stdin.close(io);
+        child.stdin = null;
+    }
+    if (child.stdout) |stdout| {
+        stdout.close(io);
+        child.stdout = null;
+    }
+    if (child.stderr) |stderr| {
+        stderr.close(io);
+        child.stderr = null;
+    }
+}
+
+fn pollReapChild(child: *std.process.Child) ?std.process.Child.Term {
+    const pid = child.id orelse return null;
+    var status: if (builtin.link_libc) c_int else i32 = undefined;
+    const rc = std.posix.system.waitpid(@intCast(pid), &status, std.posix.W.NOHANG);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {
+            if (rc == 0) return null;
+            const status_i32: i32 = @intCast(status);
+            const term = statusToTerm(@bitCast(status_i32));
+            child.id = null;
+            return term;
+        },
+        else => return null,
+    }
+}
+
 pub const BASH_TOOL_NAME: []const u8 = "bash";
 pub const BASH_TIMEOUT_NS: u64 = 120_000_000_000;
 pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16_384;
@@ -1219,6 +1257,7 @@ pub const Registry = struct {
             return null;
         };
         var child_alive = true;
+        defer closeChildPipes(io, &child);
         defer if (child_alive) terminateChildTree(io, &child);
 
         var mr_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -1275,14 +1314,53 @@ pub const Registry = struct {
             };
         }
 
+        var waited_term: ?std.process.Child.Term = null;
         if (!cancelled and !timed_out) {
-            const term = child.wait(io) catch |err| {
+            if (comptime is_posix_group) {
+                while (true) {
+                    if (token.cancelled()) {
+                        cancelled = true;
+                        terminateChildTree(io, &child);
+                        child_alive = false;
+                        break;
+                    }
+                    if (deadline_ns) |deadline| {
+                        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+                        if (now_ns >= deadline) {
+                            timed_out = true;
+                            terminateChildTree(io, &child);
+                            child_alive = false;
+                            break;
+                        }
+                    }
+                    if (streams_done) {
+                        if (pollReapChild(&child)) |term| {
+                            waited_term = term;
+                            child_alive = false;
+                            break;
+                        }
+                    }
+                    var step_ns: u64 = 20_000_000;
+                    if (deadline_ns) |deadline| {
+                        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+                        if (now_ns >= deadline) continue;
+                        const remaining: i96 = deadline - now_ns;
+                        const remaining_u: u64 = @intCast(@min(remaining, @as(i96, std.math.maxInt(u64))));
+                        if (remaining_u < step_ns) step_ns = remaining_u;
+                        if (step_ns == 0) step_ns = 1;
+                    }
+                    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(@intCast(step_ns)), .awake) catch {};
+                }
+            } else {
+                const waited = child.wait(io) catch |err| {
+                    child_alive = false;
+                    setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+                    return null;
+                };
                 child_alive = false;
-                setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
-                return null;
-            };
-            child_alive = false;
-            switch (term) {
+                waited_term = waited;
+            }
+            if (waited_term) |term| switch (term) {
                 .exited => |code| {
                     status_val = janet.number(@floatFromInt(code));
                 },
@@ -1294,7 +1372,7 @@ pub const Registry = struct {
                     stopped = true;
                 },
                 .unknown => {},
-            }
+            };
         }
 
         stdout_slice = mr.toOwnedSlice(0) catch "";
@@ -4101,4 +4179,69 @@ test "host run kills the process group on cancellation and timeout" {
     try expectContains(tmo.text, "\"timed-out\":true");
     std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .awake) catch {};
     try std.testing.expect(!fileExists(io, timeout_path));
+}
+
+test "host run keeps checking timeout and cancel after output pipes close" {
+    if (!is_posix_group) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    // Timeout after stdout/stderr close immediately.
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+    const source =
+        \\(haha/register-tool
+        \\  {:name "closed-pipes-timeout"
+        \\   :description "Timeout after pipes close"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input]
+        \\     (def res (haha/run "exec 1>&- 2>&-; sleep 2" {:timeout 0.05}))
+        \\     {:text (haha/json/encode res) :output "out"})})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("closed-pipes-timeout source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const start_t = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const tmo = try reg.execute(arena, io, testCall("closed-pipes-timeout", "{}"));
+    const end_t = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectContains(tmo.text, "\"timed-out\":true");
+    try std.testing.expect(end_t - start_t < 1_000_000_000);
+
+    // Cancel after stdout/stderr close immediately.
+    var cancelled_flag = std.atomic.Value(bool).init(false);
+    const CancelCtx = struct {
+        flag: *std.atomic.Value(bool),
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.flag.load(.acquire);
+        }
+    };
+    var cancel_ctx = CancelCtx{ .flag = &cancelled_flag };
+    var reg2 = try Registry.init(arena, io, .{});
+    defer reg2.deinit();
+    reg2.setCancelToken(.{ .ctx = &cancel_ctx, .is_cancelled = CancelCtx.cancelled });
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, out: *?ToolOutcome, elapsed: *i96, start: i96) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("bash", "{\"command\":\"exec 1>&- 2>&-; sleep 2\"}")) catch null;
+            elapsed.* = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - start;
+        }
+    };
+    var cancel_outcome: ?ToolOutcome = null;
+    var elapsed: i96 = 0;
+    const start_c = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg2, arena, &cancel_outcome, &elapsed, start_c });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    cancelled_flag.store(true, .release);
+    thread.join();
+    const out = cancel_outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(out.is_error);
+    try expectContains(out.text, "Cancelled");
+    try std.testing.expect(elapsed < 1_000_000_000);
 }
