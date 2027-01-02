@@ -212,6 +212,7 @@ const Task = struct {
     slot_held: bool = false,
     stop_requested: bool = false,
     foreground_waiters: usize = 0,
+    readers: usize = 0,
     cancelled: bool = false,
     is_error: bool = false,
     stats: subagent.Stats = .{},
@@ -634,6 +635,10 @@ pub const TaskManager = struct {
                         self.mutex.unlock(self.io);
                         return replyErr(allocator, "task '{s}' is still awaited by a foreground caller", .{id_trim});
                     }
+                    if (self.tasks.items[i].readers > 0) {
+                        self.mutex.unlock(self.io);
+                        return replyErr(allocator, "task '{s}' is still in use", .{id_trim});
+                    }
                     old_task = self.tasks.orderedRemove(i);
                     continue;
                 }
@@ -936,6 +941,7 @@ pub const TaskManager = struct {
                 .{ .key = "annotation", .value = .{ .string = "" } },
             });
         }
+        task.readers += 1;
         task.stop_requested = true;
         task.control.cancel();
         if (self.sink.cancel_ask) |f| f(self.sink.ctx, task.id);
@@ -956,6 +962,7 @@ pub const TaskManager = struct {
             };
         }
         done = task.completed;
+        task.readers -= 1;
         self.mutex.unlock(self.io);
         const text = std.fmt.allocPrint(allocator, "Stop requested for {s}.{s}", .{ id, if (done) "" else " Still running." }) catch return replyErr(allocator, "out of memory", .{});
         return replyOk(allocator, &.{
@@ -1014,7 +1021,7 @@ pub const TaskManager = struct {
         while (i > 0) {
             i -= 1;
             if (std.mem.eql(u8, self.tasks.items[i].id, id)) {
-                if (!self.tasks.items[i].completed or self.tasks.items[i].foreground_waiters > 0) {
+                if (!self.tasks.items[i].completed or self.tasks.items[i].foreground_waiters > 0 or self.tasks.items[i].readers > 0) {
                     self.mutex.unlock(self.io);
                     return false;
                 }
@@ -2737,6 +2744,159 @@ test "task manager keeps completed tasks alive for foreground waiters" {
     var resumed = try okReplyJson(a, manager.handleRun(a, resume_json));
     defer resumed.deinit();
     try expectContains(resumed.value.object.get("text").?.string, "resumed");
+}
+
+test "task manager keeps completed tasks alive for stop readers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-30", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const plain_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, plain_body);
+    var reply = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"fg\",\"prompt\":\"work\"}"));
+    defer reply.deinit();
+    const id = try a.dupe(u8, reply.value.object.get("task-id").?.string);
+
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id)) task.readers = 1;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    try std.testing.expect(!manager.deleteTask(id));
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id)) task.readers = 0;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    try std.testing.expect(manager.deleteTask(id));
+
+    // Resume replacement is guarded by the same reader count.
+    var reply2 = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"fg2\",\"prompt\":\"work\"}"));
+    defer reply2.deinit();
+    const id2 = try a.dupe(u8, reply2.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, "chat-30", id2);
+    const record = checkpoint.Record{
+        .task_id = id2,
+        .owner = OWNER,
+        .description = "fg2",
+        .prompt = "old",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, ckpt, record);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id2)) task.readers = 1;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    const resume_json = try std.fmt.allocPrint(a, "{{\"resume\":\"{s}\",\"prompt\":\"finish\"}}", .{id2});
+    const guard_err = try errReplyText(a, manager.handleRun(a, resume_json));
+    try expectContains(guard_err, "still in use");
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        for (manager.tasks.items) |task| {
+            if (std.mem.eql(u8, task.id, id2)) task.readers = 0;
+        }
+        manager.mutex.unlock(manager.io);
+    }
+    const resumed_body =
+        \\data: {"choices":[{"delta":{"content":"resumed"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200, resumed_body);
+    var resumed = try okReplyJson(a, manager.handleRun(a, resume_json));
+    defer resumed.deinit();
+    try expectContains(resumed.value.object.get("text").?.string, "resumed");
+}
+
+test "task manager concurrent stop waiter and delete are safe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, "chat-31", sink_state.sink());
+    defer manager.deinit();
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const StopCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        id: []const u8 = "",
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        reply: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.reply = self.manager.handleStop(self.allocator, self.id);
+            self.done.store(true, .release);
+        }
+    };
+    var iter: usize = 0;
+    while (iter < 4) : (iter += 1) {
+        http_client.stubReset(0);
+        http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+        var receipt = try okReplyJson(a, manager.handleRun(a,
+            \\{"description":"stop me","prompt":"work","background":true}
+        ));
+        defer receipt.deinit();
+        const id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+        try std.testing.expect(waitForTaskStatus(manager, id, .running, 2000));
+        var stop_ctx = StopCtx{ .manager = manager, .allocator = a, .id = id };
+        const stop_thread = try std.Thread.spawn(.{}, StopCtx.run, .{&stop_ctx});
+        var deleted = false;
+        while (!stop_ctx.done.load(.acquire)) {
+            if (manager.deleteTask(id)) {
+                deleted = true;
+                break;
+            }
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        stop_thread.join();
+        if (!deleted) {
+            try std.testing.expect(waitForTaskStatus(manager, id, .cancelled, 2000));
+            try std.testing.expect(manager.deleteTask(id));
+        }
+    }
 }
 
 test "task manager listInfos releases the lock and frees partial infos on OOM" {
