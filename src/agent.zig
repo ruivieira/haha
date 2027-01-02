@@ -647,7 +647,7 @@ fn applyReply(
                     .is_error = true,
                 };
             } else {
-                outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };
+                outcome = registry.executeWithApprovedScopes(allocator, io, exec_call, scopes.scopes) catch return .{ .err = oomError() };
             }
         } else {
             outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };

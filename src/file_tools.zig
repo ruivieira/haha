@@ -4,6 +4,7 @@
 //! validate arguments and convert the returned `ToolResult` into Janet data.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const edit_helpers = @import("edit_helpers.zig");
 const fuzzy_replace = @import("fuzzy_replace.zig");
 const plan = @import("plan.zig");
@@ -332,6 +333,16 @@ pub fn readTool(
     limit: i64,
 ) !ToolResult {
     const path = try resolvePath(allocator, io, cwd, home, raw_path);
+    return readResolved(allocator, io, path, offset, limit);
+}
+
+pub fn readResolved(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    offset: i64,
+    limit: i64,
+) !ToolResult {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => {
             return errorFmt(allocator, "error: path not found: {s}", .{path});
@@ -415,15 +426,16 @@ fn preserveTrailingNewline(
 var append_mutex: std.Io.Mutex = .init;
 
 fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
-    var permissions: std.Io.File.Permissions = .default_file;
+    var permissions: ?std.Io.File.Permissions = null;
     if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| {
         if (stat.kind == .file) permissions = stat.permissions;
     } else |_| {}
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
-        .permissions = permissions,
+        .permissions = permissions orelse .default_file,
         .replace = true,
     });
     defer atomic.deinit(io);
+    if (permissions) |mode| try atomic.file.setPermissions(io, mode);
     try atomic.file.writeStreamingAll(io, data);
     try atomic.replace(io);
 }
@@ -439,6 +451,18 @@ pub fn writeTool(
     plan_path: ?[]const u8,
 ) !ToolResult {
     const path = try resolvePath(allocator, io, cwd, home, raw_path);
+    return writeResolved(allocator, io, cwd, path, content, append, plan_path);
+}
+
+pub fn writeResolved(
+    allocator: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+    content: []const u8,
+    append: bool,
+    plan_path: ?[]const u8,
+) !ToolResult {
     if (plan_path) |pp| {
         if (!plan.samePlanPath(allocator, io, cwd, path, pp)) {
             return errorResult(plan.PLAN_WRITE_RESTRICTED);
@@ -460,6 +484,9 @@ pub fn writeTool(
     defer if (payload.owned) |owned| allocator.free(owned);
 
     if (append) {
+        if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| {
+            if (stat.kind != .file) return errorResult("error: path is not a regular file");
+        } else |_| {}
         append_mutex.lockUncancelable(io);
         defer append_mutex.unlock(io);
         var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
@@ -538,10 +565,30 @@ pub fn editTool(
     plan_path: ?[]const u8,
 ) !ToolResult {
     const path = try resolvePath(allocator, io, cwd, home, raw_path);
+    return editResolved(allocator, io, cwd, path, old_string, new_string, replace_all, plan_path);
+}
+
+pub fn editResolved(
+    allocator: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+    old_string: []const u8,
+    new_string: []const u8,
+    replace_all: bool,
+    plan_path: ?[]const u8,
+) !ToolResult {
     if (plan_path) |pp| {
         if (!plan.samePlanPath(allocator, io, cwd, path, pp)) {
             return errorResult(plan.PLAN_WRITE_RESTRICTED);
         }
+    }
+
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+        return errorFmt(allocator, "read error: {s}", .{@errorName(err)});
+    };
+    if (stat.kind != .file) {
+        return errorResult("error: path is not a regular file");
     }
 
     const before = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(MAX_EDIT_FILE_BYTES)) catch |err| {
@@ -751,6 +798,39 @@ test "file tools write creates parents appends preserves newline and guard" {
     try testing.expectEqualStrings("0 bytes", rel.annotation);
     const rel_data = try tmp.dir.readFile(io, "rel.txt", &buf);
     try testing.expectEqualStrings("", rel_data);
+
+    const append_dir = try writeTool(arena, io, root, "/home/u", root, "x", true, null);
+    try testing.expect(append_dir.is_error);
+    try testing.expectEqualStrings("error: path is not a regular file", append_dir.text);
+    const append_dev = try writeTool(arena, io, root, "/home/u", "/dev/null", "x", true, null);
+    try testing.expect(append_dev.is_error);
+    try testing.expectEqualStrings("error: path is not a regular file", append_dev.text);
+}
+
+test "file tools overwrite and edit preserve existing file permissions" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const root = try tempPath(arena, &tmp);
+    const path = try std.fs.path.join(arena, &.{ root, "mode.txt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "data\n" });
+    const mode = std.Io.File.Permissions.fromMode(0o640);
+    try std.Io.Dir.cwd().setFilePermissions(io, path, mode, .{});
+    const expected_mode = mode.toMode() & 0o777;
+
+    const overwritten = try writeTool(arena, io, root, "/home/u", path, "updated", false, null);
+    try testing.expect(!overwritten.is_error);
+    const after_write = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expectEqual(expected_mode, after_write.permissions.toMode() & 0o777);
+
+    const edited = try editTool(arena, io, root, "/home/u", path, "updated", "edited", false, null);
+    try testing.expect(!edited.is_error);
+    const after_edit = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expectEqual(expected_mode, after_edit.permissions.toMode() & 0o777);
 }
 
 test "file tools write and edit respect the active plan guard" {
@@ -817,6 +897,10 @@ test "file tools edit fuzzy crlf shift stats and errors" {
     const empty_old = try editTool(arena, io, root, "/home/u", path, "", "z", false, null);
     try testing.expect(empty_old.is_error);
     try testing.expectEqualStrings(fuzzy_replace.EMPTY_OLD_STRING, empty_old.text);
+
+    const non_regular = try editTool(arena, io, root, "/home/u", "/dev/null", "a", "b", false, null);
+    try testing.expect(non_regular.is_error);
+    try testing.expectEqualStrings("error: path is not a regular file", non_regular.text);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "approx.txt", .data = "fn h() {\n    validate();\n    process();\n    save();\n    log();\n    respond();\n}" });
     const approx_path = try std.fs.path.join(arena, &.{ root, "approx.txt" });

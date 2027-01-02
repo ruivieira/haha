@@ -535,7 +535,8 @@ fn escapeNormalized(a: Allocator, content: []const u8, unescaped_find: []const u
 fn contextAware(a: Allocator, content: []const u8, find: []const u8) !Candidates {
     const content_lines = try splitLines(a, content);
     var find_lines = try splitLines(a, find);
-    if (find_lines.len > 0 and find_lines[find_lines.len - 1].len == 0) {
+    const find_ends_with_newline = find_lines.len > 0 and find_lines[find_lines.len - 1].len == 0;
+    if (find_ends_with_newline) {
         find_lines = find_lines[0 .. find_lines.len - 1];
     }
     if (find_lines.len < CONTEXT_AWARE_LINE_MIN) return &.{};
@@ -561,7 +562,12 @@ fn contextAware(a: Allocator, content: []const u8, find: []const u8) !Candidates
             }
         }
         if (total == 0 or matching * CONTEXT_AWARE_MATCH_RATIO_DEN >= total * CONTEXT_AWARE_MATCH_RATIO_NUM) {
-            try results.append(a, try joinLines(a, content_lines, i, find_lines.len));
+            const joined = try joinLines(a, content_lines, i, find_lines.len);
+            if (find_ends_with_newline and i + find_lines.len < content_lines.len) {
+                try results.append(a, try std.mem.concat(a, u8, &.{ joined, "\n" }));
+            } else {
+                try results.append(a, joined);
+            }
         }
     }
     return results.toOwnedSlice(a);
@@ -591,8 +597,12 @@ fn spanOrder(_: void, lhs: Span, rhs: Span) bool {
 
 fn collectSpans(a: Allocator, content: []const u8, candidates: Candidates) ![]Span {
     var all: std.ArrayList(Span) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+    defer seen.deinit();
     for (candidates) |matched| {
         if (matched.len == 0) continue;
+        if (seen.contains(matched)) continue;
+        try seen.put(matched, {});
         const at = try occurrences(a, content, matched);
         for (at) |start| {
             try all.append(a, .{ .start = start, .len = matched.len, .matched = matched });
@@ -1038,4 +1048,30 @@ test "fuzzy replace reports the applied text after escape normalization" {
     try testing.expectEqual(@as(usize, 1), res.ok.applied.len);
     try testing.expectEqualStrings("say(\"a\")", res.ok.applied[0].old);
     try testing.expectEqualStrings("say(\"x\ny\")", res.ok.applied[0].new);
+}
+
+test "fuzzy replace consumes trailing newline in context-aware matches" {
+    try expectReplace(
+        "header\na\nb\nc\nSTALE\ne\nf\ng\ntail\n",
+        "a\nb\nc\nWRONG\ne\nf\ng\n",
+        "A\nB\nC\nD\nE\nF\nG\n",
+        false,
+        "header\nA\nB\nC\nD\nE\nF\nG\ntail\n",
+    );
+}
+
+test "fuzzy replace deduplicates identical candidate matches" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var content: std.ArrayList(u8) = .empty;
+    var expected: std.ArrayList(u8) = .empty;
+    for (0..200) |_| {
+        try content.appendSlice(arena, "  a\n  b\n");
+        try expected.appendSlice(arena, "  x\n  y\n");
+    }
+    const res = try replace(arena, content.items, "a\nb", "x\ny", true);
+    try testing.expectEqual(@as(usize, 200), res.ok.count);
+    try testing.expectEqualStrings(expected.items, res.ok.content);
 }

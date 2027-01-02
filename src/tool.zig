@@ -251,6 +251,7 @@ const ActiveContext = struct {
     timeout_seconds: ?f64,
     invocation_id: []const u8 = "",
     plan_path: ?[]const u8 = null,
+    approved_file_path: ?[]const u8 = null,
     cancel_token: CancelToken = .{},
     audience: u8 = Audience.model,
     subagent_options: config.SubagentConfig = .{},
@@ -835,6 +836,19 @@ pub const Registry = struct {
     }
 
     pub fn execute(self: *Registry, allocator: std.mem.Allocator, io: std.Io, call: provider.ToolCall) !ToolOutcome {
+        return self.executeWithApprovedScopes(allocator, io, call, null);
+    }
+
+    /// Execute a tool call using the resolved scope paths that passed the
+    /// permission check, so file tools do not resolve their raw arguments a
+    /// second time after approval.
+    pub fn executeWithApprovedScopes(
+        self: *Registry,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        call: provider.ToolCall,
+        approved_scopes: ?[]const []const u8,
+    ) !ToolOutcome {
         self.runtime.enter();
         defer self.runtime.exit();
         self.clearPendingTodo();
@@ -871,6 +885,11 @@ pub const Registry = struct {
             .plan_path = self.plan_path,
             .cancel_token = self.cancel_token,
         };
+        if (approved_scopes) |scopes| {
+            if (isFilePathScopeTool(tool.name) and scopes.len == 1) {
+                active.approved_file_path = scopes[0];
+            }
+        }
         const previous_active = self.active;
         self.active = &active;
         defer self.active = previous_active;
@@ -1755,6 +1774,16 @@ pub const Registry = struct {
         return self.plan_path;
     }
 
+    fn activeApprovedFilePath(self: *Registry) ?[]const u8 {
+        if (self.active) |active| return active.approved_file_path;
+        return null;
+    }
+
+    fn fileToolPath(self: *Registry, allocator: std.mem.Allocator, raw_path: []const u8) ![]const u8 {
+        if (self.activeApprovedFilePath()) |approved| return approved;
+        return file_tools.resolvePath(allocator, self.ioFor(), self.activeCwd(), self.activeHome(), raw_path);
+    }
+
     fn activeCwd(self: *Registry) []const u8 {
         if (self.active) |active| return active.cwd;
         return self.cwd;
@@ -2019,12 +2048,14 @@ pub const Registry = struct {
             ),
         };
         const allocator = self.allocatorFor();
-        const result = file_tools.readTool(
+        const resolved_path = self.fileToolPath(allocator, path) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const result = file_tools.readResolved(
             allocator,
             self.ioFor(),
-            self.activeCwd(),
-            self.activeHome(),
-            path,
+            resolved_path,
             offset,
             limit,
         ) catch {
@@ -2058,12 +2089,15 @@ pub const Registry = struct {
             .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'append': expected boolean", .{}),
         };
         const allocator = self.allocatorFor();
-        const result = file_tools.writeTool(
+        const resolved_path = self.fileToolPath(allocator, path) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const result = file_tools.writeResolved(
             allocator,
             self.ioFor(),
             self.activeCwd(),
-            self.activeHome(),
-            path,
+            resolved_path,
             content,
             append,
             self.activePlanPath(),
@@ -2103,12 +2137,15 @@ pub const Registry = struct {
             .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'replace_all': expected boolean", .{}),
         };
         const allocator = self.allocatorFor();
-        const result = file_tools.editTool(
+        const resolved_path = self.fileToolPath(allocator, path) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        const result = file_tools.editResolved(
             allocator,
             self.ioFor(),
             self.activeCwd(),
-            self.activeHome(),
-            path,
+            resolved_path,
             old_string,
             new_string,
             replace_all,
@@ -4828,6 +4865,50 @@ test "file tool permission scopes resolve relative tilde and dotdot paths" {
     const write_scopes = (try reg.callScopes(arena, testCall("write", write_args))).?;
     const etc_write = try std.fs.path.join(arena, &.{ root, "etc", "write.txt" });
     try std.testing.expectEqualStrings(etc_write, write_scopes.scopes[0]);
+}
+
+test "approved file scopes pin execution to the checked path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tempAbsPath(arena, &tmp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "public.txt", .data = "public\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private.txt", .data = "private\n" });
+    try tmp.dir.symLink(io, "public.txt", "alias.txt", .{});
+
+    var reg = try Registry.init(arena, io, .{ .cwd = root });
+    defer reg.deinit();
+
+    const public_path = try std.fs.path.join(arena, &.{ root, "public.txt" });
+    const read_args = "{\"path\":\"alias.txt\",\"offset\":1,\"limit\":0}";
+    const read_scopes = (try reg.callScopes(arena, testCall("read", read_args))).?;
+    try std.testing.expectEqualStrings(public_path, read_scopes.scopes[0]);
+
+    const write_args = "{\"path\":\"alias.txt\",\"content\":\"replaced\"}";
+    const write_scopes = (try reg.callScopes(arena, testCall("write", write_args))).?;
+    try std.testing.expectEqualStrings(public_path, write_scopes.scopes[0]);
+
+    // Retarget the symlink after the paths were approved.
+    try tmp.dir.deleteFile(io, "alias.txt");
+    try tmp.dir.symLink(io, "private.txt", "alias.txt", .{});
+
+    const pinned_read = try reg.executeWithApprovedScopes(arena, io, testCall("read", read_args), read_scopes.scopes);
+    try std.testing.expect(!pinned_read.is_error);
+    try std.testing.expectEqualStrings("1: public", pinned_read.text);
+
+    const pinned_write = try reg.executeWithApprovedScopes(arena, io, testCall("write", write_args), write_scopes.scopes);
+    try std.testing.expect(!pinned_write.is_error);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("replaced\n", try tmp.dir.readFile(io, "public.txt", &buf));
+    try std.testing.expectEqualStrings("private\n", try tmp.dir.readFile(io, "private.txt", &buf));
+
+    // Without approved scopes, execution resolves the raw path again.
+    const raw_read = try reg.execute(arena, io, testCall("read", read_args));
+    try std.testing.expect(!raw_read.is_error);
+    try std.testing.expectEqualStrings("1: private", raw_read.text);
 }
 
 const READ_OFFSET_HINT = "Use offset=1 for the top of the file";
