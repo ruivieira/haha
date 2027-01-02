@@ -334,7 +334,6 @@ pub const State = struct {
         is_error: bool,
     ) void {
         const view = self.ensureView(task_id, description, "", "") orelse return;
-        view.scroll_back = 0;
         switch (kind) {
             .assistant_start => {
                 view.active_text = null;
@@ -891,6 +890,9 @@ test "task ui task tab scrolls back through earlier rows" {
     try std.testing.expect(!app.contains("notice-0"));
     state.scrollTab("t-scroll", 100);
     try std.testing.expect(state.viewFor("t-scroll").?.scroll_back > 0);
+    const scrolled = state.viewFor("t-scroll").?.scroll_back;
+    state.onAgentEvent("t-scroll", "d", .notice, "", "", "notice-12", "", "", false);
+    try std.testing.expectEqual(scrolled, state.viewFor("t-scroll").?.scroll_back);
     try app.drawWith(&ctx, DrawCtx.draw);
     try std.testing.expect(app.contains("notice-0"));
     try std.testing.expect(!app.contains("notice-11"));
