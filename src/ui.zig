@@ -2045,7 +2045,11 @@ pub fn draw(s: *UiState, win: vaxis.Window, th: tui.Theme, now: u64) void {
     if (s.task_ui.tab_id) |task_id| {
         task_ui.drawTaskTab(&s.task_ui, transcript, th, task_id);
     } else if (s.task_ui.picker_open) {
-        task_ui.drawPicker(&s.task_ui, transcript, th, @intCast(now / 1_000_000_000));
+        const picker_now: i64 = if (s.task_manager) |manager|
+            manager.nowSeconds()
+        else
+            @intCast(now / 1_000_000_000);
+        task_ui.drawPicker(&s.task_ui, transcript, th, picker_now);
     } else {
         var i = start;
         while (i < end) : (i += 1) {

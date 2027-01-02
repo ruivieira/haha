@@ -243,6 +243,10 @@ pub const TaskManager = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn nowSeconds(self: *TaskManager) i64 {
+        return self.now();
+    }
+
     pub fn bridge(self: *TaskManager) tool.SubagentBridge {
         return .{
             .ctx = @ptrCast(self),

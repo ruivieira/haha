@@ -18,6 +18,7 @@ const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
 const tasks = @import("tasks.zig");
+const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
 const todo = @import("todo.zig");
 const tui = @import("tui.zig");
@@ -3137,4 +3138,79 @@ test "chat ui PageUp scrolls the active task tab without moving the transcript" 
     try std.testing.expectEqual(@as(usize, 0), s.task_ui.viewFor("t-tab").?.scroll_back);
     try std.testing.expectEqual(@as(u64, 5), s.scroll);
     try std.testing.expect(!s.follow_tail);
+}
+
+test "chat ui task picker elapsed time uses the task manager wall clock" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    var clock = test_support.FakeClock.init(1000);
+    var runtime = tasks.fallbackRuntime(cfg, base, registry.permissions);
+    runtime.clock = clock.clock();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const manager = try tasks.TaskManager.init(a, std.testing.io, runtime, "chat-picker-clock", .{});
+    defer manager.deinit();
+    switch (manager.handleRun(a, "{\"description\":\"running\",\"prompt\":\"work\",\"background\":true}")) {
+        .ok => |json| a.free(json),
+        .err => return error.TestUnexpectedResult,
+    }
+    var waited: u64 = 0;
+    var running = false;
+    while (waited < 2000 and !running) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer tasks.freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running and info.started_at != null) running = true;
+        }
+        if (!running) std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(running);
+    clock.seconds = 1005;
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    s.task_ui.openPicker();
+    try std.testing.expect(s.task_ui.picker_open);
+    var app = tui.TestApp(ui.UiMsg).new(a, 80, 24);
+    defer app.deinit();
+    try app.drawWith(&s, ui.draw);
+    try std.testing.expect(app.contains("5.0s"));
 }
