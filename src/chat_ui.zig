@@ -478,7 +478,7 @@ pub const TuiSink = struct {
             .duration_ns = update.duration_ns,
             .stats = update.stats,
             .is_error = update.is_error,
-            .call_id = self.dup(update.call_id),
+            .invocation_id = self.dup(update.invocation_id),
         } });
     }
 
@@ -559,6 +559,7 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
             .id = e.id,
             .name = e.name,
             .summary = e.summary,
+            .invocation_id = e.invocation_id,
         } },
         .ToolResult => |e| .{ .ToolResult = .{
             .id = e.id,
@@ -3602,7 +3603,7 @@ test "chat ui task snapshot keeps completed status over a delayed running event"
     defer s.deinit();
     s.setTaskManager(manager);
     s.configureLive(true, 2);
-    _ = ui.onMsg(&s, .{ .ToolCall = .{ .id = "call-quick", .name = "task", .summary = "quick" } });
+    _ = ui.onMsg(&s, .{ .ToolCall = .{ .id = "call-quick", .name = "task", .summary = "quick", .invocation_id = "inv-quick" } });
     _ = ui.onMsg(&s, .{ .TaskAgentEvent = .{
         .task_id = id,
         .description = "quick",
@@ -3627,7 +3628,7 @@ test "chat ui task snapshot keeps completed status over a delayed running event"
         .duration_ns = 0,
         .stats = .{},
         .is_error = false,
-        .call_id = "call-quick",
+        .invocation_id = "inv-quick",
     } });
     const view = s.task_ui.viewFor(id) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(tasks.TaskStatus.done, view.status);

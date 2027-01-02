@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Per-task live rows now render under the spawning task tool block instead of a shared transcript tail region, so concurrent task output is no longer interleaved or detached from its task call.
+- Live task rows are keyed by a unique invocation id rather than the provider call id, so reused call ids keep their own rows, and active background task blocks stay visible when a turn fails or `/clear` clears the transcript.
 - Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
 - Shutting down the task manager (process exit or failure teardown) no longer marks running sub-agent tasks as intentional user stops: it cancels them, preserves their checkpoints for resume, and delivers a failed completion result.
 - Task tabs accept steering while the parent prompt is locked and keep their scrollback across new events; delayed status events no longer revive completed live rows, and `allow_background = false` blocks `Ctrl+B`/detach.

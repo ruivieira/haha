@@ -14,7 +14,7 @@ pub const Event = union(enum) {
     ThinkingDelta: struct { text: []const u8 },
     Delta: struct { text: []const u8 },
     ToolPending: struct { id: []const u8, name: []const u8 },
-    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
+    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8, invocation_id: []const u8 = "" },
     ToolResult: struct {
         id: []const u8,
         name: []const u8,
@@ -265,6 +265,13 @@ fn oomError() Error {
 }
 
 const StepOutcome = enum { Done, Continue };
+
+var invocation_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn newInvocationId(allocator: std.mem.Allocator) ![]const u8 {
+    const n = invocation_seq.fetchAdd(1, .monotonic) + 1;
+    return std.fmt.allocPrint(allocator, "inv-{d}", .{n});
+}
 
 fn wireMessages(
     allocator: std.mem.Allocator,
@@ -555,13 +562,17 @@ fn applyReply(
             }
         }
         const info = registry.callInfo(allocator, call) catch return .{ .err = oomError() };
+        const invocation_id = newInvocationId(allocator) catch return .{ .err = oomError() };
         const call_event = Event{ .ToolCall = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
             .name = allocator.dupe(u8, info.name) catch return .{ .err = oomError() },
             .summary = allocator.dupe(u8, info.summary) catch return .{ .err = oomError() },
+            .invocation_id = invocation_id,
         } };
         if (!on_event.call(on_event.ctx, call_event)) return .{ .err = .Cancelled };
 
+        var exec_call = call;
+        exec_call.id = invocation_id;
         var outcome: tool.ToolOutcome = undefined;
         const call_scopes = registry.callScopes(allocator, call) catch return .{ .err = oomError() };
         if (call_scopes) |scopes| {
@@ -636,10 +647,10 @@ fn applyReply(
                     .is_error = true,
                 };
             } else {
-                outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+                outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };
             }
         } else {
-            outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
+            outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };
         }
         if (on_event.control) |ctl| {
             if (ctl.interruptRequested()) interrupted_tools = true;
@@ -3560,4 +3571,75 @@ test "agent run_turn commits a consumed background completion without requeueing
     const unread = try control.takeUnread();
     try std.testing.expectEqual(@as(usize, 0), unread.len);
     try std.testing.expectError(error.TurnClosed, control.pushCompletion("late"));
+}
+
+test "agent apply_reply uses a unique invocation id for repeated provider call ids" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var registry = try tool.Registry.init(arena, io, .{
+        .permissions = .{ .default = .allow },
+        .yolo = true,
+    });
+    defer registry.deinit();
+
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        executed: std.ArrayList([]const u8) = .empty,
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, invocation_id: []const u8) tool.SubagentReply {
+            _ = request_json;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const copy = self.allocator.dupe(u8, invocation_id) catch return .{ .err = "out of memory" };
+            self.executed.append(self.allocator, copy) catch return .{ .err = "out of memory" };
+            const reply = allocator.dupe(u8, "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\"}") catch
+                return .{ .err = "out of memory" };
+            return .{ .ok = reply };
+        }
+    };
+    var capture = Capture{ .allocator = arena };
+    registry.setSubagentBridge(.{ .ctx = &capture, .run_fn = Capture.run });
+
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        event_ids: std.ArrayList([]const u8) = .empty,
+        invocation_ids: std.ArrayList([]const u8) = .empty,
+        fn onEvent(self: *@This(), ev: Event) bool {
+            const event = switch (ev) {
+                .ToolCall => |e| e,
+                else => return true,
+            };
+            const id_copy = self.allocator.dupe(u8, event.id) catch return false;
+            self.event_ids.append(self.allocator, id_copy) catch return false;
+            const invocation_copy = self.allocator.dupe(u8, event.invocation_id) catch return false;
+            self.invocation_ids.append(self.allocator, invocation_copy) catch return false;
+            return true;
+        }
+        fn callback(self: *@This()) EventCallback {
+            return .{ .ctx = @ptrCast(self), .call = callbackFn };
+        }
+        fn callbackFn(ctx: ?*anyopaque, ev: Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.onEvent(ev);
+        }
+    };
+    var ctx = Ctx{ .allocator = arena };
+    var history: std.ArrayList(provider.Message) = .empty;
+    try history.append(arena, .{ .role = "user", .content = "one" });
+    const calls = [_]provider.ToolCall{testCall("call_1", "task", "{\"description\":\"d\",\"prompt\":\"p\"}")};
+    const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
+    _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history, reply, ctx.callback()));
+    _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history, reply, ctx.callback()));
+
+    try std.testing.expectEqual(@as(usize, 2), ctx.event_ids.items.len);
+    try std.testing.expectEqualStrings("call_1", ctx.event_ids.items[0]);
+    try std.testing.expectEqualStrings("call_1", ctx.event_ids.items[1]);
+    try std.testing.expect(ctx.invocation_ids.items[0].len > 0);
+    try std.testing.expect(ctx.invocation_ids.items[1].len > 0);
+    try std.testing.expect(!std.mem.eql(u8, ctx.invocation_ids.items[0], ctx.invocation_ids.items[1]));
+    try std.testing.expectEqual(@as(usize, 2), capture.executed.items.len);
+    try std.testing.expectEqualStrings(ctx.invocation_ids.items[0], capture.executed.items[0]);
+    try std.testing.expectEqualStrings(ctx.invocation_ids.items[1], capture.executed.items[1]);
+    try std.testing.expectEqualStrings("call_1", history.items[2].tool_call_id.?);
+    try std.testing.expectEqualStrings("call_1", history.items[4].tool_call_id.?);
 }

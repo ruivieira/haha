@@ -125,7 +125,7 @@ pub const SubagentReply = union(enum) {
 
 pub const SubagentBridge = struct {
     ctx: ?*anyopaque = null,
-    run_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, call_id: []const u8) SubagentReply = null,
+    run_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, invocation_id: []const u8) SubagentReply = null,
     message_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply = null,
     stop_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, task_id: []const u8) SubagentReply = null,
 };
@@ -232,7 +232,7 @@ const ActiveContext = struct {
     tool_name: []const u8,
     cwd: []const u8,
     timeout_seconds: ?f64,
-    call_id: []const u8 = "",
+    invocation_id: []const u8 = "",
     plan_path: ?[]const u8 = null,
     cancel_token: CancelToken = .{},
     audience: u8 = Audience.model,
@@ -820,7 +820,7 @@ pub const Registry = struct {
             .tool_name = tool.name,
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
-            .call_id = call.id,
+            .invocation_id = call.id,
             .plan_path = self.plan_path,
             .cancel_token = self.cancel_token,
         };
@@ -1824,8 +1824,8 @@ pub const Registry = struct {
             setErr(errbuf, "failed to encode subagent request", .{});
             return null;
         };
-        const call_id: []const u8 = if (self.active) |active| active.call_id else "";
-        return self.subagentReplyToJanet(bridge.ctx, run_fn(bridge.ctx, allocator, request_json, call_id), allocator, errbuf);
+        const invocation_id: []const u8 = if (self.active) |active| active.invocation_id else "";
+        return self.subagentReplyToJanet(bridge.ctx, run_fn(bridge.ctx, allocator, request_json, invocation_id), allocator, errbuf);
     }
 
     fn hostSubagentMessage(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
@@ -4170,11 +4170,11 @@ test "task tool omits subagent_type when resuming and defaults new tasks to rese
     const Capture = struct {
         allocator: std.mem.Allocator,
         last: []const u8 = "",
-        last_call_id: []const u8 = "",
-        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, call_id: []const u8) SubagentReply {
+        last_invocation_id: []const u8 = "",
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, invocation_id: []const u8) SubagentReply {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.last = self.allocator.dupe(u8, request_json) catch "";
-            self.last_call_id = self.allocator.dupe(u8, call_id) catch "";
+            self.last_invocation_id = self.allocator.dupe(u8, invocation_id) catch "";
             const reply = allocator.dupe(u8, "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\"}") catch
                 return .{ .err = "out of memory" };
             return .{ .ok = reply };
@@ -4186,7 +4186,7 @@ test "task tool omits subagent_type when resuming and defaults new tasks to rese
     const resumed = try reg.execute(arena, std.testing.io, testCall("task", "{\"resume\":\"t-1\",\"prompt\":\"p\"}"));
     try std.testing.expect(!resumed.is_error);
     try expectContains(capture.last, "\"resume\":\"t-1\"");
-    try std.testing.expectEqualStrings("call_1", capture.last_call_id);
+    try std.testing.expectEqualStrings("call_1", capture.last_invocation_id);
     try std.testing.expect(std.mem.indexOf(u8, capture.last, "subagent_type") == null);
 
     const fresh = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
@@ -4202,9 +4202,9 @@ test "task tool appends the resume hint only for resumable error results" {
     defer reg.deinit();
     const Fake = struct {
         body: []const u8 = "",
-        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, call_id: []const u8) SubagentReply {
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, invocation_id: []const u8) SubagentReply {
             _ = request_json;
-            _ = call_id;
+            _ = invocation_id;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             const reply = allocator.dupe(u8, self.body) catch return .{ .err = "out of memory" };
             return .{ .ok = reply };

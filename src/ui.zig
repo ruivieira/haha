@@ -47,6 +47,7 @@ pub const Entry = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     summary: []const u8 = "",
+    invocation_id: []const u8 = "",
     output: []const u8 = "",
     annotation: []const u8 = "",
     status: BlockStatus = .Ok,
@@ -98,7 +99,7 @@ pub const UiMsg = union(enum) {
     ThinkingDelta: struct { text: []const u8 },
     Delta: struct { text: []const u8 },
     ToolPending: struct { id: []const u8, name: []const u8 },
-    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8 },
+    ToolCall: struct { id: []const u8, name: []const u8, summary: []const u8, invocation_id: []const u8 = "" },
     ToolResult: struct {
         id: []const u8,
         name: []const u8,
@@ -129,7 +130,7 @@ pub const UiMsg = union(enum) {
         duration_ns: u64,
         stats: subagent.Stats,
         is_error: bool,
-        call_id: []const u8 = "",
+        invocation_id: []const u8 = "",
     },
     TaskAgentEvent: struct {
         task_id: []const u8,
@@ -189,7 +190,9 @@ pub const UiMsg = union(enum) {
                 const name = try allocator.dupe(u8, m.name);
                 errdefer allocator.free(name);
                 const summary = try allocator.dupe(u8, m.summary);
-                break :blk .{ .ToolCall = .{ .id = id, .name = name, .summary = summary } };
+                errdefer allocator.free(summary);
+                const invocation_id = try allocator.dupe(u8, m.invocation_id);
+                break :blk .{ .ToolCall = .{ .id = id, .name = name, .summary = summary, .invocation_id = invocation_id } };
             },
             .ToolResult => |m| blk: {
                 const id = try allocator.dupe(u8, m.id);
@@ -251,7 +254,7 @@ pub const UiMsg = union(enum) {
                 .duration_ns = m.duration_ns,
                 .stats = m.stats,
                 .is_error = m.is_error,
-                .call_id = try allocator.dupe(u8, m.call_id),
+                .invocation_id = try allocator.dupe(u8, m.invocation_id),
             } },
             .TaskAgentEvent => |m| .{ .TaskAgentEvent = .{
                 .task_id = try allocator.dupe(u8, m.task_id),
@@ -315,6 +318,7 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.id);
                 allocator.free(m.name);
                 allocator.free(m.summary);
+                allocator.free(m.invocation_id);
             },
             .ToolResult => |m| {
                 allocator.free(m.id);
@@ -340,7 +344,7 @@ pub const UiMsg = union(enum) {
                 allocator.free(m.description);
                 allocator.free(m.subagent_type);
                 allocator.free(m.model_spec);
-                allocator.free(m.call_id);
+                allocator.free(m.invocation_id);
             },
             .TaskAgentEvent => |m| {
                 allocator.free(m.task_id);
@@ -736,10 +740,33 @@ pub const UiState = struct {
         };
     }
 
-    fn dropEntriesFrom(self: *UiState, start: usize) void {
+    fn entryHasActiveBackgroundTask(self: *const UiState, entry: Entry) bool {
+        if (entry.kind != .Tool or entry.invocation_id.len == 0) return false;
+        if (self.task_ui.viewForInvocation(entry.invocation_id)) |view| {
+            return view.background and (view.status == .running or view.status == .queued);
+        }
+        for (self.task_ui.snapshot) |info| {
+            if (info.invocation_id.len > 0 and std.mem.eql(u8, info.invocation_id, entry.invocation_id)) {
+                return info.background and (info.status == .running or info.status == .queued);
+            }
+        }
+        return false;
+    }
+
+    fn keepActiveTaskEntriesFrom(self: *UiState, start: usize) void {
         if (start >= self.entries.items.len) return;
-        for (self.entries.items[start..]) |entry| freeEntry(self.allocator, entry);
-        self.entries.items.len = start;
+        var write = start;
+        var read = start;
+        while (read < self.entries.items.len) : (read += 1) {
+            const entry = self.entries.items[read];
+            if (self.entryHasActiveBackgroundTask(entry)) {
+                if (write != read) self.entries.items[write] = entry;
+                write += 1;
+            } else {
+                freeEntry(self.allocator, entry);
+            }
+        }
+        self.entries.items.len = write;
     }
 
     fn resetLineCache(self: *UiState) void {
@@ -866,7 +893,7 @@ pub const UiState = struct {
         if (self.active_thinking != null) self.active_thinking = null;
     }
 
-    pub fn onToolCall(self: *UiState, id: []const u8, name: []const u8, summary: []const u8) void {
+    pub fn onToolCall(self: *UiState, id: []const u8, name: []const u8, summary: []const u8, invocation_id: []const u8) void {
         self.finishThinking(true);
         self.closeAssistantEntry();
         var i = self.entries.items.len;
@@ -882,6 +909,9 @@ pub const UiState = struct {
                 const old_summary = entry.summary;
                 entry.summary = dupeString(self.allocator, summary);
                 self.allocator.free(old_summary);
+                const old_invocation_id = entry.invocation_id;
+                entry.invocation_id = dupeString(self.allocator, invocation_id);
+                self.allocator.free(old_invocation_id);
                 entry.status = .Running;
                 entry.pending = false;
                 self.lines_dirty = true;
@@ -895,6 +925,7 @@ pub const UiState = struct {
             .id = dupeString(self.allocator, id),
             .name = dupeString(self.allocator, name),
             .summary = dupeString(self.allocator, summary),
+            .invocation_id = dupeString(self.allocator, invocation_id),
             .status = .Running,
             .expanded = false,
         }) catch @panic("out of memory");
@@ -1084,7 +1115,7 @@ pub const UiState = struct {
         if (self.turn_start) |start| {
             const s_idx: usize = @intCast(start);
             if (s_idx < self.entries.items.len) {
-                self.dropEntriesFrom(s_idx + 1);
+                self.keepActiveTaskEntriesFrom(s_idx + 1);
                 self.lines_dirty = true;
             }
         }
@@ -1112,8 +1143,7 @@ pub const UiState = struct {
     pub fn clearConversation(self: *UiState) void {
         self.repaint = true;
         self.session.clear();
-        for (self.entries.items) |entry| freeEntry(self.allocator, entry);
-        self.entries.clearRetainingCapacity();
+        self.keepActiveTaskEntriesFrom(0);
         self.resetLineCache();
         self.lines_dirty = true;
         self.active_entry = null;
@@ -1358,7 +1388,7 @@ pub const UiState = struct {
             .ThinkingDelta => |m| self.onThinkingDelta(m.text),
             .Delta => |m| self.onDelta(m.text),
             .ToolPending => |m| self.onToolPending(m.id, m.name),
-            .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary),
+            .ToolCall => |m| self.onToolCall(m.id, m.name, m.summary, m.invocation_id),
             .ToolResult => |m| self.onToolResult(m.id, m.name, m.is_error, m.text, m.output, m.annotation),
             .ToolSkipped => |m| self.onToolSkipped(m.id, m.name, m.reason),
             .TodoList => |m| self.onTodoList(m.items),
@@ -1380,7 +1410,7 @@ pub const UiState = struct {
                     .result_text = null,
                     .is_error = m.is_error,
                     .saved = false,
-                    .call_id = m.call_id,
+                    .invocation_id = m.invocation_id,
                 };
                 self.task_ui.updateStatus(info);
                 switch (m.status) {
@@ -1462,6 +1492,7 @@ fn freeEntry(allocator: std.mem.Allocator, entry: Entry) void {
     allocator.free(entry.id);
     allocator.free(entry.name);
     allocator.free(entry.summary);
+    allocator.free(entry.invocation_id);
     allocator.free(entry.output);
     allocator.free(entry.annotation);
 }
@@ -1600,7 +1631,7 @@ fn ensureLines(s: *UiState, width: u16, method: textlib.WidthMethod) void {
                 );
                 entry.body_rows = total;
                 if (s.live_tasks) {
-                    if (s.task_ui.viewForCall(entry.id)) |view| {
+                    if (s.task_ui.viewForInvocation(entry.invocation_id)) |view| {
                         if (view.status == .running or view.status == .queued) {
                             entry.live_total = view.entries.items.len;
                             appendTaskLiveRows(la, &s.lines, idx, view.entries.items, entry.expanded, s.live_lines, w, method);
@@ -4223,9 +4254,9 @@ test "ui renders live sub-agent rows under the task tool block" {
     _ = s.pushEntry(.User, "hello");
     s.configureLive(true, 2);
 
-    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-1", .name = "task", .summary = "look around" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-1", .name = "task", .summary = "look around", .invocation_id = "inv-1" } });
     const make_status = struct {
-        fn make(call_id: []const u8, status: tasks.TaskStatus) UiMsg {
+        fn make(invocation_id: []const u8, status: tasks.TaskStatus) UiMsg {
             return .{ .TaskStatus = .{
                 .id = "t-live",
                 .description = "look around",
@@ -4239,7 +4270,7 @@ test "ui renders live sub-agent rows under the task tool block" {
                 .duration_ns = 1000,
                 .stats = .{},
                 .is_error = false,
-                .call_id = call_id,
+                .invocation_id = invocation_id,
             } };
         }
     }.make;
@@ -4258,7 +4289,7 @@ test "ui renders live sub-agent rows under the task tool block" {
             } };
         }
     }.make;
-    _ = s.onMsg(make_status("call-1", .running));
+    _ = s.onMsg(make_status("inv-1", .running));
     _ = s.onMsg(make_event(.tool_call, "c1", "bash", "ls -la"));
     _ = s.onMsg(make_event(.delta, "", "", "working"));
     _ = s.onMsg(make_event(.notice, "", "", "act-2"));
@@ -4313,7 +4344,7 @@ test "ui renders live sub-agent rows under the task tool block" {
     try std.testing.expect(app.contains("· late-event"));
 
     // Completion removes the live rows while the block remains.
-    _ = s.onMsg(make_status("call-1", .done));
+    _ = s.onMsg(make_status("inv-1", .done));
     try app.drawWith(&s, draw);
     try std.testing.expect(app.contains("task> look around"));
     try std.testing.expect(!app.contains("· late-event"));
@@ -4329,7 +4360,7 @@ test "ui keeps live rows under background task receipt blocks until completion" 
     defer s.deinit();
     s.configureLive(true, 3);
 
-    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-bg", .name = "task", .summary = "background job" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-bg", .name = "task", .summary = "background job", .invocation_id = "inv-bg" } });
     _ = s.onMsg(.{ .ToolResult = .{
         .id = "call-bg",
         .name = "task",
@@ -4353,7 +4384,7 @@ test "ui keeps live rows under background task receipt blocks until completion" 
                 .duration_ns = 1000,
                 .stats = .{},
                 .is_error = false,
-                .call_id = "call-bg",
+                .invocation_id = "inv-bg",
             } };
         }
     }.make;
@@ -4394,11 +4425,11 @@ test "ui nests concurrent task live rows under their own blocks" {
     defer s.deinit();
     s.configureLive(true, 3);
 
-    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-a", .name = "task", .summary = "one" } });
-    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-b", .name = "task", .summary = "two" } });
-    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-c", .name = "task", .summary = "three" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-a", .name = "task", .summary = "one", .invocation_id = "inv-a" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-b", .name = "task", .summary = "two", .invocation_id = "inv-b" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-c", .name = "task", .summary = "three", .invocation_id = "inv-c" } });
     const make_status = struct {
-        fn make(id: []const u8, call_id: []const u8, description: []const u8) UiMsg {
+        fn make(id: []const u8, invocation_id: []const u8, description: []const u8) UiMsg {
             return .{ .TaskStatus = .{
                 .id = id,
                 .description = description,
@@ -4412,7 +4443,7 @@ test "ui nests concurrent task live rows under their own blocks" {
                 .duration_ns = 0,
                 .stats = .{},
                 .is_error = false,
-                .call_id = call_id,
+                .invocation_id = invocation_id,
             } };
         }
     }.make;
@@ -4431,9 +4462,9 @@ test "ui nests concurrent task live rows under their own blocks" {
             } };
         }
     }.make;
-    _ = s.onMsg(make_status("t-a", "call-a", "one"));
-    _ = s.onMsg(make_status("t-b", "call-b", "two"));
-    _ = s.onMsg(make_status("t-c", "call-c", "three"));
+    _ = s.onMsg(make_status("t-a", "inv-a", "one"));
+    _ = s.onMsg(make_status("t-b", "inv-b", "two"));
+    _ = s.onMsg(make_status("t-c", "inv-c", "three"));
     _ = s.onMsg(make_event("t-a", "one", "alpha"));
     _ = s.onMsg(make_event("t-b", "two", "bravo"));
     _ = s.onMsg(make_event("t-c", "three", "charlie"));
@@ -4482,4 +4513,197 @@ test "ui configureLive clamps live lines and accepts config values" {
     try std.testing.expectEqual(@as(u32, 1), s.live_lines);
     s.configureLive(true, 99);
     try std.testing.expectEqual(@as(u32, 12), s.live_lines);
+}
+
+test "ui distinguishes task blocks that reuse a provider call id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.configureLive(true, 3);
+
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-1", .name = "task", .summary = "first", .invocation_id = "inv-first" } });
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-1", .name = "task", .summary = "second", .invocation_id = "inv-second" } });
+    const make_status = struct {
+        fn make(id: []const u8, invocation_id: []const u8, description: []const u8) UiMsg {
+            return .{ .TaskStatus = .{
+                .id = id,
+                .description = description,
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = .running,
+                .background = true,
+                .movable = false,
+                .started_at = 1,
+                .finished_at = null,
+                .duration_ns = 0,
+                .stats = .{},
+                .is_error = false,
+                .invocation_id = invocation_id,
+            } };
+        }
+    }.make;
+    const make_event = struct {
+        fn make(task_id: []const u8, description: []const u8, text: []const u8) UiMsg {
+            return .{ .TaskAgentEvent = .{
+                .task_id = task_id,
+                .description = description,
+                .kind = .notice,
+                .id = "",
+                .name = "",
+                .text = text,
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } };
+        }
+    }.make;
+    _ = s.onMsg(make_status("t-first", "inv-first", "first"));
+    _ = s.onMsg(make_status("t-second", "inv-second", "second"));
+    _ = s.onMsg(make_event("t-first", "first", "first-step"));
+    _ = s.onMsg(make_event("t-second", "second", "second-step"));
+
+    var app = tui.TestApp(UiMsg).new(a, 70, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("task> first"));
+    try std.testing.expect(app.contains("task> second"));
+    try std.testing.expect(app.contains("· first-step"));
+    try std.testing.expect(app.contains("· second-step"));
+    const r1 = try testFindRow(&app, "task> first");
+    const ra = try testFindRow(&app, "· first-step");
+    const r2 = try testFindRow(&app, "task> second");
+    const rb = try testFindRow(&app, "· second-step");
+    try std.testing.expect(r1 < ra and ra < r2 and r2 < rb);
+
+    const findBlock = struct {
+        fn find(state: *UiState, needle: []const u8) ?u64 {
+            for (state.lines.items) |line| {
+                if (std.mem.indexOf(u8, line.text, needle) != null) return line.block orelse std.math.maxInt(u64);
+            }
+            return null;
+        }
+    }.find;
+    const block_first = findBlock(&s, "task> first") orelse return error.TestUnexpectedResult;
+    const block_second = findBlock(&s, "task> second") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(block_first != block_second);
+    try std.testing.expectEqual(block_first, findBlock(&s, "first-step").?);
+    try std.testing.expectEqual(block_second, findBlock(&s, "second-step").?);
+}
+
+test "ui retains active background task blocks when a turn fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.configureLive(true, 3);
+
+    _ = s.startTurn("hello");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-bg", .name = "task", .summary = "bg job", .invocation_id = "inv-bg" } });
+    const make_status = struct {
+        fn make(status: tasks.TaskStatus) UiMsg {
+            return .{ .TaskStatus = .{
+                .id = "t-bg",
+                .description = "bg job",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = status,
+                .background = true,
+                .movable = false,
+                .started_at = 1,
+                .finished_at = if (status == .running) null else 2,
+                .duration_ns = 1000,
+                .stats = .{},
+                .is_error = false,
+                .invocation_id = "inv-bg",
+            } };
+        }
+    }.make;
+    _ = s.onMsg(make_status(.running));
+    _ = s.onMsg(.{ .TaskAgentEvent = .{
+        .task_id = "t-bg",
+        .description = "bg job",
+        .kind = .notice,
+        .id = "",
+        .name = "",
+        .text = "bg-progress",
+        .output = "",
+        .annotation = "",
+        .is_error = false,
+    } });
+
+    var app = tui.TestApp(UiMsg).new(a, 70, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("bg-progress"));
+
+    s.onFailed("boom");
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("error: boom"));
+    try std.testing.expect(app.contains("task> bg job"));
+    try std.testing.expect(app.contains("· bg-progress"));
+
+    _ = s.onMsg(make_status(.done));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("task> bg job"));
+    try std.testing.expect(!app.contains("· bg-progress"));
+}
+
+test "ui clear conversation keeps active background task blocks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.configureLive(true, 3);
+
+    _ = s.pushEntry(.User, "hello");
+    _ = s.onMsg(.{ .ToolCall = .{ .id = "call-clear", .name = "task", .summary = "clear job", .invocation_id = "inv-clear" } });
+    const make_status = struct {
+        fn make(status: tasks.TaskStatus) UiMsg {
+            return .{ .TaskStatus = .{
+                .id = "t-clear",
+                .description = "clear job",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = status,
+                .background = true,
+                .movable = false,
+                .started_at = 1,
+                .finished_at = if (status == .running) null else 2,
+                .duration_ns = 1000,
+                .stats = .{},
+                .is_error = false,
+                .invocation_id = "inv-clear",
+            } };
+        }
+    }.make;
+    _ = s.onMsg(make_status(.running));
+    _ = s.onMsg(.{ .TaskAgentEvent = .{
+        .task_id = "t-clear",
+        .description = "clear job",
+        .kind = .notice,
+        .id = "",
+        .name = "",
+        .text = "clear-progress",
+        .output = "",
+        .annotation = "",
+        .is_error = false,
+    } });
+
+    s.clearConversation();
+    var app = tui.TestApp(UiMsg).new(a, 70, 20);
+    defer app.deinit();
+    try app.drawWith(&s, draw);
+    try std.testing.expect(!app.contains("hello"));
+    try std.testing.expect(app.contains("Conversation history cleared."));
+    try std.testing.expect(app.contains("task> clear job"));
+    try std.testing.expect(app.contains("· clear-progress"));
+
+    _ = s.onMsg(make_status(.done));
+    try app.drawWith(&s, draw);
+    try std.testing.expect(app.contains("task> clear job"));
+    try std.testing.expect(!app.contains("· clear-progress"));
 }
