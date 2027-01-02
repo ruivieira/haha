@@ -437,23 +437,42 @@ pub const TaskManager = struct {
         self.mutex.unlock(self.io);
         self.allocator.free(snap);
         self.mutex.lockUncancelable(self.io);
-        var threads: ?[]?std.Thread = null;
-        if (self.tasks.items.len > 0) {
-            threads = self.allocator.alloc(?std.Thread, self.tasks.items.len) catch null;
-            if (threads) |ts| {
-                for (self.tasks.items, 0..) |task, i| ts[i] = task.thread;
+        const ThreadEntry = struct {
+            task_addr: usize,
+            thread: std.Thread,
+        };
+        var thread_count: usize = 0;
+        for (self.tasks.items) |task| {
+            if (task.thread != null) thread_count += 1;
+        }
+        var joined_threads: ?[]ThreadEntry = null;
+        if (thread_count > 0) {
+            joined_threads = self.allocator.alloc(ThreadEntry, thread_count) catch null;
+            if (joined_threads) |entries| {
+                var idx: usize = 0;
+                for (self.tasks.items) |task| {
+                    if (task.thread) |t| {
+                        entries[idx] = .{ .task_addr = @intFromPtr(task), .thread = t };
+                        idx += 1;
+                    }
+                }
             }
         }
         self.mutex.unlock(self.io);
-        if (threads) |ts| {
-            for (ts) |maybe_thread| {
-                if (maybe_thread) |t| t.join();
+        if (joined_threads) |entries| {
+            for (entries) |entry| entry.thread.join();
+            self.mutex.lockUncancelable(self.io);
+            for (self.tasks.items) |task| {
+                for (entries) |entry| {
+                    if (entry.task_addr == @intFromPtr(task)) {
+                        task.thread = null;
+                        break;
+                    }
+                }
             }
-            self.allocator.free(ts);
+            self.mutex.unlock(self.io);
+            self.allocator.free(entries);
         }
-        self.mutex.lockUncancelable(self.io);
-        for (self.tasks.items) |task| task.thread = null;
-        self.mutex.unlock(self.io);
     }
 
     // ------------------------------------------------------------------
@@ -717,6 +736,14 @@ pub const TaskManager = struct {
 
         if (task.background) {
             self.mutex.lockUncancelable(self.io);
+            if (self.shutdown_flag or task.control.isCancelled()) {
+                const shutting_down = self.shutdown_flag;
+                const snap = self.finishBeforeStartLocked(task, resuming);
+                self.mutex.unlock(self.io);
+                self.emitSnapshot(snap);
+                if (shutting_down) return replyErr(allocator, "subagent manager is shutting down", .{});
+                return replyErr(allocator, "subagent was cancelled before start", .{});
+            }
             const spawn_res = std.Thread.spawn(.{}, taskThreadMain, .{task});
             if (spawn_res) |thread| {
                 task.thread = thread;
@@ -820,8 +847,7 @@ pub const TaskManager = struct {
         if (self.resume_claims.fetchRemove(id)) |kv| self.allocator.free(kv.key);
     }
 
-    fn finishBeforeStart(self: *TaskManager, task: *Task, resuming: bool) void {
-        self.mutex.lockUncancelable(self.io);
+    fn finishBeforeStartLocked(self: *TaskManager, task: *Task, resuming: bool) ?StatusSnapshot {
         task.completed = true;
         task.status = .cancelled;
         task.cancelled = true;
@@ -836,7 +862,12 @@ pub const TaskManager = struct {
         }
         if (resuming) self.releaseClaimLocked(task.id);
         self.cond.broadcast(self.io);
-        const snap = self.snapshotStatusLocked(task) catch null;
+        return self.snapshotStatusLocked(task) catch null;
+    }
+
+    fn finishBeforeStart(self: *TaskManager, task: *Task, resuming: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        const snap = self.finishBeforeStartLocked(task, resuming);
         self.mutex.unlock(self.io);
         self.emitSnapshot(snap);
     }
@@ -3299,6 +3330,174 @@ test "task manager shutdown unblocks a foreground handleRun waiter" {
         if (info.status == .cancelled) cancelled = true;
     }
     try std.testing.expect(cancelled);
+}
+
+test "task manager background start rechecks shutdown and releases claim" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    const ShutdownSink = struct {
+        manager: ?*TaskManager = null,
+        fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn onStatus(ctx: ?*anyopaque, update: StatusUpdate) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (update.status == .queued and update.background) {
+                if (!self.fired.swap(true, .acq_rel)) {
+                    if (self.manager) |m| m.shutdown();
+                }
+            }
+        }
+    };
+    var sink_cb = ShutdownSink{};
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, "chat-race-bg", .{
+        .ctx = @ptrCast(&sink_cb),
+        .on_status = ShutdownSink.onStatus,
+    });
+    defer manager.deinit();
+    sink_cb.manager = manager;
+    const saved_id = "t-race-bg";
+    const ckpt = try checkpoint.recordPath(a, base, "chat-race-bg", saved_id);
+    const record = checkpoint.Record{
+        .task_id = saved_id,
+        .owner = OWNER,
+        .description = "saved",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, io, ckpt, record);
+    const resume_json = try std.fmt.allocPrint(a, "{{\"resume\":\"{s}\",\"prompt\":\"continue\",\"background\":true}}", .{saved_id});
+    const err_text = try errReplyText(a, manager.handleRun(a, resume_json));
+    try expectContains(err_text, "shutting down");
+    try std.testing.expect(sink_cb.fired.load(.acquire));
+    var found = false;
+    var task_completed = false;
+    var task_status: TaskStatus = .queued;
+    var task_thread_null = false;
+    var claim_present = true;
+    manager.mutex.lockUncancelable(manager.io);
+    for (manager.tasks.items) |task| {
+        if (std.mem.eql(u8, task.id, saved_id)) {
+            found = true;
+            task_completed = task.completed;
+            task_status = task.status;
+            task_thread_null = task.thread == null;
+        }
+    }
+    claim_present = manager.resume_claims.contains(saved_id);
+    manager.mutex.unlock(manager.io);
+    try std.testing.expect(found);
+    try std.testing.expect(task_completed);
+    try std.testing.expectEqual(TaskStatus.cancelled, task_status);
+    try std.testing.expect(task_thread_null);
+    try std.testing.expect(!claim_present);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(io, ckpt) != null);
+}
+
+test "task manager shutdown leaves thread handles when snapshot allocation fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, "chat-shutdown-snap", .{});
+    var deinited = false;
+    defer if (!deinited) {
+        manager.allocator = std.testing.allocator;
+        manager.deinit();
+    };
+    const Dummy = struct {
+        fn run() void {}
+    };
+    const task = try std.testing.allocator.create(Task);
+    task.* = .{
+        .manager = manager,
+        .input_arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .id = "t-dummy",
+        .description = "",
+        .prompt = "",
+        .kind = .research,
+        .model_spec = "",
+        .model_cfg = undefined,
+        .control = agent.TurnControl.init(std.testing.allocator, io),
+    };
+    task.thread = try std.Thread.spawn(.{}, Dummy.run, .{});
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        try manager.tasks.append(manager.allocator, task);
+        manager.mutex.unlock(manager.io);
+    }
+    const ArmedFailAt = struct {
+        base: std.mem.Allocator,
+        armed: bool = false,
+        allocations: usize = 0,
+        fail_at_alloc: usize = 0,
+        failed: bool = false,
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed and self.allocations == self.fail_at_alloc) {
+                self.failed = true;
+                return null;
+            }
+            const ptr = self.base.rawAlloc(len, alignment, ra) orelse return null;
+            self.allocations += 1;
+            return ptr;
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.base.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.base.rawRemap(memory, alignment, new_len, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.base.rawFree(memory, alignment, ra);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+    var failing = ArmedFailAt{ .base = std.testing.allocator, .armed = true, .fail_at_alloc = 1 };
+    manager.allocator = failing.allocator();
+    manager.shutdown();
+    manager.allocator = std.testing.allocator;
+    failing.armed = false;
+    try std.testing.expect(failing.failed);
+    var tasks_before: usize = 0;
+    var thread_present = false;
+    manager.mutex.lockUncancelable(manager.io);
+    tasks_before = manager.tasks.items.len;
+    if (tasks_before > 0) thread_present = manager.tasks.items[0].thread != null;
+    manager.mutex.unlock(manager.io);
+    try std.testing.expectEqual(@as(usize, 1), tasks_before);
+    try std.testing.expect(thread_present);
+    // A later snapshot that succeeds joins and clears the handle so deinit
+    // does not double-join.
+    manager.shutdown();
+    var thread_cleared = false;
+    manager.mutex.lockUncancelable(manager.io);
+    thread_cleared = manager.tasks.items[0].thread == null;
+    manager.mutex.unlock(manager.io);
+    try std.testing.expect(thread_cleared);
+    deinited = true;
+    manager.deinit();
 }
 
 test "task info comparator orders running tasks before finished ones" {
