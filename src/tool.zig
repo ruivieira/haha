@@ -1325,6 +1325,17 @@ pub const Registry = struct {
             };
         }
 
+        if (streams_done) {
+            mr.checkAnyError() catch |err| {
+                if (child_alive) {
+                    terminateChildTree(io, &child);
+                    child_alive = false;
+                }
+                setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+                return null;
+            };
+        }
+
         var waited_term: ?std.process.Child.Term = null;
         if (!cancelled and !timed_out) {
             if (comptime is_posix_group) {
@@ -1386,8 +1397,23 @@ pub const Registry = struct {
             };
         }
 
-        stdout_slice = mr.toOwnedSlice(0) catch "";
-        stderr_slice = mr.toOwnedSlice(1) catch "";
+        stdout_slice = mr.toOwnedSlice(0) catch |err| {
+            if (child_alive) {
+                terminateChildTree(io, &child);
+                child_alive = false;
+            }
+            setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+            return null;
+        };
+        stderr_slice = mr.toOwnedSlice(1) catch |err| {
+            allocator.free(stdout_slice);
+            if (child_alive) {
+                terminateChildTree(io, &child);
+                child_alive = false;
+            }
+            setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+            return null;
+        };
 
         const combined = std.mem.concat(allocator, u8, &.{ stdout_slice, stderr_slice }) catch {
             setErr(errbuf, "out of memory", .{});
