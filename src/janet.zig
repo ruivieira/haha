@@ -38,6 +38,8 @@ pub const shim = struct {
     pub extern fn jshim_interrupt() void;
     pub extern fn jshim_current_vm() ?*anyopaque;
     pub extern fn jshim_interrupt_vm(vm: ?*anyopaque) void;
+    pub extern fn jshim_interrupt_vm_active(vm: ?*anyopaque) void;
+    pub extern fn jshim_expire_active_interrupts() void;
     pub extern fn jshim_vm_snapshot_new() ?*anyopaque;
     pub extern fn jshim_vm_snapshot_free(snapshot: ?*anyopaque) void;
     pub extern fn jshim_vm_store(snapshot: ?*anyopaque) void;
@@ -279,6 +281,10 @@ pub const Runtime = struct {
     fn endOp(self: *Runtime) void {
         self.lockState();
         self.active_ops -|= 1;
+        // Once no operation is running, active-only interrupts that were never
+        // consumed must not leak into the snapshot and the next operation.
+        // Interrupts queued with interrupt() are left pending.
+        if (self.active_ops == 0) shim.jshim_expire_active_interrupts();
         self.unlockState();
     }
 
@@ -328,7 +334,7 @@ pub const Runtime = struct {
         defer self.unlockState();
         if (self.active_handle != 0 and self.active_ops > 0) {
             const ptr: *anyopaque = @ptrFromInt(self.active_handle);
-            shim.jshim_interrupt_vm(ptr);
+            shim.jshim_interrupt_vm_active(ptr);
         }
     }
 
@@ -901,6 +907,67 @@ test "janet idle interruptActive does not queue an interrupt" {
     rt.interruptActive();
     const res = rt.eval("(+ 2 2)", "test.janet");
     switch (res) {
+        .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
+        .err => return error.TestUnexpectedResult,
+    }
+}
+
+test "janet active interruptActive expires when the operation ends unconsumed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    // An interruptActive() aimed at a running operation still interrupts
+    // work performed while that operation is active.
+    rt.enter();
+    rt.beginOp();
+    rt.interruptActive();
+    const nested = rt.eval("(while true nil)", "test.janet");
+    rt.endOp();
+    rt.exit();
+    switch (nested) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try std.testing.expectEqualStrings("interrupted", message),
+    }
+
+    // An interruptActive() that the operation never consumed must not leak
+    // into the next eval through the runtime snapshot.
+    rt.enter();
+    rt.beginOp();
+    rt.interruptActive();
+    rt.endOp();
+    rt.exit();
+    const res = rt.eval("(+ 2 2)", "test.janet");
+    switch (res) {
+        .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
+        .err => return error.TestUnexpectedResult,
+    }
+}
+
+test "janet queued interrupt survives active interrupt expiry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    rt.enter();
+    rt.beginOp();
+    rt.interruptActive();
+    rt.interrupt();
+    rt.endOp();
+    rt.exit();
+
+    const interrupted = rt.eval("(while true nil)", "test.janet");
+    switch (interrupted) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try std.testing.expectEqualStrings("interrupted", message),
+    }
+
+    const ok = rt.eval("(+ 2 2)", "test.janet");
+    switch (ok) {
         .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
         .err => return error.TestUnexpectedResult,
     }

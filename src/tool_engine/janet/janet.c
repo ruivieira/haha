@@ -203,6 +203,12 @@ struct JanetVM {
      * When this occurs, this flag will be reset to 0. */
     volatile JanetAtomicInt auto_suspend;
 
+    /* Number of pending interrupts that were sent as "active only" by an
+     * embedder (janet_interpreter_interrupt_active). These are a subset of
+     * auto_suspend and can be dropped when the operation they were aimed at
+     * ends without consuming them. */
+    volatile JanetAtomicInt active_interrupts;
+
     /* The current running fiber on the current thread.
      * Set and unset by functions in vm.c */
     JanetFiber *fiber;
@@ -33521,6 +33527,40 @@ void janet_interpreter_interrupt(JanetVM *vm) {
 void janet_interpreter_interrupt_handled(JanetVM *vm) {
     vm = vm ? vm : &janet_vm;
     janet_atomic_dec(&vm->auto_suspend);
+    /* Consumed active-only interrupts must not be subtracted again when the
+     * operation that received them ends. */
+    if (janet_atomic_load_relaxed(&vm->active_interrupts) > 0) {
+        janet_atomic_dec(&vm->active_interrupts);
+    }
+}
+
+/* Like janet_interpreter_interrupt, but records the interrupt as aimed at the
+ * operation currently executing on the VM. Embedders can expire interrupts
+ * that the operation never consumed (see janet_interpreter_interrupt_active_expire). */
+void janet_interpreter_interrupt_active(JanetVM *vm) {
+    vm = vm ? vm : &janet_vm;
+    janet_atomic_inc(&vm->auto_suspend);
+    janet_atomic_inc(&vm->active_interrupts);
+}
+
+/* Drop the active-only interrupts that are still pending, leaving interrupts
+ * sent with janet_interpreter_interrupt untouched. */
+void janet_interpreter_interrupt_active_expire(JanetVM *vm) {
+    vm = vm ? vm : &janet_vm;
+    JanetAtomicInt pending = janet_atomic_load(&vm->active_interrupts);
+    if (pending <= 0) return;
+    JanetAtomicInt cleared = pending;
+    while (cleared > 0) {
+        janet_atomic_dec(&vm->active_interrupts);
+        cleared--;
+    }
+    /* Never subtract more than auto_suspend actually holds. */
+    JanetAtomicInt suspended = janet_atomic_load_relaxed(&vm->auto_suspend);
+    if (pending > suspended) pending = suspended > 0 ? suspended : 0;
+    while (pending > 0) {
+        janet_atomic_dec(&vm->auto_suspend);
+        pending--;
+    }
 }
 
 
@@ -39906,6 +39946,7 @@ int janet_init(void) {
 
     /* Auto suspension */
     janet_vm.auto_suspend = 0;
+    janet_vm.active_interrupts = 0;
 
     /* Dynamic bindings */
     janet_vm.top_dyns = NULL;

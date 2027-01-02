@@ -39,6 +39,14 @@ void jshim_interrupt_vm(void *vm) {
     if (vm != NULL) janet_interpreter_interrupt((JanetVM *)vm);
 }
 
+void jshim_interrupt_vm_active(void *vm) {
+    if (vm != NULL) janet_interpreter_interrupt_active((JanetVM *)vm);
+}
+
+void jshim_expire_active_interrupts(void) {
+    janet_interpreter_interrupt_active_expire(NULL);
+}
+
 void *jshim_vm_snapshot_new(void) {
     return janet_vm_alloc();
 }

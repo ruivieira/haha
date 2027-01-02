@@ -17,6 +17,8 @@ void jshim_deinit(void);
 void jshim_interrupt(void);
 void *jshim_current_vm(void);
 void jshim_interrupt_vm(void *vm);
+void jshim_interrupt_vm_active(void *vm);
+void jshim_expire_active_interrupts(void);
 void *jshim_vm_snapshot_new(void);
 void jshim_vm_snapshot_free(void *snapshot);
 void jshim_vm_store(void *snapshot);

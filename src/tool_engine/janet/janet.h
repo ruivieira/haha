@@ -2085,6 +2085,10 @@ JANET_API void janet_vm_save(JanetVM *into);
 JANET_API void janet_vm_load(JanetVM *from);
 JANET_API void janet_interpreter_interrupt(JanetVM *vm);
 JANET_API void janet_interpreter_interrupt_handled(JanetVM *vm); /* Call this after running interrupt handler */
+/* Interrupt the VM and remember that the interrupt belongs to the operation
+ * currently running there, so it can be dropped if never consumed. */
+JANET_API void janet_interpreter_interrupt_active(JanetVM *vm);
+JANET_API void janet_interpreter_interrupt_active_expire(JanetVM *vm);
 JANET_API JanetSignal janet_continue(JanetFiber *fiber, Janet in, Janet *out);
 JANET_API JanetSignal janet_continue_signal(JanetFiber *fiber, Janet in, Janet *out, JanetSignal sig);
 JANET_API JanetSignal janet_pcall(JanetFunction *fun, int32_t argn, const Janet *argv, Janet *out, JanetFiber **f);
