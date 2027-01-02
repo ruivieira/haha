@@ -673,6 +673,7 @@ pub const TaskManager = struct {
         }
         _ = &old_removed;
         self.tasks.append(self.allocator, task) catch {
+            if (resuming) self.releaseClaimLocked(task.id);
             self.mutex.unlock(self.io);
             self.destroyUnstarted(task);
             return replyErr(allocator, "out of memory", .{});
@@ -2389,6 +2390,108 @@ test "task manager explicit stop deletes the checkpoint and marks user stop" {
     try std.testing.expectEqualStrings(id, comp.id);
     try std.testing.expect(comp.user_stopped);
     try std.testing.expectEqual(TaskStatus.cancelled, comp.status);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+}
+
+test "task manager append failure releases the resume claim" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-append-fail", sink_state.sink());
+    defer manager.deinit();
+    const id = "t-append-fail";
+    const ckpt = try checkpoint.recordPath(a, base, "chat-append-fail", id);
+    const record = checkpoint.Record{
+        .task_id = id,
+        .owner = OWNER,
+        .description = "saved",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, ckpt, record);
+
+    const ArmedFail = struct {
+        base: std.mem.Allocator,
+        armed: bool = false,
+        failed: bool = false,
+        fail_len: usize,
+        fail_align: usize,
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed and len == self.fail_len and alignment.toByteUnits() == self.fail_align) {
+                self.failed = true;
+                return null;
+            }
+            return self.base.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.base.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.base.rawRemap(memory, alignment, new_len, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.base.rawFree(memory, alignment, ra);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+    const append_capacity = 1 + @max(1, std.atomic.cache_line / @sizeOf(*Task));
+    var armed = ArmedFail{
+        .base = std.testing.allocator,
+        .fail_len = append_capacity * @sizeOf(*Task),
+        .fail_align = @alignOf(*Task),
+    };
+    const resume_json = try std.fmt.allocPrint(a, "{{\"resume\":\"{s}\",\"prompt\":\"continue\"}}", .{id});
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        try std.testing.expect(manager.tasks.items.len == 0);
+        manager.mutex.unlock(manager.io);
+    }
+    manager.allocator = armed.allocator();
+    armed.armed = true;
+    const fail_text = try errReplyText(a, manager.handleRun(a, resume_json));
+    manager.allocator = std.testing.allocator;
+    armed.armed = false;
+    try std.testing.expect(armed.failed);
+    try expectContains(fail_text, "out of memory");
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        try std.testing.expect(!manager.resume_claims.contains(id));
+        try std.testing.expect(manager.tasks.items.len == 0);
+        manager.mutex.unlock(manager.io);
+    }
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+
+    // A retry proceeds normally now that the claim was released.
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"retried"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var retry = try okReplyJson(a, manager.handleRun(a, resume_json));
+    defer retry.deinit();
+    try std.testing.expect(retry.value.object.get("is-error").?.bool == false);
+    try expectContains(retry.value.object.get("text").?.string, "retried");
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
 }
 
