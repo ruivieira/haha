@@ -867,6 +867,7 @@ pub const TaskManager = struct {
     }
 
     pub fn detachLastMovable(self: *TaskManager) ?[]const u8 {
+        if (!self.rt.subagents.allow_background) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var i = self.tasks.items.len;
@@ -941,6 +942,7 @@ pub const TaskManager = struct {
     /// Move an active foreground task to the background. Returns true when the
     /// task was movable and moved.
     pub fn detachTask(self: *TaskManager, id: []const u8) bool {
+        if (!self.rt.subagents.allow_background) return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const task = self.findLiveLocked(id) orelse return false;
@@ -1893,6 +1895,66 @@ test "task manager detach moves foreground task to background and delivers resul
     try std.testing.expectEqualStrings(id, comp.id);
     try std.testing.expect(comp.background);
     try expectContains(comp.text, "late result");
+}
+
+test "task manager detach respects allow_background" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .allow_background = false });
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-no-detach", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        fn run(self: *@This()) void {
+            _ = self.manager.handleRun(self.allocator,
+                \\{"description":"keep foreground","prompt":"work"}
+            );
+        }
+    };
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+    var id_buf: [64]u8 = undefined;
+    var id_len: usize = 0;
+    var waited: u64 = 0;
+    while (waited < 1000) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running and info.movable) {
+                @memcpy(id_buf[0..info.id.len], info.id);
+                id_len = info.id.len;
+                break;
+            }
+        }
+        if (id_len > 0) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(id_len > 0);
+    const id = id_buf[0..id_len];
+    try std.testing.expect(!manager.detachTask(id));
+    try std.testing.expect(manager.detachLastMovable() == null);
+    try std.testing.expect(manager.cancelTask(id));
+    thread.join();
 }
 
 test "task manager max_concurrent queues background tasks" {
