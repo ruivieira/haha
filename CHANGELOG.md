@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4] - 2027-01-02
+
 ### Added
 
 - Embedded `read`, `write`, and `edit` tools backed by `haha/file/read`, `haha/file/write`, and `haha/file/edit` host functions and new Zig modules `src/fuzzy_replace.zig`, `src/edit_helpers.zig`, and `src/file_tools.zig`.
@@ -44,7 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Task tabs accept steering while the parent prompt is locked and keep their scrollback across new events; delayed status events no longer revive completed live rows, and `allow_background = false` blocks `Ctrl+B`/detach.
 - Hardened sub-agent state and tooling: bounded workspace checkpoint directory names, saturated `keep_days` expiry arithmetic, cancellation-safe permission registration, race-free task receipt/status snapshots, stream-read error reporting in `haha/run`, reserved `structured_output` tool name, no idle steering interrupt leakage into later Janet operations, and turn controllers that stay open across sub-agent nudge rounds.
 - Additional sub-agent review fixes: drained steering survives compaction and interrupted streams retire announced tools with `ToolSkipped`, consumed background completions are requeued when a turn fails, `/clear` is refused while a parent turn runs, revised resumes ignore stale structured capture, `task` results report a `resumable` flag and gate the resume hint on it, and task stop/shutdown/expiry races, checkpoint cleanup, Janet active-interrupt expiry, and partial checkpoint decode leaks were fixed.
-
 
 ## [0.0.3] - 2027-01-01
 
