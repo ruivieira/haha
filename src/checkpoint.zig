@@ -300,11 +300,25 @@ pub fn safeFileName(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 /// checkpoints survive restarts in the same workspace.
 pub fn workspaceChatId(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     const trimmed = std.mem.trimEnd(u8, cwd, "/");
-    var base: []const u8 = "workspace";
+    // Keep only characters that safeFileName leaves untouched and cap the
+    // basename so escaping it again in taskDir cannot exceed a filename
+    // component's byte limit.
+    var base_buf: [64]u8 = undefined;
+    var base_len: usize = 0;
     if (trimmed.len > 0) {
         const candidate = std.fs.path.basename(trimmed);
-        if (candidate.len > 0 and !std.mem.eql(u8, candidate, ".") and !std.mem.eql(u8, candidate, "..")) base = candidate;
+        if (candidate.len > 0 and !std.mem.eql(u8, candidate, ".") and !std.mem.eql(u8, candidate, "..")) {
+            for (candidate) |c| {
+                const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                    (c >= '0' and c <= '9') or c == '-' or c == '_' or (c == '.' and base_len > 0);
+                if (!ok) continue;
+                if (base_len == base_buf.len) break;
+                base_buf[base_len] = c;
+                base_len += 1;
+            }
+        }
     }
+    const base: []const u8 = if (base_len > 0) base_buf[0..base_len] else "workspace";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cwd, &digest, .{});
     const alphabet = "0123456789abcdef";
@@ -313,9 +327,7 @@ pub fn workspaceChatId(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
         hexbuf[i * 2] = alphabet[byte >> 4];
         hexbuf[i * 2 + 1] = alphabet[byte & 0xf];
     }
-    const raw = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ base, hexbuf });
-    defer allocator.free(raw);
-    return safeFileName(allocator, raw);
+    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ base, hexbuf });
 }
 
 pub fn taskDir(allocator: std.mem.Allocator, state_dir: []const u8, chat_id: []const u8) ![]u8 {
@@ -519,6 +531,25 @@ test "checkpoint saved records over the shared size limit keep the previous file
     try std.testing.expectError(error.CheckpointTooLarge, saveAtomic(a, io, path, record));
     const loaded = (try load(a, io, path)).?;
     try std.testing.expectEqualStrings("small", loaded.prompt);
+}
+
+test "checkpoint workspaceChatId bounds long basenames after double escaping" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var name: [16 * 3]u8 = undefined;
+    for (0..16) |i| {
+        name[i * 3] = 0xe7;
+        name[i * 3 + 1] = 0x95;
+        name[i * 3 + 2] = 0x8c;
+    }
+    const cwd = try std.fmt.allocPrint(a, "/workspace/{s}", .{name});
+    const chat = try workspaceChatId(a, cwd);
+    const dir = try taskDir(a, "/tmp/state", chat);
+    const component = std.fs.path.basename(dir);
+    try std.testing.expect(component.len <= 255);
+    try std.testing.expect(std.mem.startsWith(u8, component, "workspace-"));
+    try std.testing.expect(std.mem.indexOf(u8, component, "%") == null);
 }
 
 test "checkpoint workspaceChatId is deterministic distinct and filesystem safe" {
