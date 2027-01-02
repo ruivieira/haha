@@ -15,11 +15,17 @@ const CONTEXT_AWARE_MATCH_RATIO_DEN: usize = 5;
 const Allocator = std.mem.Allocator;
 const Candidates = []const []const u8;
 
+pub const Applied = struct {
+    old: []const u8,
+    new: []const u8,
+};
+
 pub const ReplaceResult = union(enum) {
     ok: struct {
         content: []const u8,
         approximate: bool,
         count: usize,
+        applied: []const Applied,
     },
     err: []const u8,
 };
@@ -386,7 +392,8 @@ fn exact(a: Allocator, _: []const u8, find: []const u8) !Candidates {
 fn lineTrimmed(a: Allocator, content: []const u8, find: []const u8) !Candidates {
     const content_lines = try splitLines(a, content);
     var search_lines = try splitLines(a, find);
-    if (search_lines.len > 0 and search_lines[search_lines.len - 1].len == 0) {
+    const find_ends_with_newline = search_lines.len > 0 and search_lines[search_lines.len - 1].len == 0;
+    if (find_ends_with_newline) {
         search_lines = search_lines[0 .. search_lines.len - 1];
     }
     if (search_lines.len == 0 or search_lines.len > content_lines.len) return &.{};
@@ -404,7 +411,12 @@ fn lineTrimmed(a: Allocator, content: []const u8, find: []const u8) !Candidates 
             }
         }
         if (all_match) {
-            try results.append(a, try joinLines(a, content_lines, i, search_lines.len));
+            const joined = try joinLines(a, content_lines, i, search_lines.len);
+            if (find_ends_with_newline and i + search_lines.len < content_lines.len) {
+                try results.append(a, try std.mem.concat(a, u8, &.{ joined, "\n" }));
+            } else {
+                try results.append(a, joined);
+            }
         }
     }
     return results.toOwnedSlice(a);
@@ -566,53 +578,115 @@ fn occurrences(a: Allocator, content: []const u8, matched: []const u8) ![]usize 
     return at.toOwnedSlice(a);
 }
 
-fn splice(a: Allocator, content: []const u8, at: []const usize, len: usize, replacement: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var pos: usize = 0;
-    for (at) |s| {
-        try out.appendSlice(a, content[pos..s]);
-        try out.appendSlice(a, replacement);
-        pos = s + len;
-    }
-    try out.appendSlice(a, content[pos..]);
-    return out.toOwnedSlice(a);
-}
-
-fn allStartALine(content: []const u8, at: []const usize) bool {
-    for (at) |s| {
-        if (s > 0 and content[s - 1] != '\n') return false;
-    }
-    return true;
-}
-
-const MatchResult = struct {
-    content: []const u8,
-    count: usize,
+const Span = struct {
+    start: usize,
+    len: usize,
+    matched: []const u8,
 };
 
-fn tryMatch(
+fn spanOrder(_: void, lhs: Span, rhs: Span) bool {
+    if (lhs.start != rhs.start) return lhs.start < rhs.start;
+    return lhs.len > rhs.len;
+}
+
+fn collectSpans(a: Allocator, content: []const u8, candidates: Candidates) ![]Span {
+    var all: std.ArrayList(Span) = .empty;
+    for (candidates) |matched| {
+        if (matched.len == 0) continue;
+        const at = try occurrences(a, content, matched);
+        for (at) |start| {
+            try all.append(a, .{ .start = start, .len = matched.len, .matched = matched });
+        }
+    }
+    std.mem.sort(Span, all.items, {}, spanOrder);
+
+    var spans: std.ArrayList(Span) = .empty;
+    var last_end: usize = 0;
+    var have_prev = false;
+    for (all.items) |span| {
+        if (have_prev and span.start < last_end) continue;
+        try spans.append(a, span);
+        last_end = span.start + span.len;
+        have_prev = true;
+    }
+    return spans.toOwnedSlice(a);
+}
+
+const StrategyResult = union(enum) {
+    none,
+    multiple,
+    ok: struct {
+        content: []const u8,
+        count: usize,
+        applied: []const Applied,
+    },
+};
+
+fn applyStrategy(
     a: Allocator,
     content: []const u8,
     candidates: Candidates,
     find: []const u8,
     replacement: []const u8,
     replace_all: bool,
-    any_found: *bool,
-) !?MatchResult {
-    for (candidates) |matched| {
-        const at = try occurrences(a, content, matched);
-        if (at.len > 0) {
-            any_found.* = true;
-            if (replace_all or at.len == 1) {
-                var text = replacement;
-                if (allStartALine(content, at)) {
-                    text = try reindent(a, matched, find, replacement);
-                }
-                return .{ .content = try splice(a, content, at, matched.len, text), .count = at.len };
-            }
-        }
+) !StrategyResult {
+    const spans = try collectSpans(a, content, candidates);
+    if (spans.len == 0) return .none;
+    if (!replace_all and spans.len > 1) return .multiple;
+
+    var out: std.ArrayList(u8) = .empty;
+    var applied: std.ArrayList(Applied) = .empty;
+    var pos: usize = 0;
+    for (spans) |span| {
+        try out.appendSlice(a, content[pos..span.start]);
+        const starts_line = span.start == 0 or content[span.start - 1] == '\n';
+        const text = if (starts_line)
+            try reindent(a, span.matched, find, replacement)
+        else
+            replacement;
+        try out.appendSlice(a, text);
+        try applied.append(a, .{ .old = span.matched, .new = text });
+        pos = span.start + span.len;
     }
-    return null;
+    try out.appendSlice(a, content[pos..]);
+    return .{ .ok = .{
+        .content = try out.toOwnedSlice(a),
+        .count = spans.len,
+        .applied = try applied.toOwnedSlice(a),
+    } };
+}
+
+fn finishResult(allocator: Allocator, res: anytype, approximate: bool) !ReplaceResult {
+    const applied = try allocator.alloc(Applied, res.applied.len);
+    for (res.applied, 0..) |span, i| {
+        applied[i] = .{
+            .old = try allocator.dupe(u8, span.old),
+            .new = try allocator.dupe(u8, span.new),
+        };
+    }
+    return .{ .ok = .{
+        .content = try allocator.dupe(u8, res.content),
+        .approximate = approximate,
+        .count = res.count,
+        .applied = applied,
+    } };
+}
+
+fn tryStrategy(
+    allocator: Allocator,
+    a: Allocator,
+    content: []const u8,
+    candidates: Candidates,
+    find: []const u8,
+    replacement: []const u8,
+    replace_all: bool,
+    approximate: bool,
+) !?ReplaceResult {
+    switch (try applyStrategy(a, content, candidates, find, replacement, replace_all)) {
+        .none => return null,
+        .multiple => return .{ .err = MULTIPLE_MATCHES },
+        .ok => |res| return try finishResult(allocator, res, approximate),
+    }
 }
 
 const Replacer = *const fn (Allocator, []const u8, []const u8) anyerror!Candidates;
@@ -626,8 +700,8 @@ const replacers = [_]Replacer{
 
 /// Replace `old_string` with `new_string` in `content`, tolerating small
 /// whitespace and indentation drift. Returns the new content plus whether a
-/// span was matched approximately and how many spans were replaced, or one of
-/// the error constants.
+/// span was matched approximately, how many spans were replaced, and the
+/// matched/replacement text actually applied, or one of the error constants.
 pub fn replace(
     allocator: Allocator,
     content: []const u8,
@@ -641,16 +715,10 @@ pub fn replace(
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var any_found = false;
-
     for (replacers) |replacer| {
         const candidates = try replacer(a, content, old_string);
-        if (try tryMatch(a, content, candidates, old_string, new_string, replace_all, &any_found)) |res| {
-            return .{ .ok = .{
-                .content = try allocator.dupe(u8, res.content),
-                .approximate = false,
-                .count = res.count,
-            } };
+        if (try tryStrategy(allocator, a, content, candidates, old_string, new_string, replace_all, false)) |res| {
+            return res;
         }
     }
 
@@ -658,37 +726,24 @@ pub fn replace(
     if (!std.mem.eql(u8, unescaped, old_string)) {
         const candidates = try escapeNormalized(a, content, unescaped);
         const unescaped_new = try unescape(a, new_string);
-        if (try tryMatch(a, content, candidates, unescaped, unescaped_new, replace_all, &any_found)) |res| {
-            return .{ .ok = .{
-                .content = try allocator.dupe(u8, res.content),
-                .approximate = false,
-                .count = res.count,
-            } };
+        if (try tryStrategy(allocator, a, content, candidates, unescaped, unescaped_new, replace_all, false)) |res| {
+            return res;
         }
     }
 
     {
         const candidates = try trimmedBoundary(a, content, old_string);
-        if (try tryMatch(a, content, candidates, old_string, new_string, replace_all, &any_found)) |res| {
-            return .{ .ok = .{
-                .content = try allocator.dupe(u8, res.content),
-                .approximate = false,
-                .count = res.count,
-            } };
+        if (try tryStrategy(allocator, a, content, candidates, old_string, new_string, replace_all, false)) |res| {
+            return res;
         }
     }
     {
         const candidates = try contextAware(a, content, old_string);
-        if (try tryMatch(a, content, candidates, old_string, new_string, replace_all, &any_found)) |res| {
-            return .{ .ok = .{
-                .content = try allocator.dupe(u8, res.content),
-                .approximate = true,
-                .count = res.count,
-            } };
+        if (try tryStrategy(allocator, a, content, candidates, old_string, new_string, replace_all, true)) |res| {
+            return res;
         }
     }
 
-    if (any_found) return .{ .err = MULTIPLE_MATCHES };
     return .{ .err = NO_MATCH };
 }
 
@@ -939,4 +994,48 @@ test "fuzzy replace upstream cases" {
         "if x:\n    a()\n      c()\n",
     );
     try expectReplace("// こんにちは世界\n// hello", "// こんにちは世界", R, false, "REPLACED\n// hello");
+}
+
+test "fuzzy replace preserves trailing newline in line trimmed matches" {
+    try expectReplace(
+        "  a\n  b\nc\n",
+        "a\nb\n",
+        "x\ny\n",
+        false,
+        "  x\n  y\nc\n",
+    );
+    try expectReplace(
+        "  a\n  b",
+        "a\nb\n",
+        "x\ny\n",
+        false,
+        "  x\n  y\n",
+    );
+}
+
+test "fuzzy replace treats ambiguous matches across candidates as multiple" {
+    try expectReplaceErr("  foo\n\tfoo\n", "foo", "x", false, MULTIPLE_MATCHES);
+    try expectReplace("  foo\n\tfoo\n", "foo", "x", true, "  x\n\tx\n");
+}
+
+test "fuzzy replace replace_all applies every matching span with its indentation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try replace(arena, "  a\n  b\n\ta\n\tb\n", "a\nb", "x\ny", true);
+    try testing.expectEqual(@as(usize, 2), res.ok.count);
+    try testing.expectEqualStrings("  x\n  y\n\tx\n\ty\n", res.ok.content);
+}
+
+test "fuzzy replace reports the applied text after escape normalization" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const res = try replace(arena, "say(\"a\")\n", "say(\\\"a\\\")", "say(\\\"x\\ny\\\")", false);
+    try testing.expectEqualStrings("say(\"x\ny\")\n", res.ok.content);
+    try testing.expectEqual(@as(usize, 1), res.ok.applied.len);
+    try testing.expectEqualStrings("say(\"a\")", res.ok.applied[0].old);
+    try testing.expectEqualStrings("say(\"x\ny\")", res.ok.applied[0].new);
 }

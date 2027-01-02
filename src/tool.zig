@@ -737,6 +737,26 @@ pub const Registry = struct {
         }
     }
 
+    fn resolveFileScopePaths(
+        self: *Registry,
+        allocator: std.mem.Allocator,
+        raw_scopes: []const []const u8,
+    ) ![]const []const u8 {
+        if (raw_scopes.len == 0) return &.{};
+        var resolved: std.ArrayList([]const u8) = .empty;
+        for (raw_scopes) |raw| {
+            try resolved.append(
+                allocator,
+                try file_tools.resolvePath(allocator, self.ioFor(), self.activeCwd(), self.activeHome(), raw),
+            );
+        }
+        return resolved.toOwnedSlice(allocator);
+    }
+
+    fn isFilePathScopeTool(name: []const u8) bool {
+        return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit");
+    }
+
     /// Resolve the permission scopes for a tool call. Returns `null` when the
     /// tool is unknown or its arguments are not valid JSON, in which case the
     /// permission gate is skipped because `execute` reports those errors.
@@ -805,7 +825,11 @@ pub const Registry = struct {
                     return .{ .force_prompt = true };
                 }
 
-                return try permissions.normalizeCallScopes(allocator, tool.name, raw_scopes.items);
+                const scopes = if (Registry.isFilePathScopeTool(tool.name))
+                    try self.resolveFileScopePaths(allocator, raw_scopes.items)
+                else
+                    raw_scopes.items;
+                return try permissions.normalizeCallScopes(allocator, tool.name, scopes);
             },
         }
     }
@@ -4731,12 +4755,15 @@ test "embedded read write edit tool definitions schemas headers and scopes" {
     try std.testing.expectEqualStrings("/tmp/e.txt", edit_info.summary);
 
     const read_scopes = (try reg.callScopes(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":1,\"limit\":1}"))).?;
+    const read_path = try file_tools.resolvePath(arena, std.testing.io, reg.cwd, null, "/tmp/a.txt");
     try std.testing.expectEqual(@as(usize, 1), read_scopes.scopes.len);
-    try std.testing.expectEqualStrings("/tmp/a.txt", read_scopes.scopes[0]);
+    try std.testing.expectEqualStrings(read_path, read_scopes.scopes[0]);
     const write_scopes = (try reg.callScopes(arena, testCall("write", "{\"file_path\":\"/tmp/b.txt\",\"content\":\"x\"}"))).?;
-    try std.testing.expectEqualStrings("/tmp/b.txt", write_scopes.scopes[0]);
+    const write_path = try file_tools.resolvePath(arena, std.testing.io, reg.cwd, null, "/tmp/b.txt");
+    try std.testing.expectEqualStrings(write_path, write_scopes.scopes[0]);
     const edit_scopes = (try reg.callScopes(arena, testCall("edit", "{\"path\":\"/tmp/e.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}"))).?;
-    try std.testing.expectEqualStrings("/tmp/e.txt", edit_scopes.scopes[0]);
+    const edit_path = try file_tools.resolvePath(arena, std.testing.io, reg.cwd, null, "/tmp/e.txt");
+    try std.testing.expectEqualStrings(edit_path, edit_scopes.scopes[0]);
 
     const hints = reg.promptHints();
     try std.testing.expectEqual(@as(usize, 2), hints.len);
@@ -4744,6 +4771,63 @@ test "embedded read write edit tool definitions schemas headers and scopes" {
         "- When using the **read** tool, only read the sections you actually need.",
         hints[1],
     );
+}
+
+test "file tool permission scopes resolve relative tilde and dotdot paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tempAbsPath(arena, &tmp);
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.createDirPath(io, "etc");
+    try tmp.dir.createDirPath(io, "secret");
+
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", root }});
+    const allow_scope = try std.fmt.allocPrint(arena, "{s}/repo/*", .{root});
+    const deny_read_scope = try std.fmt.allocPrint(arena, "{s}/secret/file.txt", .{root});
+    const deny_edit_scope = try std.fmt.allocPrint(arena, "{s}/secret/edit.txt", .{root});
+    const rules = [_]permissions.Rule{
+        .{ .tool = "read", .scope = allow_scope, .effect = .allow },
+        .{ .tool = "read", .scope = deny_read_scope, .effect = .deny },
+        .{ .tool = "edit", .scope = deny_edit_scope, .effect = .deny },
+    };
+    var reg = try Registry.init(arena, io, .{
+        .cwd = root,
+        .env = env_map.env(),
+        .permissions = .{ .rules = &rules },
+    });
+    defer reg.deinit();
+
+    const repo_file = try std.fs.path.join(arena, &.{ root, "repo", "ok.txt" });
+    inline for (.{ "repo/ok.txt", "./repo/./ok.txt", "~/repo/ok.txt", "repo/../repo/ok.txt" }) |raw| {
+        const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":1}}", .{raw});
+        const scopes = (try reg.callScopes(arena, testCall("read", args))).?;
+        try std.testing.expectEqualStrings(repo_file, scopes.scopes[0]);
+        try std.testing.expect(reg.permissions.check("read", scopes) == .allowed);
+    }
+
+    const escape_args = "{\"path\":\"repo/../etc/x.txt\",\"offset\":1,\"limit\":1}";
+    const escape_scopes = (try reg.callScopes(arena, testCall("read", escape_args))).?;
+    const etc_file = try std.fs.path.join(arena, &.{ root, "etc", "x.txt" });
+    try std.testing.expectEqualStrings(etc_file, escape_scopes.scopes[0]);
+    try std.testing.expect(reg.permissions.check("read", escape_scopes) == .needs_prompt);
+
+    reg.permissions.setYolo(true);
+    const denied_args = "{\"path\":\"secret/./file.txt\",\"offset\":1,\"limit\":1}";
+    const denied_scopes = (try reg.callScopes(arena, testCall("read", denied_args))).?;
+    try std.testing.expect(reg.permissions.check("read", denied_scopes) == .denied);
+
+    const edit_args = "{\"path\":\"secret/./edit.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}";
+    const edit_scopes = (try reg.callScopes(arena, testCall("edit", edit_args))).?;
+    try std.testing.expect(reg.permissions.check("edit", edit_scopes) == .denied);
+
+    const write_args = "{\"path\":\"etc/./write.txt\",\"content\":\"x\"}";
+    const write_scopes = (try reg.callScopes(arena, testCall("write", write_args))).?;
+    const etc_write = try std.fs.path.join(arena, &.{ root, "etc", "write.txt" });
+    try std.testing.expectEqualStrings(etc_write, write_scopes.scopes[0]);
 }
 
 const READ_OFFSET_HINT = "Use offset=1 for the top of the file";
@@ -4917,7 +5001,8 @@ test "embedded read tool pages lines truncates cuts and reports errors" {
     const bad_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{bad_path});
     const bad = try reg.execute(arena, io, testCall("read", bad_args));
     try std.testing.expect(bad.is_error);
-    try expectContains(bad.text, "non-utf8 content; use read_bytes");
+    try expectContains(bad.text, "non-utf8 content; use bash to inspect it");
+    try expectContains(dir_out.text, "use bash to list it");
 }
 
 test "embedded write tool handles files append newline paths and plan guard" {
@@ -5077,7 +5162,7 @@ test "embedded edit tool handles fuzzy replace_all errors crlf shift approx and 
     try std.testing.expectEqualStrings("fn f() {\r\n    b();\r\n    c();\r\n}\r\n", try tmp.dir.readFile(io, "crlf.txt", &buf));
 
     // No match and empty old string errors leave the file untouched.
-    const before_fail = try tmp.dir.readFile(io, "crlf.txt", &buf);
+    const before_fail = try arena.dupe(u8, try tmp.dir.readFile(io, "crlf.txt", &buf));
     const no_match = try reg.execute(arena, io, testCall("edit", "{\"path\":\"crlf.txt\",\"old_string\":\"missing\",\"new_string\":\"x\"}"));
     try std.testing.expect(no_match.is_error);
     try std.testing.expectEqualStrings(fuzzy_replace.NO_MATCH, no_match.text);

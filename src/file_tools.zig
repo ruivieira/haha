@@ -47,40 +47,9 @@ fn errorFmt(allocator: Allocator, comptime fmt: []const u8, args: anytype) !Tool
     return errorResult(text);
 }
 
-/// Lexically normalize `.` and `..` segments, keeping a leading `/` for
-/// absolute paths and `.` for an empty relative path.
-pub fn normalizePath(allocator: Allocator, path: []const u8) ![]u8 {
-    if (path.len == 0) return allocator.dupe(u8, ".");
-    const absolute = path[0] == '/';
-    var parts: std.ArrayList([]const u8) = .empty;
-    defer parts.deinit(allocator);
-    var it = std.mem.tokenizeScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
-                _ = parts.pop();
-            } else if (!absolute) {
-                try parts.append(allocator, "..");
-            }
-            continue;
-        }
-        try parts.append(allocator, part);
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    if (absolute) try out.append(allocator, '/');
-    for (parts.items, 0..) |part, i| {
-        if (i > 0) try out.append(allocator, '/');
-        try out.appendSlice(allocator, part);
-    }
-    if (out.items.len == 0) try out.append(allocator, '.');
-    return out.toOwnedSlice(allocator);
-}
-
 /// Expand a leading `~` using `home`, resolve relative paths against `cwd`,
-/// and normalize `.`/`..` segments.
-pub fn resolvePath(allocator: Allocator, cwd: []const u8, home: ?[]const u8, raw: []const u8) ![]u8 {
+/// follow symlinks before collapsing `..`, and normalize the rest.
+pub fn resolvePath(allocator: Allocator, io: std.Io, cwd: []const u8, home: ?[]const u8, raw: []const u8) ![]u8 {
     var expanded: std.ArrayList(u8) = .empty;
     defer expanded.deinit(allocator);
     if (raw.len > 0 and raw[0] == '~' and (raw.len == 1 or raw[1] == '/')) {
@@ -98,19 +67,7 @@ pub fn resolvePath(allocator: Allocator, cwd: []const u8, home: ?[]const u8, raw
     } else {
         try expanded.appendSlice(allocator, raw);
     }
-
-    var full: std.ArrayList(u8) = .empty;
-    defer full.deinit(allocator);
-    if (expanded.items.len > 0 and expanded.items[0] == '/') {
-        try full.appendSlice(allocator, expanded.items);
-    } else {
-        try full.appendSlice(allocator, cwd);
-        if (full.items.len > 0 and full.items[full.items.len - 1] != '/') {
-            try full.append(allocator, '/');
-        }
-        try full.appendSlice(allocator, expanded.items);
-    }
-    return normalizePath(allocator, full.items);
+    return plan.resolveLandingPath(allocator, io, cwd, expanded.items);
 }
 
 const CutEntry = struct {
@@ -238,7 +195,7 @@ fn scanFile(
             if (std.mem.indexOfScalar(u8, chunk, '\n')) |nl| {
                 scanner.processSegment(chunk[0..nl]) catch |err| return err;
                 scanner.finishLine() catch |err| switch (err) {
-                    error.NonUtf8 => return .{ .err = "non-utf8 content; use read_bytes" },
+                    error.NonUtf8 => return .{ .err = "non-utf8 content; use bash to inspect it" },
                     else => return err,
                 };
                 chunk = chunk[nl + 1 ..];
@@ -250,7 +207,7 @@ fn scanFile(
     }
     if (scanner.line_seen > 0) {
         scanner.finishLine() catch |err| switch (err) {
-            error.NonUtf8 => return .{ .err = "non-utf8 content; use read_bytes" },
+            error.NonUtf8 => return .{ .err = "non-utf8 content; use bash to inspect it" },
             else => return err,
         };
     }
@@ -374,7 +331,7 @@ pub fn readTool(
     offset: i64,
     limit: i64,
 ) !ToolResult {
-    const path = try resolvePath(allocator, cwd, home, raw_path);
+    const path = try resolvePath(allocator, io, cwd, home, raw_path);
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => {
             return errorFmt(allocator, "error: path not found: {s}", .{path});
@@ -382,7 +339,10 @@ pub fn readTool(
         else => return errorFmt(allocator, "read error: {s}", .{@errorName(err)}),
     };
     if (stat.kind == .directory) {
-        return errorResult("error: path is a directory, use the list tool instead");
+        return errorResult("error: path is a directory; use bash to list it");
+    }
+    if (stat.kind != .file) {
+        return errorResult("error: path is not a regular file");
     }
 
     const max_line_bytes: usize = if (limit == 1) MAX_SINGLE_LINE_BYTES else DEFAULT_MAX_LINE_BYTES;
@@ -452,6 +412,22 @@ fn preserveTrailingNewline(
     return .{ .data = content };
 }
 
+var append_mutex: std.Io.Mutex = .init;
+
+fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
+    var permissions: std.Io.File.Permissions = .default_file;
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| {
+        if (stat.kind == .file) permissions = stat.permissions;
+    } else |_| {}
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = permissions,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, data);
+    try atomic.replace(io);
+}
+
 pub fn writeTool(
     allocator: Allocator,
     io: std.Io,
@@ -462,7 +438,7 @@ pub fn writeTool(
     append: bool,
     plan_path: ?[]const u8,
 ) !ToolResult {
-    const path = try resolvePath(allocator, cwd, home, raw_path);
+    const path = try resolvePath(allocator, io, cwd, home, raw_path);
     if (plan_path) |pp| {
         if (!plan.samePlanPath(allocator, io, cwd, path, pp)) {
             return errorResult(plan.PLAN_WRITE_RESTRICTED);
@@ -484,6 +460,8 @@ pub fn writeTool(
     defer if (payload.owned) |owned| allocator.free(owned);
 
     if (append) {
+        append_mutex.lockUncancelable(io);
+        defer append_mutex.unlock(io);
         var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
             return errorFmt(allocator, "write error: {s}", .{@errorName(err)});
         };
@@ -495,7 +473,7 @@ pub fn writeTool(
             return errorFmt(allocator, "write error: {s}", .{@errorName(err)});
         };
     } else {
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = payload.data }) catch |err| {
+        writeFileAtomic(io, path, payload.data) catch |err| {
             return errorFmt(allocator, "write error: {s}", .{@errorName(err)});
         };
     }
@@ -532,6 +510,7 @@ const FuzzyCtx = struct {
     replace_all: bool,
     approximate: bool = false,
     count: usize = 0,
+    applied: []const fuzzy_replace.Applied = &.{},
 };
 
 fn fuzzyTransform(ctx: *FuzzyCtx, allocator: Allocator, content: []const u8) anyerror!edit_helpers.TransformResult {
@@ -541,6 +520,7 @@ fn fuzzyTransform(ctx: *FuzzyCtx, allocator: Allocator, content: []const u8) any
         .ok => |ok| {
             ctx.approximate = ok.approximate;
             ctx.count = ok.count;
+            ctx.applied = ok.applied;
             return .{ .ok = ok.content };
         },
     }
@@ -557,7 +537,7 @@ pub fn editTool(
     replace_all: bool,
     plan_path: ?[]const u8,
 ) !ToolResult {
-    const path = try resolvePath(allocator, cwd, home, raw_path);
+    const path = try resolvePath(allocator, io, cwd, home, raw_path);
     if (plan_path) |pp| {
         if (!plan.samePlanPath(allocator, io, cwd, path, pp)) {
             return errorResult(plan.PLAN_WRITE_RESTRICTED);
@@ -569,7 +549,7 @@ pub fn editTool(
     };
     defer allocator.free(before);
     if (!std.unicode.utf8ValidateSlice(before)) {
-        return errorResult("read error: non-utf8 content; use read_bytes");
+        return errorResult("read error: non-utf8 content; use bash to inspect it");
     }
 
     var ctx = FuzzyCtx{ .old = old_string, .new = new_string, .replace_all = replace_all };
@@ -580,7 +560,7 @@ pub fn editTool(
     };
     defer allocator.free(after);
 
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = after }) catch |err| {
+    writeFileAtomic(io, path, after) catch |err| {
         return errorFmt(allocator, "write error: {s}", .{@errorName(err)});
     };
 
@@ -600,11 +580,11 @@ pub fn editTool(
         try summary.appendSlice(allocator, shift_text);
     }
     const text = try summary.toOwnedSlice(allocator);
-    const annotation = try edit_helpers.diffStat(allocator, &.{.{
-        .old = old_string,
-        .new = new_string,
-        .times = ctx.count,
-    }});
+    const blocks = try allocator.alloc(edit_helpers.DiffBlock, ctx.applied.len);
+    for (ctx.applied, 0..) |span, i| {
+        blocks[i] = .{ .old = span.old, .new = span.new };
+    }
+    const annotation = try edit_helpers.diffStat(allocator, blocks);
     return .{
         .text = text,
         .output = try allocator.dupe(u8, text),
@@ -629,13 +609,30 @@ test "file tools path resolution expands tilde resolves relative and normalizes"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const io = testing.io;
 
-    try testing.expectEqualStrings("/home/u", try resolvePath(arena, "/work", "/home/u", "~"));
-    try testing.expectEqualStrings("/home/u/a/b", try resolvePath(arena, "/work", "/home/u", "~/a/b"));
-    try testing.expectEqualStrings("/work/src/main.zig", try resolvePath(arena, "/work", "/home/u", "src/main.zig"));
-    try testing.expectEqualStrings("/work/other/x", try resolvePath(arena, "/work", "/home/u", "src/../other/./x"));
-    try testing.expectEqualStrings("/abs/x", try resolvePath(arena, "/work", "/home/u", "/abs/../abs/x"));
-    try testing.expectEqualStrings("/work/~tilde/file", try resolvePath(arena, "/work", "/home/u", "~tilde/file"));
+    try testing.expectEqualStrings("/xhome/u", try resolvePath(arena, io, "/xwork", "/xhome/u", "~"));
+    try testing.expectEqualStrings("/xhome/u/a/b", try resolvePath(arena, io, "/xwork", "/xhome/u", "~/a/b"));
+    try testing.expectEqualStrings("/xwork/src/main.zig", try resolvePath(arena, io, "/xwork", "/xhome/u", "src/main.zig"));
+    try testing.expectEqualStrings("/xwork/other/x", try resolvePath(arena, io, "/xwork", "/xhome/u", "src/../other/./x"));
+    try testing.expectEqualStrings("/xabs/x", try resolvePath(arena, io, "/xwork", "/xhome/u", "/xabs/../xabs/x"));
+    try testing.expectEqualStrings("/xwork/~tilde/file", try resolvePath(arena, io, "/xwork", "/xhome/u", "~tilde/file"));
+}
+
+test "file tools path resolution follows symlinks before collapsing dotdot" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+    try tmp.dir.createDirPath(io, "real/sub");
+    try tmp.dir.symLink(io, "real/sub", "link", .{ .is_directory = true });
+
+    const resolved = try resolvePath(arena, io, root, null, "link/../file.txt");
+    const expected = try std.fs.path.join(arena, &.{ root, "real", "file.txt" });
+    try testing.expectEqualStrings(expected, resolved);
 }
 
 test "file tools read aligns line numbers and handles offsets" {
@@ -685,7 +682,7 @@ test "file tools read empty files invalid utf8 long lines and errors" {
     const bad_path = try std.fs.path.join(arena, &.{ root, "bad.txt" });
     const bad = try readTool(arena, io, "/work", "/home/u", bad_path, 1, 0);
     try testing.expect(bad.is_error);
-    try testing.expectEqualStrings("read error: non-utf8 content; use read_bytes", bad.text);
+    try testing.expectEqualStrings("read error: non-utf8 content; use bash to inspect it", bad.text);
 
     const long_line = try arena.alloc(u8, 9000);
     for (long_line, 0..) |*c, i| c.* = if (i < 8999) 'x' else 'y';
@@ -711,7 +708,11 @@ test "file tools read empty files invalid utf8 long lines and errors" {
 
     const dir_res = try readTool(arena, io, "/work", "/home/u", root, 1, 0);
     try testing.expect(dir_res.is_error);
-    try testing.expectEqualStrings("error: path is a directory, use the list tool instead", dir_res.text);
+    try testing.expectEqualStrings("error: path is a directory; use bash to list it", dir_res.text);
+
+    const dev_null = try readTool(arena, io, "/work", "/home/u", "/dev/null", 1, 0);
+    try testing.expect(dev_null.is_error);
+    try testing.expectEqualStrings("error: path is not a regular file", dev_null.text);
 }
 
 test "file tools write creates parents appends preserves newline and guard" {
@@ -801,7 +802,7 @@ test "file tools edit fuzzy crlf shift stats and errors" {
     try testing.expect(!crlf.is_error);
     try testing.expectEqualStrings("fn f() {\r\n    b();\r\n    c();\r\n}\r\n", try tmp.dir.readFile(io, "crlf.txt", &buf));
 
-    const no_match_before = try tmp.dir.readFile(io, "f.txt", &buf);
+    const no_match_before = try arena.dupe(u8, try tmp.dir.readFile(io, "f.txt", &buf));
     const no_match = try editTool(arena, io, root, "/home/u", path, "Z", "Q", false, null);
     try testing.expect(no_match.is_error);
     try testing.expectEqualStrings(fuzzy_replace.NO_MATCH, no_match.text);
@@ -832,4 +833,21 @@ test "file tools edit fuzzy crlf shift stats and errors" {
     );
     try testing.expect(!approx.is_error);
     try testing.expect(std.mem.indexOf(u8, approx.text, "matched approximately. Re-read the file before editing it again") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "escaping.txt", .data = "say(\"a\")\n" });
+    const escaping_path = try std.fs.path.join(arena, &.{ root, "escaping.txt" });
+    const escaping = try editTool(
+        arena,
+        io,
+        root,
+        "/home/u",
+        escaping_path,
+        "say(\\\"a\\\")",
+        "say(\\\"x\\ny\\\")",
+        false,
+        null,
+    );
+    try testing.expect(!escaping.is_error);
+    try testing.expectEqualStrings("+2 -1", escaping.annotation);
+    try testing.expectEqualStrings("say(\"x\ny\")\n", try tmp.dir.readFile(io, "escaping.txt", &buf));
 }
