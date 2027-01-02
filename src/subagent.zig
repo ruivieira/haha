@@ -258,7 +258,12 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
     var capture_ptr: ?*tool.StructuredCapture = null;
     if (req.output_schema_json) |schema_json| {
         capture_storage = tool.StructuredCapture.init(allocator, schema_json);
-        if (req.initial_capture_json) |v| capture_storage.setInitialValue(v);
+        if (req.initial_capture_json) |v| {
+            // A resume with a new prompt is a fresh request: stale captured
+            // output must not let the revised run finish without capturing.
+            const revised_resume = req.is_resume and std.mem.trim(u8, req.prompt, " \t\r\n").len > 0;
+            if (!revised_resume) capture_storage.setInitialValue(v);
+        }
         capture_ptr = &capture_storage;
     }
     defer if (capture_ptr) |c| c.deinit();
@@ -814,6 +819,131 @@ test "subagent checkpoints after rounds and resumes from saved history" {
     try expectContains(sent[0].body, "first answer");
     try expectContains(sent[0].body, "continue please");
     try expectContains(resumed.text, "second answer");
+}
+
+test "subagent ignores restored structured capture when the resume prompt is revised" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    const ckpt_path = try checkpoint.recordPath(a, base, "chat", "t-resume-revised");
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"structured_output","arguments":"{\"value\":42}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const first_bodies = [_][]const u8{ tool_body, first_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &first_bodies);
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const first = try run(&te.ctx, a, .{
+        .task_id = "t-resume-revised",
+        .description = "schema checkpoint",
+        .prompt = "produce output",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .output_schema_json = schema_json,
+        .checkpoint_path = ckpt_path,
+        .created_at = 950,
+        .control = &control,
+    });
+    try std.testing.expect(!first.is_error);
+    try std.testing.expectEqualStrings("{\"value\":42}", first.capture_json.?);
+    var saved = (try checkpoint.load(a, std.testing.io, ckpt_path)).?;
+    defer saved.deinit(a);
+    try std.testing.expectEqualStrings("{\"value\":42}", saved.structured_value_json.?);
+
+    // Resume with a revised prompt: the old capture must be discarded and a
+    // fresh structured_output capture required.
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"plain answer"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var control2 = agent.TurnControl.init(a, std.testing.io);
+    defer control2.deinit();
+    const resumed = try run(&te.ctx, a, .{
+        .task_id = "t-resume-revised",
+        .description = "schema checkpoint",
+        .prompt = "revise the output",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .output_schema_json = schema_json,
+        .checkpoint_path = ckpt_path,
+        .is_resume = true,
+        .initial_history = saved.history,
+        .initial_stats = .{ .turns = saved.turns, .tool_calls = saved.tool_calls, .failed_tool_calls = saved.failed_tool_calls },
+        .initial_capture_json = saved.structured_value_json,
+        .created_at = 950,
+        .control = &control2,
+    });
+    try std.testing.expect(resumed.is_error);
+    try expectContains(resumed.text, "subagent finished without calling structured_output");
+    try std.testing.expect(std.mem.indexOf(u8, resumed.text, "42") == null);
+    try std.testing.expect(resumed.capture_json == null);
+    const requests = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), requests.len);
+    try expectContains(requests[0].body, "revise the output");
+}
+
+test "subagent keeps restored structured capture for an unchanged resume prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"continued"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const preserved = try run(&te.ctx, a, .{
+        .task_id = "t-resume-unchanged",
+        .description = "schema checkpoint",
+        .prompt = "   ",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .output_schema_json = schema_json,
+        .is_resume = true,
+        .initial_history = &.{.{ .role = "user", .content = "produce output" }},
+        .initial_capture_json = "{\"value\":42}",
+        .control = &control,
+    });
+    try std.testing.expect(!preserved.is_error);
+    try expectContains(preserved.text, "{\"value\":42}");
+    try std.testing.expectEqualStrings("{\"value\":42}", preserved.capture_json.?);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
 }
 
 test "subagent permission denials are inherited from shared manager" {
