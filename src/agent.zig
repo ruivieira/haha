@@ -407,19 +407,19 @@ fn drainControl(
     control: ?*TurnControl,
     history: *std.ArrayList(provider.Message),
     gauge: *context.Gauge,
-) Result(bool) {
-    const ctl = control orelse return .{ .ok = false };
+) Result(usize) {
+    const ctl = control orelse return .{ .ok = 0 };
     if (ctl.isCancelled()) return .{ .err = .Cancelled };
     _ = ctl.takeInterrupt();
-    var changed = false;
+    var appended: usize = 0;
     while (ctl.popMessage(allocator)) |msg| {
         switch (appendUserSteering(allocator, msg, history, gauge)) {
             .ok => {},
             .err => |e| return .{ .err = e },
         }
-        changed = true;
+        appended += 1;
     }
-    return .{ .ok = changed };
+    return .{ .ok = appended };
 }
 
 fn appendSyntheticToolResult(
@@ -712,7 +712,11 @@ pub fn runTurn(
 
     outer: while (true) {
         switch (drainControl(allocator, on_event.control, &history, &local_gauge)) {
-            .ok => {},
+            .ok => |drained| {
+                // Newly drained messages must survive the compaction below
+                // verbatim instead of being rolled into the summary.
+                if (drained > 0) carry_len += @intCast(drained);
+            },
             .err => |e| return .{ .err = e },
         }
         if (max_steps) |limit| {
@@ -856,7 +860,7 @@ pub fn runTurn(
                             .ok => {},
                             .err => |e| return .{ .err = e },
                         }
-                        carry_len = 1;
+                        carry_len = @intCast(drained.len);
                         restart = true;
                         continue :outer;
                     }
@@ -1887,6 +1891,187 @@ test "agent run_turn auto-compacts after a tool round and appends a continue pro
     try expectContains(final_sent, context.SUMMARY_QUESTION);
     try expectContains(final_sent, "Summary");
     try expectContains(final_sent, context.CONTINUE_PROMPT);
+}
+
+const ToolSteerCompactCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    final_body: []const u8,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *ToolSteerCompactCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *ToolSteerCompactCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| return self.push("pending:{s}:{s}", .{ e.id, e.name }),
+            .ToolResult => |e| {
+                if (!self.push("result:{s}", .{e.text})) return false;
+                self.control.pushMessage("steer one", false) catch return false;
+                self.control.pushMessage("steer two", false) catch return false;
+                return true;
+            },
+            .CompactionStarted => {
+                if (!self.push("started", .{})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost(
+                    "/v1/chat/completions",
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Summary\"}}]}\n\ndata: [DONE]\n\n",
+                );
+                return true;
+            },
+            .CompactionDone => |e| {
+                if (!self.push("done:{s}", .{e.summary})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost("/v1/chat/completions", 200, self.final_body);
+                return true;
+            },
+            else => return true,
+        }
+    }
+};
+
+test "agent run_turn keeps drained steering messages out of the compaction summary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"content":"checking"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = ToolSteerCompactCtx{ .allocator = arena, .control = &control, .final_body = final_body };
+    var cb = callbackFor(ToolSteerCompactCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("steer one", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("steer two", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[4].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, "printf out");
+    try expectNotContains(summary_sent, "steer one");
+    try expectNotContains(summary_sent, "steer two");
+    const final_sent = requestBody(sent[2]);
+    try expectContains(final_sent, context.SUMMARY_QUESTION);
+    try expectContains(final_sent, "steer one");
+    try expectContains(final_sent, "steer two");
+}
+
+const MultiFollowUpCtx = struct {
+    control: *TurnControl,
+
+    fn onEvent(self: *MultiFollowUpCtx, ev: Event) bool {
+        if (ev == .Delta and std.mem.eql(u8, ev.Delta.text, "first")) {
+            self.control.pushMessage("follow one", false) catch return false;
+            self.control.pushMessage("follow two", false) catch return false;
+        }
+        return true;
+    }
+};
+
+test "agent run_turn keeps multiple messages drained after a reply out of the summary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"second"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, summary_body, second_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = MultiFollowUpCtx{ .control = &control };
+    var cb = callbackFor(MultiFollowUpCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("follow one", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("follow two", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("second", outcome.messages[4].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, "hello");
+    try expectNotContains(summary_sent, "follow one");
+    try expectNotContains(summary_sent, "follow two");
+    const final_sent = requestBody(sent[2]);
+    try expectContains(final_sent, context.SUMMARY_QUESTION);
+    try expectContains(final_sent, "follow one");
+    try expectContains(final_sent, "follow two");
 }
 
 test "agent run_turn recovers once from a context overflow" {
