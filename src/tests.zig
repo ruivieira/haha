@@ -8,6 +8,9 @@ test {
     _ = @import("chat_ui.zig");
     _ = @import("config.zig");
     _ = @import("context.zig");
+    _ = @import("edit_helpers.zig");
+    _ = @import("file_tools.zig");
+    _ = @import("fuzzy_replace.zig");
     _ = @import("http_client.zig");
     _ = @import("input.zig");
     _ = @import("instructions.zig");

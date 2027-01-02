@@ -647,7 +647,7 @@ fn applyReply(
                     .is_error = true,
                 };
             } else {
-                outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };
+                outcome = registry.executeWithApprovedScopes(allocator, io, exec_call, scopes.scopes) catch return .{ .err = oomError() };
             }
         } else {
             outcome = registry.execute(allocator, io, exec_call) catch return .{ .err = oomError() };
@@ -1560,7 +1560,7 @@ test "agent apply_reply turns malformed and unknown calls into error tool result
     var rec = Recorder{ .allocator = arena };
     const calls = [_]provider.ToolCall{
         testCall("call_1", "bash", "{broken"),
-        testCall("call_2", "read", "{}"),
+        testCall("call_2", "grep", "{}"),
     };
     const reply = provider.Reply{ .text = "", .usage = null, .tool_calls = &calls };
     const outcome = try expectOk(StepOutcome, applyReply(arena, std.testing.io, registry, &history, reply, rec.callback()));
@@ -1568,14 +1568,14 @@ test "agent apply_reply turns malformed and unknown calls into error tool result
     try std.testing.expectEqual(@as(usize, 4), rec.events.items.len);
     try std.testing.expectEqualStrings("call:bash {broken", rec.events.items[0]);
     try std.testing.expect(std.mem.startsWith(u8, rec.events.items[1], "error:invalid arguments for bash"));
-    try std.testing.expectEqualStrings("call:read {}", rec.events.items[2]);
-    try std.testing.expect(std.mem.startsWith(u8, rec.events.items[3], "error:unknown tool 'read'"));
+    try std.testing.expectEqualStrings("call:grep {}", rec.events.items[2]);
+    try std.testing.expect(std.mem.startsWith(u8, rec.events.items[3], "error:unknown tool 'grep'"));
     try std.testing.expectEqual(@as(usize, 4), history.items.len);
     try std.testing.expectEqualStrings("tool", history.items[2].role);
     try expectContains(history.items[2].content, "invalid arguments for bash");
     try std.testing.expectEqualStrings("call_1", history.items[2].tool_call_id.?);
     try std.testing.expectEqualStrings("tool", history.items[3].role);
-    try expectContains(history.items[3].content, "unknown tool 'read'");
+    try expectContains(history.items[3].content, "unknown tool 'grep'");
     try std.testing.expectEqualStrings("call_2", history.items[3].tool_call_id.?);
 }
 
