@@ -28,6 +28,7 @@ pub const View = struct {
     description: []const u8,
     subagent_type: []const u8,
     model_spec: []const u8,
+    invocation_id: []const u8 = "",
     status: tasks.TaskStatus = .queued,
     background: bool = false,
     movable: bool = false,
@@ -47,6 +48,7 @@ pub const View = struct {
         allocator.free(self.description);
         allocator.free(self.subagent_type);
         allocator.free(self.model_spec);
+        allocator.free(self.invocation_id);
         for (self.entries.items) |e| {
             allocator.free(e.id);
             allocator.free(e.name);
@@ -199,6 +201,7 @@ pub const State = struct {
         var desc: []const u8 = "";
         var kind: []const u8 = "research";
         var model: []const u8 = "";
+        var invocation_id: []const u8 = "";
         var status: tasks.TaskStatus = .saved;
         var stats: @import("subagent.zig").Stats = .{};
         var background = false;
@@ -208,6 +211,7 @@ pub const State = struct {
                 desc = info.description;
                 kind = info.subagent_type;
                 model = info.model_spec;
+                invocation_id = info.invocation_id;
                 status = info.status;
                 stats = info.stats;
                 background = info.background;
@@ -223,6 +227,7 @@ pub const State = struct {
                 .description = self.allocator.dupe(u8, desc) catch "",
                 .subagent_type = self.allocator.dupe(u8, kind) catch "",
                 .model_spec = self.allocator.dupe(u8, model) catch "",
+                .invocation_id = self.allocator.dupe(u8, invocation_id) catch "",
                 .status = status,
                 .background = background,
                 .movable = movable,
@@ -320,6 +325,10 @@ pub const State = struct {
         if (effective.model_spec.len > 0) {
             self.allocator.free(view.model_spec);
             view.model_spec = self.allocator.dupe(u8, effective.model_spec) catch "";
+        }
+        if (effective.invocation_id.len > 0) {
+            self.allocator.free(view.invocation_id);
+            view.invocation_id = self.allocator.dupe(u8, effective.invocation_id) catch "";
         }
         view.status = effective.status;
         view.background = effective.background;
@@ -489,6 +498,14 @@ pub const State = struct {
 
     pub fn viewFor(self: *State, id: []const u8) ?*View {
         return self.findView(id);
+    }
+
+    pub fn viewForInvocation(self: *const State, invocation_id: []const u8) ?*View {
+        if (invocation_id.len == 0) return null;
+        for (self.views.items) |v| {
+            if (v.invocation_id.len > 0 and std.mem.eql(u8, v.invocation_id, invocation_id)) return v;
+        }
+        return null;
     }
 };
 
@@ -909,4 +926,46 @@ test "task ui task tab scrolls back through earlier rows" {
     try std.testing.expect(!app.contains("notice-11"));
     state.scrollTab("t-scroll", -1000);
     try std.testing.expectEqual(@as(usize, 0), state.viewFor("t-scroll").?.scroll_back);
+}
+
+test "task ui updateStatus stores and frees call ids for view lookup" {
+    const a = std.testing.allocator;
+    var state = State.init(a);
+    defer state.deinit();
+    state.onAgentEvent("t-plain", "plain", .notice, "", "", "hi", "", "", false);
+    try std.testing.expect(state.viewForInvocation("") == null);
+    try std.testing.expect(state.viewForInvocation("call-x") == null);
+
+    const make = struct {
+        fn make(invocation_id: []const u8) tasks.TaskInfo {
+            return .{
+                .id = "t-1",
+                .description = "linked",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .status = .running,
+                .background = true,
+                .movable = false,
+                .stats = .{},
+                .created_at = 100,
+                .started_at = 100,
+                .finished_at = null,
+                .duration_ns = 0,
+                .result_text = null,
+                .is_error = false,
+                .saved = false,
+                .invocation_id = invocation_id,
+            };
+        }
+    }.make;
+
+    state.updateStatus(make("call-x"));
+    const view = state.viewForInvocation("call-x") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("t-1", view.id);
+    try std.testing.expect(state.viewForInvocation("call-y") == null);
+
+    state.updateStatus(make("call-y"));
+    const replaced = state.viewForInvocation("call-y") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("t-1", replaced.id);
+    try std.testing.expect(state.viewForInvocation("call-x") == null);
 }

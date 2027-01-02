@@ -478,6 +478,7 @@ pub const TuiSink = struct {
             .duration_ns = update.duration_ns,
             .stats = update.stats,
             .is_error = update.is_error,
+            .invocation_id = self.dup(update.invocation_id),
         } });
     }
 
@@ -558,6 +559,7 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
             .id = e.id,
             .name = e.name,
             .summary = e.summary,
+            .invocation_id = e.invocation_id,
         } },
         .ToolResult => |e| .{ .ToolResult = .{
             .id = e.id,
@@ -3601,6 +3603,18 @@ test "chat ui task snapshot keeps completed status over a delayed running event"
     defer s.deinit();
     s.setTaskManager(manager);
     s.configureLive(true, 2);
+    _ = ui.onMsg(&s, .{ .ToolCall = .{ .id = "call-quick", .name = "task", .summary = "quick", .invocation_id = "inv-quick" } });
+    _ = ui.onMsg(&s, .{ .TaskAgentEvent = .{
+        .task_id = id,
+        .description = "quick",
+        .kind = .notice,
+        .id = "",
+        .name = "",
+        .text = "stale-step",
+        .output = "",
+        .annotation = "",
+        .is_error = false,
+    } });
     _ = ui.onMsg(&s, .{ .TaskStatus = .{
         .id = id,
         .description = "quick",
@@ -3614,13 +3628,16 @@ test "chat ui task snapshot keeps completed status over a delayed running event"
         .duration_ns = 0,
         .stats = .{},
         .is_error = false,
+        .invocation_id = "inv-quick",
     } });
     const view = s.task_ui.viewFor(id) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(tasks.TaskStatus.done, view.status);
     var app = tui.TestApp(ui.UiMsg).new(a, 80, 24);
     defer app.deinit();
     try app.drawWith(&s, ui.draw);
-    try std.testing.expect(!app.contains("task> "));
+    try std.testing.expect(app.contains("task> quick"));
+    try std.testing.expect(!app.contains("stale-step"));
+    try std.testing.expect(!app.contains("more steps"));
 }
 
 test "chat ui applies [subagents] live options to the UI state" {

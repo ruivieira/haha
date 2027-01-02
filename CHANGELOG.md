@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TUI task UI (`src/task_ui.zig`): `/tasks` and `Ctrl+X` picker, running-first rows with status/duration/type/stats and `Ctrl+R` filter, per-task transcript tabs with streaming entries, per-task steering input, `Ctrl+S` stop, `Ctrl+D` delete, `Ctrl+B` detach, `N tasks · Ctrl+X` hint, ticker redraw while tasks run, and quit confirmation with running tasks.
 - Multi-request TUI permission broker routing concurrent worker/task asks by id, task-labelled permission prompts, and background result delivery (inject into active turn, start new turn when idle, queue otherwise).
 - Line-mode task support: foreground task tool execution, background result drains between lines/after input ends, `/tasks` snapshot output, and unattended denial preserved.
-- Live sub-agent rows in the parent transcript (`[subagents] live`, default true): for running/queued tasks, a `task>` header plus up to `live_lines` (1..12, default 3) most recent activity rows are appended to the transcript tail, update on task events, and disappear on completion.
+- Live sub-agent rows in the parent transcript (`[subagents] live`, default true): each running/queued task renders up to `live_lines` (1..12, default 3) most recent activity rows nested under its spawning `task` tool block, updates on task events, expands to all steps with `Ctrl+O`, and disappears on completion.
 - New `[subagents]` table in `providers.toml` (`max_concurrent`, `keep_days`, `live`, `live_lines`, `allow_background`, `allow_model`, `allow_model_tier`, `default_tier`) with validation, model tier resolution/capping, reusable `resolveModel`, and exact-model gating.
 - Offline tests for audiences, schema validation, checkpoints, model tier resolution, sub-agent execution/nudges/steering/permissions, task manager lifecycle/semaphore/detach/stop/resume/expiry, permission broker, TUI task state/background delivery, and line-mode task flows.
 
@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Per-task live rows now render under the spawning task tool block instead of a shared transcript tail region, so concurrent task output is no longer interleaved or detached from its task call.
+- Live task rows are keyed by a unique invocation id rather than the provider call id, so reused call ids keep their own rows, and active background task blocks stay visible when a turn fails or `/clear` clears the transcript.
 - Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
 - Shutting down the task manager (process exit or failure teardown) no longer marks running sub-agent tasks as intentional user stops: it cancels them, preserves their checkpoints for resume, and delivers a failed completion result.
 - Task tabs accept steering while the parent prompt is locked and keep their scrollback across new events; delayed status events no longer revive completed live rows, and `allow_background = false` blocks `Ctrl+B`/detach.
