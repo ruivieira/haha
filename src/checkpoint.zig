@@ -212,23 +212,17 @@ pub fn decode(allocator: std.mem.Allocator, text: []const u8) !Record {
                         .object => |o| o,
                         else => return error.InvalidCheckpoint,
                     };
-                    var message = provider.Message{
-                        .role = try reqString(allocator, m, "role"),
-                        .content = try reqString(allocator, m, "content"),
-                    };
-                    errdefer {
-                        allocator.free(message.role);
-                        allocator.free(message.content);
-                        for (message.tool_calls) |c| {
-                            allocator.free(c.id);
-                            allocator.free(c.kind);
-                            allocator.free(c.function.name);
-                            allocator.free(c.function.arguments);
-                        }
-                        if (message.tool_calls.len > 0) allocator.free(message.tool_calls);
-                        if (message.tool_call_id) |id| allocator.free(id);
-                    }
-                    message.tool_call_id = try optString(allocator, m, "tool_call_id");
+                    // Register cleanup for every decoded field before allocating
+                    // the next one so a later MissingField/InvalidCheckpoint does
+                    // not leak the fields already decoded. Ownership is handled
+                    // by the errdefers for this loop-body scope and transferred
+                    // to the history list once the message is complete.
+                    const role = try reqString(allocator, m, "role");
+                    errdefer allocator.free(role);
+                    const content = try reqString(allocator, m, "content");
+                    errdefer allocator.free(content);
+                    const tool_call_id = try optString(allocator, m, "tool_call_id");
+                    errdefer if (tool_call_id) |id| allocator.free(id);
                     var calls: std.ArrayList(provider.ToolCall) = .empty;
                     errdefer {
                         for (calls.items) |c| {
@@ -253,12 +247,20 @@ pub fn decode(allocator: std.mem.Allocator, text: []const u8) !Record {
                                         .object => |o| o,
                                         else => return error.InvalidCheckpoint,
                                     };
+                                    const call_id = try reqString(allocator, co, "id");
+                                    errdefer allocator.free(call_id);
+                                    const call_kind = try reqString(allocator, co, "kind");
+                                    errdefer allocator.free(call_kind);
+                                    const fn_name = try reqString(allocator, fo, "name");
+                                    errdefer allocator.free(fn_name);
+                                    const fn_arguments = try reqString(allocator, fo, "arguments");
+                                    errdefer allocator.free(fn_arguments);
                                     try calls.append(allocator, .{
-                                        .id = try reqString(allocator, co, "id"),
-                                        .kind = try reqString(allocator, co, "kind"),
+                                        .id = call_id,
+                                        .kind = call_kind,
                                         .function = .{
-                                            .name = try reqString(allocator, fo, "name"),
-                                            .arguments = try reqString(allocator, fo, "arguments"),
+                                            .name = fn_name,
+                                            .arguments = fn_arguments,
                                         },
                                     });
                                 }
@@ -266,7 +268,12 @@ pub fn decode(allocator: std.mem.Allocator, text: []const u8) !Record {
                             else => return error.InvalidCheckpoint,
                         }
                     }
-                    message.tool_calls = try calls.toOwnedSlice(allocator);
+                    const message = provider.Message{
+                        .role = role,
+                        .content = content,
+                        .tool_calls = try calls.toOwnedSlice(allocator),
+                        .tool_call_id = tool_call_id,
+                    };
                     history.appendAssumeCapacity(message);
                 }
             },
@@ -439,6 +446,91 @@ test "checkpoint decode rejects malformed records" {
     try std.testing.expectError(error.InvalidCheckpoint, decode(a, "[]"));
     try std.testing.expectError(error.MissingField, decode(a, "{}"));
     try std.testing.expectError(error.SyntaxError, decode(a, "{bad"));
+}
+
+fn checkpointJsonWithHistory(allocator: std.mem.Allocator, history_json: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"task_id\":\"t-1\",\"owner\":\"main\",\"description\":\"d\",\"prompt\":\"p\",\"subagent_type\":\"research\",\"model_spec\":\"test/model\",\"history\":[{s}]}}",
+        .{history_json},
+    );
+}
+
+test "checkpoint decode frees partial message and tool-call allocations on failure" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { history: []const u8, expected: anyerror }{
+        // Message decoding stops after "role" is already allocated.
+        .{ .history = "{\"role\":\"user\"}", .expected = error.MissingField },
+        // Second message fails after the first one was built completely.
+        .{
+            .history = "{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\"}",
+            .expected = error.MissingField,
+        },
+        // tool_call_id allocated, then a malformed tool_calls value.
+        .{
+            .history = "{\"role\":\"tool\",\"content\":\"out\",\"tool_call_id\":\"c1\",\"tool_calls\":{}}",
+            .expected = error.InvalidCheckpoint,
+        },
+        // Non-object history entry after a complete message.
+        .{
+            .history = "{\"role\":\"user\",\"content\":\"hi\"},7",
+            .expected = error.InvalidCheckpoint,
+        },
+        // Tool call missing the function object after id/kind exist.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"kind\":\"function\"}]}",
+            .expected = error.MissingField,
+        },
+        // Tool call missing id.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"kind\":\"function\",\"function\":{\"name\":\"n\",\"arguments\":\"a\"}}]}",
+            .expected = error.MissingField,
+        },
+        // Tool call missing kind.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"n\",\"arguments\":\"a\"}}]}",
+            .expected = error.MissingField,
+        },
+        // Tool call missing function name.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"kind\":\"function\",\"function\":{\"arguments\":\"a\"}}]}",
+            .expected = error.MissingField,
+        },
+        // Tool call missing function arguments.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"kind\":\"function\",\"function\":{\"name\":\"n\"}}]}",
+            .expected = error.MissingField,
+        },
+        // Second tool call fails after the first one was appended.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"kind\":\"function\",\"function\":{\"name\":\"n\",\"arguments\":\"a\"}},{\"id\":\"c2\",\"kind\":\"function\",\"function\":{\"name\":\"n\"}}]}",
+            .expected = error.MissingField,
+        },
+        // Non-object tool-call entry after a valid tool call was appended.
+        .{
+            .history = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"kind\":\"function\",\"function\":{\"name\":\"n\",\"arguments\":\"a\"}},7]}",
+            .expected = error.InvalidCheckpoint,
+        },
+    };
+    for (cases) |case| {
+        const text = try checkpointJsonWithHistory(a, case.history);
+        defer a.free(text);
+        try std.testing.expectError(case.expected, decode(a, text));
+    }
+}
+
+test "checkpoint decode transfers message ownership to the record under leak detection" {
+    const a = std.testing.allocator;
+    const text = try checkpointJsonWithHistory(a,
+        \\{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_call_id":"c1","tool_calls":[{"id":"c1","kind":"function","function":{"name":"bash","arguments":"{}"}}]}
+    );
+    defer a.free(text);
+    var record = try decode(a, text);
+    defer record.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), record.history.len);
+    try std.testing.expectEqualStrings("hi", record.history[0].content);
+    try std.testing.expectEqualStrings("c1", record.history[1].tool_call_id.?);
+    try std.testing.expectEqualStrings("bash", record.history[1].tool_calls[0].function.name);
 }
 
 test "checkpoint safe filenames and atomic save/load/delete" {
