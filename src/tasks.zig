@@ -321,23 +321,65 @@ pub const TaskManager = struct {
         self.cond.broadcast(self.io);
     }
 
+    const StatusSnapshot = struct {
+        id: []u8,
+        description: []u8,
+        subagent_type: []u8,
+        model_spec: []u8,
+        update: StatusUpdate,
+
+        fn deinit(self: *StatusSnapshot, allocator: std.mem.Allocator) void {
+            allocator.free(self.id);
+            allocator.free(self.description);
+            allocator.free(self.subagent_type);
+            allocator.free(self.model_spec);
+        }
+    };
+
+    /// Must be called with the manager mutex held so `task` cannot be freed
+    /// before its strings are copied. The returned snapshot may be emitted
+    /// after unlocking.
+    fn snapshotStatusLocked(self: *TaskManager, task: *Task) !StatusSnapshot {
+        const id = try self.allocator.dupe(u8, task.id);
+        errdefer self.allocator.free(id);
+        const description = try self.allocator.dupe(u8, task.description);
+        errdefer self.allocator.free(description);
+        const subagent_type = try self.allocator.dupe(u8, @tagName(task.kind));
+        errdefer self.allocator.free(subagent_type);
+        const model_spec = try self.allocator.dupe(u8, task.model_spec);
+        errdefer self.allocator.free(model_spec);
+        return .{
+            .id = id,
+            .description = description,
+            .subagent_type = subagent_type,
+            .model_spec = model_spec,
+            .update = .{
+                .id = id,
+                .description = description,
+                .subagent_type = subagent_type,
+                .model_spec = model_spec,
+                .status = task.status,
+                .background = task.background,
+                .started_at = task.started_at,
+                .finished_at = task.finished_at,
+                .duration_ns = task.duration_ns,
+                .stats = task.stats,
+                .is_error = task.is_error,
+            },
+        };
+    }
+
+    fn emitSnapshot(self: *TaskManager, snap_opt: ?StatusSnapshot) void {
+        var snap = snap_opt orelse return;
+        self.emitStatus(snap.update);
+        snap.deinit(self.allocator);
+    }
+
     fn emitCurrentStatus(self: *TaskManager, task: *Task) void {
         self.mutex.lockUncancelable(self.io);
-        const update = StatusUpdate{
-            .id = task.id,
-            .description = task.description,
-            .subagent_type = @tagName(task.kind),
-            .model_spec = task.model_spec,
-            .status = task.status,
-            .background = task.background,
-            .started_at = task.started_at,
-            .finished_at = task.finished_at,
-            .duration_ns = task.duration_ns,
-            .stats = task.stats,
-            .is_error = task.is_error,
-        };
+        const snap = self.snapshotStatusLocked(task) catch null;
         self.mutex.unlock(self.io);
-        self.emitStatus(update);
+        self.emitSnapshot(snap);
     }
 
     fn destroyTask(self: *TaskManager, task: *Task) void {
@@ -635,28 +677,18 @@ pub const TaskManager = struct {
             self.destroyUnstarted(task);
             return replyErr(allocator, "out of memory", .{});
         };
+        const queued_snap = self.snapshotStatusLocked(task) catch null;
         self.mutex.unlock(self.io);
-
-        self.emitStatus(.{
-            .id = task.id,
-            .description = task.description,
-            .subagent_type = @tagName(task.kind),
-            .model_spec = task.model_spec,
-            .status = .queued,
-            .background = task.background,
-            .started_at = null,
-            .finished_at = null,
-            .duration_ns = 0,
-            .stats = task.initial_stats,
-            .is_error = false,
-        });
+        self.emitSnapshot(queued_snap);
 
         if (task.background) {
             self.mutex.lockUncancelable(self.io);
             const spawn_res = std.Thread.spawn(.{}, taskThreadMain, .{task});
             if (spawn_res) |thread| {
                 task.thread = thread;
+                const receipt = self.receiptReply(allocator, task, "Started background task");
                 self.mutex.unlock(self.io);
+                return receipt;
             } else |_| {
                 task.completed = true;
                 task.status = .@"error";
@@ -666,12 +698,11 @@ pub const TaskManager = struct {
                 task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
                 if (resuming) self.releaseClaimLocked(task.id);
                 self.cond.broadcast(self.io);
+                const failed_snap = self.snapshotStatusLocked(task) catch null;
                 self.mutex.unlock(self.io);
-                self.emitCurrentStatus(task);
+                self.emitSnapshot(failed_snap);
                 return replyErr(allocator, "failed to spawn task thread", .{});
             }
-            const receipt = self.receiptReply(allocator, task, "Started background task");
-            return receipt;
         }
 
         // Foreground: acquire a slot before the task is movable.
@@ -689,10 +720,13 @@ pub const TaskManager = struct {
         task.slot_held = true;
         task.status = .running;
         task.started_at = self.now();
+        task.foreground_waiters += 1;
         const spawn_res = std.Thread.spawn(.{}, taskThreadMain, .{task});
         if (spawn_res) |thread| {
             task.thread = thread;
+            const running_snap = self.snapshotStatusLocked(task) catch null;
             self.mutex.unlock(self.io);
+            self.emitSnapshot(running_snap);
         } else |_| {
             task.completed = true;
             task.status = .@"error";
@@ -702,34 +736,23 @@ pub const TaskManager = struct {
             task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
             self.releaseSlotLocked();
             if (resuming) self.releaseClaimLocked(task.id);
+            if (task.foreground_waiters > 0) task.foreground_waiters -= 1;
             self.cond.broadcast(self.io);
+            const failed_snap = self.snapshotStatusLocked(task) catch null;
             self.mutex.unlock(self.io);
-            self.emitCurrentStatus(task);
+            self.emitSnapshot(failed_snap);
             return replyErr(allocator, "failed to spawn task thread", .{});
         }
-        self.emitStatus(.{
-            .id = task.id,
-            .description = task.description,
-            .subagent_type = @tagName(task.kind),
-            .model_spec = task.model_spec,
-            .status = .running,
-            .background = task.background,
-            .started_at = task.started_at,
-            .finished_at = null,
-            .duration_ns = 0,
-            .stats = task.initial_stats,
-            .is_error = false,
-        });
 
         self.mutex.lockUncancelable(self.io);
-        task.foreground_waiters += 1;
         while (!task.completed and !task.detached and !self.shutdown_flag) {
             self.cond.waitUncancelable(self.io, &self.mutex);
         }
         if (task.detached) {
+            const receipt = self.receiptReply(allocator, task, "Moved task to background");
             task.foreground_waiters -= 1;
             self.mutex.unlock(self.io);
-            return self.receiptReply(allocator, task, "Moved task to background");
+            return receipt;
         }
         if (task.completed) {
             const text = task.result_text orelse "";
@@ -773,8 +796,9 @@ pub const TaskManager = struct {
         task.annotation = self.allocator.dupe(u8, "0 turns · 0 tool calls") catch null;
         if (resuming) self.releaseClaimLocked(task.id);
         self.cond.broadcast(self.io);
+        const snap = self.snapshotStatusLocked(task) catch null;
         self.mutex.unlock(self.io);
-        self.emitCurrentStatus(task);
+        self.emitSnapshot(snap);
     }
 
     fn receiptReply(self: *TaskManager, allocator: std.mem.Allocator, task: *Task, verb: []const u8) tool.SubagentReply {
