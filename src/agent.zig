@@ -175,6 +175,16 @@ pub const TurnControl = struct {
         return &.{};
     }
 
+    /// Remove and return any pending steering messages without closing the turn.
+    pub fn drainMessages(self: *TurnControl) ![]const []u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len == 0) return &.{};
+        const messages = try self.inbox.toOwnedSlice(self.allocator);
+        self.inbox = .empty;
+        return messages;
+    }
+
     /// Close the turn and return any unread steering messages still queued.
     pub fn takeUnread(self: *TurnControl) ![]const []u8 {
         self.mutex.lockUncancelable(self.io);
@@ -214,6 +224,9 @@ pub const EventCallback = struct {
     permission: Asker = .{},
     control: ?*TurnControl = null,
     round: ?RoundCallback = null,
+    /// Leave `control` open when a turn completes so a caller can start
+    /// another round with the same controller (e.g. sub-agent nudge rounds).
+    keep_control_open: bool = false,
 };
 
 pub fn describe(allocator: std.mem.Allocator, err: Error) ![]u8 {
@@ -693,7 +706,9 @@ pub fn runTurn(
     const previous_token = registry.cancel_token;
     if (on_event.control) |ctl| registry.setCancelToken(ctl.cancelToken());
     defer registry.setCancelToken(previous_token);
-    defer if (on_event.control) |ctl| ctl.close();
+    defer if (!on_event.keep_control_open) {
+        if (on_event.control) |ctl| ctl.close();
+    };
 
     outer: while (true) {
         switch (drainControl(allocator, on_event.control, &history, &local_gauge)) {
@@ -832,7 +847,10 @@ pub fn runTurn(
         switch (outcome) {
             .Done => {
                 if (on_event.control) |ctl| {
-                    const drained = ctl.closeOrDrain() catch return .{ .err = oomError() };
+                    const drained = if (on_event.keep_control_open)
+                        ctl.drainMessages() catch return .{ .err = oomError() }
+                    else
+                        ctl.closeOrDrain() catch return .{ .err = oomError() };
                     if (drained.len > 0) {
                         switch (injectDrained(allocator, ctl, drained, &history, &local_gauge)) {
                             .ok => {},

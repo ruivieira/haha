@@ -213,6 +213,7 @@ const Session = struct {
             .call = Session.onEvent,
             .control = self.req.control,
             .round = .{ .ctx = self, .call = Session.onRound },
+            .keep_control_open = true,
         };
         if (self.req.hooks.ask) |ask| {
             cb.permission = .{ .ctx = self.req.hooks.ctx, .ask = ask };
@@ -282,6 +283,7 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
     var cancel_hook_ctx = CancelHookCtx{ .registry = &registry };
     req.control.setCancelHook(.{ .ctx = &cancel_hook_ctx, .call = CancelHookCtx.fire });
     defer req.control.setCancelHook(null);
+    defer req.control.close();
     if (capture_ptr) |c| registry.setStructuredOutput(c);
     defer if (capture_ptr != null) registry.clearStructuredOutput();
 
@@ -449,6 +451,8 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
         }
     }
 
+    // The session is final; reject further steering atomically.
+    req.control.close();
     const partial = session.current_text.items;
     const stats = session.stats;
     const annotation = try annotationFor(allocator, stats);
@@ -1114,6 +1118,93 @@ test "subagent max-steps limit returns an error before accepting output" {
     try std.testing.expect(outcome2.is_error);
     try expectContains(outcome2.text, "max-steps limit");
     try std.testing.expect((try checkpoint.load(a, std.testing.io, ckpt2)) != null);
+}
+
+test "subagent keeps the turn controller open across nudge rounds and closes on finish" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"draft"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"second draft"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"structured_output","arguments":"{\"value\":42}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, second_body, tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const Hook = struct {
+        control: *agent.TurnControl,
+        failed: bool = false,
+        pushed: bool = false,
+        fn onEvent(ctx: ?*anyopaque, ev: agent.Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev) {
+                .Delta => |d| {
+                    if (std.mem.eql(u8, d.text, "second draft")) {
+                        self.control.pushMessage("steer during nudge", false) catch {
+                            self.failed = true;
+                            return true;
+                        };
+                        self.pushed = true;
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var hook = Hook{ .control = &control };
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-nudge-steer",
+        .description = "nudge steer",
+        .prompt = "produce output",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .output_schema_json = schema_json,
+        .control = &control,
+        .hooks = .{ .ctx = &hook, .on_event = Hook.onEvent },
+    });
+    try std.testing.expect(!hook.failed);
+    try std.testing.expect(hook.pushed);
+    try std.testing.expect(!outcome.is_error);
+    try expectContains(outcome.text, "{\"value\":42}");
+    const reqs = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 4), reqs.len);
+    try expectContains(reqs[2].body, "steer during nudge");
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
