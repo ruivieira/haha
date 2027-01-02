@@ -252,6 +252,45 @@ fn appendUserMessage(
     gauge.append(&added);
 }
 
+fn appendUnreadMessages(
+    allocator: std.mem.Allocator,
+    base: []const u8,
+    unread: []const []u8,
+) ![]u8 {
+    if (unread.len == 0) return allocator.dupe(u8, base);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, base);
+    try out.appendSlice(allocator, "\n\nUndelivered steering messages:");
+    for (unread) |msg| {
+        try out.appendSlice(allocator, "\n- ");
+        try out.appendSlice(allocator, msg);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Decide whether a successful turn may finish. If steering messages are
+/// pending, closeOrDrain hands them back without closing the inbox so they can
+/// be appended as user messages and run another turn; otherwise it closes the
+/// inbox and returns false.
+fn drainBeforeFinish(
+    allocator: std.mem.Allocator,
+    control: *agent.TurnControl,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+) !bool {
+    const messages = try control.closeOrDrain();
+    if (messages.len == 0) return false;
+    defer {
+        for (messages) |msg| control.allocator.free(msg);
+        control.allocator.free(messages);
+    }
+    for (messages) |msg| {
+        try appendUserMessage(allocator, history, gauge, msg);
+    }
+    return true;
+}
+
 pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Outcome {
     const kind = req.kind;
     var capture_storage: tool.StructuredCapture = undefined;
@@ -386,6 +425,7 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
                         const validation = schema.parseAndValidate(allocator, c.schema_json, parsed.value);
                         switch (validation) {
                             .ok => {
+                                if (try drainBeforeFinish(allocator, req.control, &history, &gauge)) continue;
                                 final_text = try allocator.dupe(u8, value_json);
                                 error_text = null;
                                 break;
@@ -438,6 +478,7 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
                     final_text = null;
                     break;
                 } else {
+                    if (try drainBeforeFinish(allocator, req.control, &history, &gauge)) continue;
                     final_text = try allocator.dupe(u8, last);
                     error_text = null;
                     break;
@@ -469,7 +510,13 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
     var is_error = false;
     if (error_text) |err| {
         is_error = true;
-        const with_partial = try formatWithPartial(allocator, err, partial);
+        const unread = req.control.takeUnread() catch &.{};
+        defer {
+            for (unread) |msg| req.control.allocator.free(msg);
+            if (unread.len > 0) req.control.allocator.free(unread);
+        }
+        const with_unread = try appendUnreadMessages(allocator, err, unread);
+        const with_partial = try formatWithPartial(allocator, with_unread, partial);
         body = try appendStats(allocator, with_partial, stats);
     } else {
         body = try appendStats(allocator, final_text orelse "", stats);
@@ -1222,6 +1269,7 @@ test "subagent max-steps limit returns an error before accepting output" {
     try std.testing.expect(outcome.is_error);
     try expectContains(outcome.text, "max-steps limit");
     try std.testing.expect((try checkpoint.load(a, std.testing.io, ckpt_path)) != null);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
 
     // Same with an output_schema: captured structured output is not accepted.
     var te2 = try TestEnv.init(a, base);
@@ -1252,6 +1300,7 @@ test "subagent max-steps limit returns an error before accepting output" {
     try std.testing.expect(outcome2.is_error);
     try expectContains(outcome2.text, "max-steps limit");
     try std.testing.expect((try checkpoint.load(a, std.testing.io, ckpt2)) != null);
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
 }
 
 test "subagent keeps the turn controller open across nudge rounds and closes on finish" {
@@ -1338,6 +1387,238 @@ test "subagent keeps the turn controller open across nudge rounds and closes on 
     const reqs = http_client.stubRequests();
     try std.testing.expectEqual(@as(usize, 4), reqs.len);
     try expectContains(reqs[2].body, "steer during nudge");
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
+
+test "subagent drainBeforeFinish turns pending steering into another turn and closes once empty" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    var history: std.ArrayList(provider.Message) = .empty;
+    defer {
+        for (history.items) |m| m.deinit(a);
+        history.deinit(a);
+    }
+    try appendHistoryUser(a, &history, "start");
+    var gauge = context.Gauge.new();
+    gauge.reset(history.items, "", 0);
+    const before = gauge.size();
+    try control.pushMessage("steer one", false);
+    try control.pushMessage("steer two", false);
+    try std.testing.expect(try drainBeforeFinish(a, &control, &history, &gauge));
+    try std.testing.expectEqual(@as(usize, 3), history.items.len);
+    try std.testing.expectEqualStrings("user", history.items[1].role);
+    try std.testing.expectEqualStrings("steer one", history.items[1].content);
+    try std.testing.expectEqualStrings("user", history.items[2].role);
+    try std.testing.expectEqualStrings("steer two", history.items[2].content);
+    try std.testing.expect(gauge.size() > before);
+
+    // The inbox stays open for the next turn while messages are drained.
+    try control.pushMessage("steer three", false);
+    try std.testing.expect(try drainBeforeFinish(a, &control, &history, &gauge));
+    try std.testing.expectEqual(@as(usize, 4), history.items.len);
+    try std.testing.expectEqualStrings("steer three", history.items[3].content);
+
+    // With no pending steering, finish and close the inbox.
+    try std.testing.expect(!(try drainBeforeFinish(a, &control, &history, &gauge)));
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
+
+test "subagent steering during final answer triggers another turn and closes inbox on success" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"draft final"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"steered final"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, second_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const Hook = struct {
+        control: *agent.TurnControl,
+        pushed: bool = false,
+        fn onEvent(ctx: ?*anyopaque, ev: agent.Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev) {
+                .Delta => |d| {
+                    if (!self.pushed and std.mem.eql(u8, d.text, "draft final")) {
+                        self.control.pushMessage("steer before finish", false) catch return true;
+                        self.pushed = true;
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var hook = Hook{ .control = &control };
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-final-steer",
+        .description = "final steer",
+        .prompt = "answer",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .control = &control,
+        .hooks = .{ .ctx = &hook, .on_event = Hook.onEvent },
+    });
+    try std.testing.expect(hook.pushed);
+    try std.testing.expect(!outcome.is_error);
+    try expectContains(outcome.text, "steered final");
+    const requests = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), requests.len);
+    try expectContains(requests[1].body, "steer before finish");
+    var found_user = false;
+    for (outcome.history) |m| {
+        if (std.mem.eql(u8, m.role, "user") and std.mem.eql(u8, m.content, "steer before finish")) found_user = true;
+    }
+    try std.testing.expect(found_user);
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
+
+test "subagent provider error reports unread steering and makes no extra request" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const error_body =
+        \\data: {"error":{"message":"boom"}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, error_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const Hook = struct {
+        control: *agent.TurnControl,
+        pushed: bool = false,
+        fn onEvent(ctx: ?*anyopaque, ev: agent.Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev) {
+                .AssistantStart => {
+                    if (!self.pushed) {
+                        self.control.pushMessage("delayed steering", false) catch return true;
+                        self.pushed = true;
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var hook = Hook{ .control = &control };
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-error-unread",
+        .description = "provider error unread",
+        .prompt = "work",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .control = &control,
+        .hooks = .{ .ctx = &hook, .on_event = Hook.onEvent },
+    });
+    try std.testing.expect(hook.pushed);
+    try std.testing.expect(outcome.is_error);
+    try expectContains(outcome.text, "subagent failed");
+    try expectContains(outcome.text, "delayed steering");
+    const requests = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), requests.len);
+    try std.testing.expect(std.mem.indexOf(u8, requests[1].body, "delayed steering") == null);
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
+
+test "subagent cancellation reports unread steering and makes no extra request" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var te = try TestEnv.init(a, base);
+    const model_cfg = try te.modelCfg();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    const Hook = struct {
+        control: *agent.TurnControl,
+        cancelled: bool = false,
+        fn onEvent(ctx: ?*anyopaque, ev: agent.Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev) {
+                .ToolResult => {
+                    if (!self.cancelled) {
+                        self.control.pushMessage("unread steering", false) catch {};
+                        self.control.cancel();
+                        self.cancelled = true;
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var hook = Hook{ .control = &control };
+    const outcome = try run(&te.ctx, a, .{
+        .task_id = "t-cancel-unread",
+        .description = "cancel unread",
+        .prompt = "work",
+        .kind = .research,
+        .model_cfg = model_cfg,
+        .control = &control,
+        .hooks = .{ .ctx = &hook, .on_event = Hook.onEvent },
+    });
+    try std.testing.expect(hook.cancelled);
+    try std.testing.expect(outcome.is_error);
+    try std.testing.expect(outcome.cancelled);
+    try expectContains(outcome.text, "subagent interrupted");
+    try expectContains(outcome.text, "unread steering");
+    try std.testing.expectEqual(@as(usize, 1), http_client.stubRequestCount());
     try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
 }
 
