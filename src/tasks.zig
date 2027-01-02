@@ -77,7 +77,7 @@ pub const Sink = struct {
     on_event: ?*const fn (ctx: ?*anyopaque, id: []const u8, ev: agent.Event) void = null,
     on_status: ?*const fn (ctx: ?*anyopaque, update: StatusUpdate) void = null,
     on_result: ?*const fn (ctx: ?*anyopaque, completion: Completion) void = null,
-    ask: ?*const fn (ctx: ?*anyopaque, id: []const u8, description: []const u8, req: permissions.Prompt) permissions.Answer = null,
+    ask: ?*const fn (ctx: ?*anyopaque, id: []const u8, description: []const u8, req: permissions.Prompt, control: *agent.TurnControl) permissions.Answer = null,
     cancel_ask: ?*const fn (ctx: ?*anyopaque, id: []const u8) void = null,
 };
 
@@ -1256,7 +1256,7 @@ const TaskHooks = struct {
         if (self.task.control.isCancelled()) return .deny;
         const ask_fn = self.manager.sink.ask orelse return .deny; // unattended => caller denies
         // If there is no ask function, subagent passes no asker; this is a fallback.
-        return ask_fn(self.manager.sink.ctx, self.task.id, self.task.description, req);
+        return ask_fn(self.manager.sink.ctx, self.task.id, self.task.description, req, &self.task.control);
     }
 };
 

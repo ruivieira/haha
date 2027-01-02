@@ -180,6 +180,26 @@ pub const PermissionChannel = struct {
     }
 
     pub fn register(self: *PermissionChannel, task_id: []const u8, label: []const u8) !u64 {
+        return self.registerInternal(task_id, label, null);
+    }
+
+    /// Register a task permission request, rejecting already-cancelled tasks
+    /// while holding the same mutex that cancelTask takes.
+    pub fn registerChecked(
+        self: *PermissionChannel,
+        task_id: []const u8,
+        label: []const u8,
+        control: *const agent.TurnControl,
+    ) !u64 {
+        return self.registerInternal(task_id, label, control);
+    }
+
+    fn registerInternal(
+        self: *PermissionChannel,
+        task_id: []const u8,
+        label: []const u8,
+        control: ?*const agent.TurnControl,
+    ) !u64 {
         const id_copy = try self.allocator.dupe(u8, task_id);
         errdefer self.allocator.free(id_copy);
         const label_copy = try self.allocator.dupe(u8, label);
@@ -187,6 +207,9 @@ pub const PermissionChannel = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return error.ChannelClosed;
+        if (control) |ctl| {
+            if (ctl.isCancelled()) return error.TaskCancelled;
+        }
         const id = self.next_id;
         self.next_id += 1;
         try self.pending.append(self.allocator, .{
@@ -472,14 +495,36 @@ pub const TuiSink = struct {
         } });
     }
 
-    fn ask(ctx: ?*anyopaque, id: []const u8, description: []const u8, req: permissions.Prompt) permissions.Answer {
+    fn ask(
+        ctx: ?*anyopaque,
+        id: []const u8,
+        description: []const u8,
+        req: permissions.Prompt,
+        control: *agent.TurnControl,
+    ) permissions.Answer {
         const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
         const label = std.fmt.allocPrint(self.allocator, "task {s}: {s}", .{ id, description }) catch "task";
         defer self.allocator.free(label);
-        const req_id = self.permission_channel.register(id, label) catch return .deny;
+        const tool_copy = self.dup(req.tool);
+        const scopes_copy = cloneScopesForSink(self.allocator, req.scopes) catch {
+            self.allocator.free(tool_copy);
+            return .deny;
+        };
+        const req_id = self.permission_channel.registerChecked(id, label, control) catch {
+            self.allocator.free(tool_copy);
+            permission_ui.freeScopes(self.allocator, scopes_copy);
+            return .deny;
+        };
+        if (control.isCancelled()) {
+            self.permission_channel.cancelTask(id);
+            _ = self.permission_channel.waitId(req_id);
+            self.allocator.free(tool_copy);
+            permission_ui.freeScopes(self.allocator, scopes_copy);
+            return .deny;
+        }
         self.push(.{ .PermissionRequest = .{
-            .tool = self.dup(req.tool),
-            .scopes = cloneScopesForSink(self.allocator, req.scopes) catch return .deny,
+            .tool = tool_copy,
+            .scopes = scopes_copy,
             .id = req_id,
             .label = self.dup(label),
             .task_id = self.dup(id),
@@ -3107,6 +3152,38 @@ test "chat ui permission key answers task prompts by request id" {
     channel.answerId(req2, .allow_once);
     channel.answerId(req2, .deny);
     try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(req2).?);
+}
+
+test "permission broker rejects registration for cancelled tasks" {
+    const a = std.testing.allocator;
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = a;
+    defer channel.deinit();
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    control.cancel();
+    try std.testing.expectError(error.TaskCancelled, channel.registerChecked("t-cancelled", "task t-cancelled: probe", &control));
+    try std.testing.expect(!channel.hasPending());
+
+    var queue = UiQueue.init(a, std.testing.io);
+    defer queue.deinit();
+    var waker_ctx = FixtureWaker{};
+    var sink = TuiSink{
+        .allocator = a,
+        .io = std.testing.io,
+        .queue = &queue,
+        .permission_channel = &channel,
+        .wake = .{ .ctx = @ptrCast(&waker_ctx), .func = FixtureWaker.wake },
+    };
+    try std.testing.expectEqual(.deny, TuiSink.ask(&sink, "t-cancelled", "probe", .{ .tool = "bash", .scopes = &.{} }, &control));
+    try std.testing.expect(queue.tryRecv() == null);
+    try std.testing.expect(!channel.hasPending());
+
+    var live = agent.TurnControl.init(a, std.testing.io);
+    defer live.deinit();
+    const req_id = try channel.registerChecked("t-live", "task t-live: probe", &live);
+    channel.cancelTask("t-live");
+    try std.testing.expectEqual(permissions.Answer.deny, channel.waitId(req_id).?);
 }
 
 test "permission broker routes concurrent task requests by id and cancels per task" {
