@@ -1116,7 +1116,10 @@ pub const TaskManager = struct {
         var root = std.Io.Dir.cwd().openDir(self.io, tasks_dir, .{ .iterate = true }) catch return;
         defer root.close(self.io);
         const now_seconds = self.now();
-        const cutoff = now_seconds - keep_days * 86_400;
+        const product = @mulWithOverflow(keep_days, @as(i64, 86_400));
+        const keep_seconds: i64 = if (product[1] != 0) std.math.maxInt(i64) else product[0];
+        const diff = @subWithOverflow(now_seconds, keep_seconds);
+        const cutoff: i64 = if (diff[1] != 0) std.math.minInt(i64) else diff[0];
         var chats = root.iterate();
         while (chats.next(self.io) catch null) |chat_entry| {
             if (chat_entry.kind != .directory) continue;
@@ -2162,6 +2165,11 @@ test "task manager expired checkpoints are cleaned up but active ones are kept" 
     const path2 = try checkpoint.recordPath(a, base, "chat-7", "t-keep");
     try checkpoint.saveAtomic(a, std.testing.io, path2, record2);
     manager.rt.subagents.keep_days = -1;
+    manager.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, path2) != null);
+
+    // An absurd keep_days saturates instead of overflowing the cutoff.
+    manager.rt.subagents.keep_days = std.math.maxInt(i64);
     manager.cleanupExpired();
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, path2) != null);
 }
