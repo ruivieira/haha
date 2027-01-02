@@ -903,6 +903,10 @@ pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Acti
             return .Quit;
         },
         .Clear => {
+            if (s.busy or s.prompt.locked) {
+                s.onNotice("wait for the current turn to finish before clearing");
+                return .Redraw;
+            }
             s.clearConversation();
             return .Redraw;
         },
@@ -3409,6 +3413,47 @@ test "chat ui task tab submits while the parent prompt is locked" {
     try std.testing.expect(s.prompt.input.isEmpty());
     try std.testing.expect(s.busy);
     try std.testing.expect(s.prompt.locked);
+}
+
+test "chat ui blocks /clear while the parent turn is running" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    try appendHistory(&s, .{ .role = "user", .content = "earlier question" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "earlier answer" });
+    s.task_ui.openTask("t-steer");
+    s.busy = true;
+    s.prompt.locked = true;
+
+    // With a task tab open and the parent turn running, /clear is refused and
+    // the keyboard event still reaches the task tab path.
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expect(s.prompt.locked);
+    try std.testing.expectEqual(@as(usize, 2), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "wait for the current turn to finish");
+
+    // The same guard holds on the plain transcript path while busy.
+    s.task_ui.closeTab();
+    s.prompt.locked = false;
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expectEqual(@as(usize, 2), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "wait for the current turn to finish");
+
+    // Once the turn finishes, /clear clears the conversation again.
+    s.busy = false;
+    s.prompt.locked = false;
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 0), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "Conversation history cleared");
 }
 
 test "chat ui task picker elapsed time uses the task manager wall clock" {
