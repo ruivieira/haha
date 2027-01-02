@@ -64,7 +64,7 @@ pub const Asker = struct {
 
 pub const CancelHook = struct {
     ctx: ?*anyopaque = null,
-    call: ?*const fn (ctx: ?*anyopaque) void = null,
+    call: ?*const fn (ctx: ?*anyopaque, interrupt_only: bool) void = null,
 };
 
 /// Thread-safe controller for one agent turn: cancellation, interruption and
@@ -89,11 +89,11 @@ pub const TurnControl = struct {
         self.mutex.unlock(self.io);
     }
 
-    fn fireCancelHook(self: *TurnControl) void {
+    fn fireCancelHook(self: *TurnControl, interrupt_only: bool) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.cancel_hook) |h| {
-            if (h.call) |f| f(h.ctx);
+            if (h.call) |f| f(h.ctx, interrupt_only);
         }
     }
 
@@ -106,7 +106,7 @@ pub const TurnControl = struct {
     pub fn cancel(self: *TurnControl) void {
         self.cancelled.store(true, .release);
         self.interrupt.store(true, .release);
-        self.fireCancelHook();
+        self.fireCancelHook(false);
     }
 
     fn tokenCancelled(ctx: ?*anyopaque) bool {
@@ -150,7 +150,7 @@ pub const TurnControl = struct {
         self.mutex.unlock(self.io);
         if (interrupt) {
             self.interrupt.store(true, .release);
-            self.fireCancelHook();
+            self.fireCancelHook(true);
         }
     }
 
@@ -3013,9 +3013,11 @@ test "agent TurnControl cancel hook fires for cancel and interrupt until cleared
     const arena = arena_state.allocator();
     const Hook = struct {
         count: usize = 0,
-        fn fire(ctx: ?*anyopaque) void {
+        interrupt_only: bool = false,
+        fn fire(ctx: ?*anyopaque, interrupt_only: bool) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.count += 1;
+            self.interrupt_only = interrupt_only;
         }
     };
     var hook = Hook{};
@@ -3024,8 +3026,10 @@ test "agent TurnControl cancel hook fires for cancel and interrupt until cleared
     control.setCancelHook(.{ .ctx = &hook, .call = Hook.fire });
     control.cancel();
     try std.testing.expectEqual(@as(usize, 1), hook.count);
+    try std.testing.expect(!hook.interrupt_only);
     control.pushMessage("interrupt now", true) catch return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), hook.count);
+    try std.testing.expect(hook.interrupt_only);
     control.setCancelHook(null);
     control.cancel();
     try std.testing.expectEqual(@as(usize, 2), hook.count);

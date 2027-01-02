@@ -579,6 +579,11 @@ pub const Registry = struct {
         self.runtime.interrupt();
     }
 
+    /// Interrupt only an eval/call that is currently executing in Janet.
+    pub fn interruptActive(self: *Registry) void {
+        self.runtime.interruptActive();
+    }
+
     pub fn isBuiltin(self: *Registry, name: []const u8) bool {
         if (self.findStructuredTool(name)) return true;
         if (self.findTool(name)) |tool| return tool.builtin;

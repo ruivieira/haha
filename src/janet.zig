@@ -156,6 +156,7 @@ pub const Runtime = struct {
     owner_thread: ?std.Thread.Id = null,
     depth: usize = 0,
     active_handle: usize = 0,
+    active_ops: usize = 0,
     pending_interrupt: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Runtime {
@@ -269,6 +270,18 @@ pub const Runtime = struct {
         self.unlockSpin();
     }
 
+    fn beginOp(self: *Runtime) void {
+        self.lockState();
+        self.active_ops += 1;
+        self.unlockState();
+    }
+
+    fn endOp(self: *Runtime) void {
+        self.lockState();
+        self.active_ops -|= 1;
+        self.unlockState();
+    }
+
     fn sanitize(self: *Runtime) !void {
         const source =
             \\(def os/exit (fn [& _] (error "os/exit is disabled in haha tools")))
@@ -308,6 +321,17 @@ pub const Runtime = struct {
         }
     }
 
+    /// Interrupt an eval/call currently executing on this runtime without
+    /// leaving a pending interrupt for a later operation.
+    pub fn interruptActive(self: *Runtime) void {
+        self.lockState();
+        defer self.unlockState();
+        if (self.active_handle != 0 and self.active_ops > 0) {
+            const ptr: *anyopaque = @ptrFromInt(self.active_handle);
+            shim.jshim_interrupt_vm(ptr);
+        }
+    }
+
     pub fn valueToOwnedString(self: *Runtime, value: Value) ![]u8 {
         self.enter();
         defer self.exit();
@@ -322,6 +346,8 @@ pub const Runtime = struct {
         defer self.exit();
         const ptr: ?[*]const u8 = if (source.len == 0) null else source.ptr;
         var out: Value = shim.jshim_nil();
+        self.beginOp();
+        defer self.endOp();
         const status = shim.jshim_eval(self.env, ptr, @intCast(source.len), name_z.ptr, &out);
         if (status == 0) return .{ .ok = out };
         shim.jshim_gcroot(out);
@@ -335,6 +361,8 @@ pub const Runtime = struct {
         defer self.exit();
         var out: Value = shim.jshim_nil();
         const argv: ?[*]const Value = if (args.len == 0) null else args.ptr;
+        self.beginOp();
+        defer self.endOp();
         const status = shim.jshim_call(function, @intCast(args.len), argv, &out);
         if (status == 0) return .{ .ok = out };
         shim.jshim_gcroot(out);
@@ -854,6 +882,25 @@ test "janet core restrictions block exit and subprocess helpers" {
     }
     const ok = rt.eval("(+ 2 2)", "test.janet");
     switch (ok) {
+        .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
+        .err => return error.TestUnexpectedResult,
+    }
+}
+
+test "janet idle interruptActive does not queue an interrupt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = try Runtime.init(arena);
+    defer rt.deinit();
+
+    switch (rt.eval("(+ 1 1)", "test.janet")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    rt.interruptActive();
+    const res = rt.eval("(+ 2 2)", "test.janet");
+    switch (res) {
         .ok => |value| try std.testing.expectEqual(@as(f64, 4), shim.jshim_number(value)),
         .err => return error.TestUnexpectedResult,
     }

@@ -275,9 +275,13 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
     defer registry.deinit();
     const CancelHookCtx = struct {
         registry: *tool.Registry,
-        fn fire(raw: ?*anyopaque) void {
+        fn fire(raw: ?*anyopaque, interrupt_only: bool) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.registry.interrupt();
+            if (interrupt_only) {
+                self.registry.interruptActive();
+            } else {
+                self.registry.interrupt();
+            }
         }
     };
     var cancel_hook_ctx = CancelHookCtx{ .registry = &registry };
