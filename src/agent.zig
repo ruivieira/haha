@@ -67,13 +67,22 @@ pub const CancelHook = struct {
     call: ?*const fn (ctx: ?*anyopaque, interrupt_only: bool) void = null,
 };
 
+/// Where an inbox entry came from: user steering or a background task result
+/// injected into the running turn.
+pub const InboxKind = enum { steering, completion };
+
+pub const InboxEntry = struct {
+    kind: InboxKind = .steering,
+    text: []u8,
+};
+
 /// Thread-safe controller for one agent turn: cancellation, interruption and
 /// steering messages injected into the conversation between rounds.
 pub const TurnControl = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-    inbox: std.ArrayList([]u8) = .empty,
+    inbox: std.ArrayList(InboxEntry) = .empty,
     closed: bool = false,
     cancel_hook: ?CancelHook = null,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -98,7 +107,7 @@ pub const TurnControl = struct {
     }
 
     pub fn deinit(self: *TurnControl) void {
-        for (self.inbox.items) |msg| self.allocator.free(msg);
+        for (self.inbox.items) |entry| self.allocator.free(entry.text);
         self.inbox.deinit(self.allocator);
         self.inbox = .empty;
     }
@@ -135,6 +144,16 @@ pub const TurnControl = struct {
     }
 
     pub fn pushMessage(self: *TurnControl, text: []const u8, interrupt: bool) !void {
+        return self.pushTagged(text, .steering, interrupt);
+    }
+
+    /// Queue a background task completion for this turn. Tagged separately from
+    /// steering so an aborted turn can hand it back to the unread path.
+    pub fn pushCompletion(self: *TurnControl, text: []const u8) !void {
+        return self.pushTagged(text, .completion, false);
+    }
+
+    fn pushTagged(self: *TurnControl, text: []const u8, kind: InboxKind, interrupt: bool) !void {
         const copy = try self.allocator.dupe(u8, text);
         self.mutex.lockUncancelable(self.io);
         if (self.closed) {
@@ -142,7 +161,7 @@ pub const TurnControl = struct {
             self.allocator.free(copy);
             return error.TurnClosed;
         }
-        self.inbox.append(self.allocator, copy) catch |err| {
+        self.inbox.append(self.allocator, .{ .kind = kind, .text = copy }) catch |err| {
             self.mutex.unlock(self.io);
             self.allocator.free(copy);
             return err;
@@ -163,7 +182,7 @@ pub const TurnControl = struct {
 
     /// If messages are pending, take them without closing so the turn can
     /// continue; otherwise close the turn and return an empty slice.
-    pub fn closeOrDrain(self: *TurnControl) ![]const []u8 {
+    pub fn closeOrDrain(self: *TurnControl) ![]const InboxEntry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.inbox.items.len > 0) {
@@ -175,8 +194,8 @@ pub const TurnControl = struct {
         return &.{};
     }
 
-    /// Remove and return any pending steering messages without closing the turn.
-    pub fn drainMessages(self: *TurnControl) ![]const []u8 {
+    /// Remove and return any pending messages without closing the turn.
+    pub fn drainMessages(self: *TurnControl) ![]const InboxEntry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.inbox.items.len == 0) return &.{};
@@ -185,8 +204,8 @@ pub const TurnControl = struct {
         return messages;
     }
 
-    /// Close the turn and return any unread steering messages still queued.
-    pub fn takeUnread(self: *TurnControl) ![]const []u8 {
+    /// Close the turn and return any unread messages still queued.
+    pub fn takeUnread(self: *TurnControl) ![]const InboxEntry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.closed = true;
@@ -202,14 +221,15 @@ pub const TurnControl = struct {
         return self.inbox.items.len > 0;
     }
 
-    /// Pop the oldest steering message, duplicating its text into `allocator`.
-    pub fn popMessage(self: *TurnControl, allocator: std.mem.Allocator) ?[]u8 {
+    /// Pop the oldest inbox entry, duplicating its text into `allocator`.
+    pub fn popEntry(self: *TurnControl, allocator: std.mem.Allocator) ?InboxEntry {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.inbox.items.len == 0) return null;
         const owned = self.inbox.orderedRemove(0);
-        defer self.allocator.free(owned);
-        return allocator.dupe(u8, owned) catch null;
+        defer self.allocator.free(owned.text);
+        const text = allocator.dupe(u8, owned.text) catch return null;
+        return .{ .kind = owned.kind, .text = text };
     }
 };
 
@@ -377,27 +397,49 @@ fn appendUserSteering(
     return .{ .ok = {} };
 }
 
+fn trackConsumedCompletion(
+    allocator: std.mem.Allocator,
+    entry: InboxEntry,
+    consumed: *std.ArrayList([]u8),
+) Result(void) {
+    if (entry.kind != .completion) return .{ .ok = {} };
+    const copy = allocator.dupe(u8, entry.text) catch return .{ .err = oomError() };
+    consumed.append(allocator, copy) catch {
+        allocator.free(copy);
+        return .{ .err = oomError() };
+    };
+    return .{ .ok = {} };
+}
+
 fn injectDrained(
     allocator: std.mem.Allocator,
     control: *TurnControl,
-    messages: []const []u8,
+    entries: []const InboxEntry,
     history: *std.ArrayList(provider.Message),
     gauge: *context.Gauge,
+    consumed: *std.ArrayList([]u8),
 ) Result(void) {
     var failed = false;
-    for (messages) |msg| {
-        defer control.allocator.free(msg);
+    for (entries) |entry| {
+        defer control.allocator.free(entry.text);
         if (failed) continue;
-        const copy = allocator.dupe(u8, msg) catch {
+        const copy = allocator.dupe(u8, entry.text) catch {
             failed = true;
             continue;
         };
         switch (appendUserSteering(allocator, copy, history, gauge)) {
             .ok => {},
+            .err => {
+                failed = true;
+                continue;
+            },
+        }
+        switch (trackConsumedCompletion(allocator, entry, consumed)) {
+            .ok => {},
             .err => failed = true,
         }
     }
-    control.allocator.free(messages);
+    control.allocator.free(entries);
     if (failed) return .{ .err = oomError() };
     return .{ .ok = {} };
 }
@@ -407,19 +449,33 @@ fn drainControl(
     control: ?*TurnControl,
     history: *std.ArrayList(provider.Message),
     gauge: *context.Gauge,
+    consumed: *std.ArrayList([]u8),
 ) Result(usize) {
     const ctl = control orelse return .{ .ok = 0 };
     if (ctl.isCancelled()) return .{ .err = .Cancelled };
     _ = ctl.takeInterrupt();
     var appended: usize = 0;
-    while (ctl.popMessage(allocator)) |msg| {
-        switch (appendUserSteering(allocator, msg, history, gauge)) {
+    while (ctl.popEntry(allocator)) |entry| {
+        switch (appendUserSteering(allocator, entry.text, history, gauge)) {
+            .ok => {},
+            .err => |e| return .{ .err = e },
+        }
+        switch (trackConsumedCompletion(allocator, entry, consumed)) {
             .ok => {},
             .err => |e| return .{ .err = e },
         }
         appended += 1;
     }
     return .{ .ok = appended };
+}
+
+/// Hand background completions consumed by an aborted turn back to the inbox so
+/// the unread path can deliver them again.
+fn requeueConsumedCompletions(control: ?*TurnControl, consumed: []const []u8) void {
+    const ctl = control orelse return;
+    for (consumed) |text| {
+        ctl.pushCompletion(text) catch return;
+    }
 }
 
 fn appendSyntheticToolResult(
@@ -757,9 +813,19 @@ pub fn runTurn(
     defer if (!on_event.keep_control_open) {
         if (on_event.control) |ctl| ctl.close();
     };
+    // Background completions folded into this turn's history. They are only
+    // dropped once the turn commits; an aborted turn requeues them so the
+    // unread path can deliver them again.
+    var consumed_completions: std.ArrayList([]u8) = .empty;
+    defer {
+        for (consumed_completions.items) |text| allocator.free(text);
+        consumed_completions.deinit(allocator);
+    }
+    var committed = false;
+    defer if (!committed) requeueConsumedCompletions(on_event.control, consumed_completions.items);
 
     outer: while (true) {
-        switch (drainControl(allocator, on_event.control, &history, &local_gauge)) {
+        switch (drainControl(allocator, on_event.control, &history, &local_gauge, &consumed_completions)) {
             .ok => |drained| {
                 // Newly drained messages must survive the compaction below
                 // verbatim instead of being rolled into the summary.
@@ -770,6 +836,7 @@ pub fn runTurn(
         if (max_steps) |limit| {
             if (step >= limit) {
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                committed = true;
                 return .{ .ok = .{
                     .messages = msgs,
                     .usage = total_usage,
@@ -912,7 +979,7 @@ pub fn runTurn(
                     else
                         ctl.closeOrDrain() catch return .{ .err = oomError() };
                     if (drained.len > 0) {
-                        switch (injectDrained(allocator, ctl, drained, &history, &local_gauge)) {
+                        switch (injectDrained(allocator, ctl, drained, &history, &local_gauge, &consumed_completions)) {
                             .ok => {},
                             .err => |e| return .{ .err = e },
                         }
@@ -922,6 +989,7 @@ pub fn runTurn(
                     }
                 }
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                committed = true;
                 return .{ .ok = .{
                     .messages = msgs,
                     .usage = total_usage,
@@ -3366,4 +3434,130 @@ test "agent TurnControl cancel hook fires for cancel and interrupt until cleared
     try std.testing.expectEqual(@as(usize, 2), hook.count);
     control.pushMessage("after clear", true) catch return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), hook.count);
+}
+
+const CompletionCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    completion: []const u8,
+    next_status: u16,
+    next_body: []const u8,
+    switched: bool = false,
+
+    fn onEvent(self: *CompletionCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolResult => {
+                self.control.pushCompletion(self.completion) catch return false;
+                if (!self.switched) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost("/v1/chat/completions", self.next_status, self.next_body);
+                    self.switched = true;
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+};
+
+const tool_round_body =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+    \\
+    \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+    \\
+    \\data: [DONE]
+    \\
+;
+
+test "agent run_turn requeues a consumed background completion when the turn fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_round_body);
+
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    var ctx = CompletionCtx{
+        .allocator = arena,
+        .control = &control,
+        .completion = "Background task t-1 (bg) finished:\nanswer",
+        .next_status = 503,
+        .next_body = "down",
+    };
+    var cb = callbackFor(CompletionCtx, &ctx);
+    cb.control = &control;
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    );
+    const failed = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => true,
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(failed);
+    // The completion was folded into the follow-up request before it failed.
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    try expectContains(requestBody(sent[1]), "Background task t-1 (bg) finished");
+    // The aborted turn hands it back for delivery instead of losing it.
+    const unread = try control.takeUnread();
+    try std.testing.expectEqual(@as(usize, 1), unread.len);
+    try std.testing.expectEqual(InboxKind.completion, unread[0].kind);
+    try std.testing.expectEqualStrings("Background task t-1 (bg) finished:\nanswer", unread[0].text);
+}
+
+test "agent run_turn commits a consumed background completion without requeueing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_round_body);
+
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    var ctx = CompletionCtx{
+        .allocator = arena,
+        .control = &control,
+        .completion = "Background task t-2 (bg) finished:\ncommitted",
+        .next_status = 200,
+        .next_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n",
+    };
+    var cb = callbackFor(CompletionCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings("Background task t-2 (bg) finished:\ncommitted", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[4].content);
+    const unread = try control.takeUnread();
+    try std.testing.expectEqual(@as(usize, 0), unread.len);
+    try std.testing.expectError(error.TurnClosed, control.pushCompletion("late"));
 }

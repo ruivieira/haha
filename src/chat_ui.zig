@@ -318,7 +318,7 @@ pub const ActiveTurnSlot = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const control = self.control orelse return false;
-        control.pushMessage(text, false) catch return false;
+        control.pushCompletion(text) catch return false;
         return true;
     }
 
@@ -1182,14 +1182,14 @@ fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
 fn deliverUnread(ctx: *WorkerCtx, control: *agent.TurnControl) void {
     const unread = control.takeUnread() catch return;
     defer {
-        for (unread) |message| ctx.allocator.free(message);
+        for (unread) |entry| ctx.allocator.free(entry.text);
         if (unread.len > 0) ctx.allocator.free(unread);
     }
-    for (unread) |message| {
+    for (unread) |entry| {
         ctx.pushClonedWake(.{ .BackgroundTaskResult = .{
             .id = "",
             .description = "",
-            .message = message,
+            .message = entry.text,
             .is_error = false,
             .cancelled = false,
             .user_stopped = false,
@@ -2168,6 +2168,163 @@ test "chat ui worker handles a request and releases all allocations" {
     try std.testing.expect(!state.busy);
     try std.testing.expectEqual(@as(usize, 2), state.session.history.items.len);
     try std.testing.expectEqualStrings("Hello", state.session.history.items[1].content);
+}
+
+test "chat ui failed parent turn still delivers an injected background completion" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+    http_client.stubReset(4);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 1\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const failure_body =
+        \\data: {"error":{"code":503,"message":"boom"}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const reply_body =
+        \\data: {"choices":[{"delta":{"content":"Acknowledged background result"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, failure_body, reply_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    const NoopWaker = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    var wake_ctx: u8 = 0;
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = NoopWaker.wake };
+
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    var turn_slot = ActiveTurnSlot.init(std.testing.io);
+    state.background_inject_ctx = @ptrCast(&turn_slot);
+    state.background_inject_fn = ActiveTurnSlot.injectCb;
+    state.send_request_ctx = @ptrCast(&channel);
+    state.send_request_fn = sendChatRequestCb;
+
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .permissions = &permission_channel,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+        .turn_slot = &turn_slot,
+    };
+    const parent = state.startTurn("parent question");
+    try channel.send(parent);
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    defer {
+        channel.close(std.testing.io);
+        worker.join();
+    }
+
+    // Wait for the parent turn to reach the provider, then inject the
+    // background completion through the UI path production uses.
+    var attempts: usize = 0;
+    while (http_client.stubRequestCount() < 1 and attempts < 500) : (attempts += 1) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(http_client.stubRequestCount() >= 1);
+    const completion = "Background task t-1 (bg) finished:\nanswer";
+    _ = ui.onMsg(&state, .{ .BackgroundTaskResult = .{
+        .id = "t-1",
+        .description = "bg",
+        .message = completion,
+        .is_error = false,
+        .cancelled = false,
+        .user_stopped = false,
+        .deliver = true,
+    } });
+    try std.testing.expect(state.busy);
+    try expectContains(state.entries.items[state.entries.items.len - 1].text, "Background task t-1 (bg) finished");
+
+    // The parent turn fails; onFailed drops that notice, and the requeued
+    // completion arrives right after as a fresh background turn.
+    var saw_failed = false;
+    var saw_requeued = false;
+    attempts = 0;
+    while (attempts < 1000) : (attempts += 1) {
+        while (ui_queue.tryRecv()) |msg| {
+            var owned = msg;
+            switch (owned) {
+                .Failed => saw_failed = true,
+                .BackgroundTaskResult => |m| {
+                    if (std.mem.indexOf(u8, m.message, "Background task t-1 (bg) finished") != null) {
+                        saw_requeued = true;
+                    }
+                },
+                else => {},
+            }
+            _ = ui.onMsg(&state, owned);
+            owned.deinit(a);
+        }
+        if (saw_failed and saw_requeued) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_failed);
+    try std.testing.expect(saw_requeued);
+    try std.testing.expect(state.busy);
+    var completion_entries: usize = 0;
+    var notices: usize = 0;
+    for (state.entries.items) |entry| {
+        if (entry.kind == .User and std.mem.eql(u8, entry.text, completion)) completion_entries += 1;
+        if (entry.kind == .System and std.mem.indexOf(u8, entry.text, "Background task t-1 (bg) finished") != null) {
+            notices += 1;
+        }
+    }
+    // The dropped notice is harmless: the completion starts its own turn.
+    try std.testing.expectEqual(@as(usize, 0), notices);
+    try std.testing.expectEqual(@as(usize, 1), completion_entries);
+
+    var saw_done = false;
+    attempts = 0;
+    while (attempts < 1000 and !saw_done) : (attempts += 1) {
+        while (ui_queue.tryRecv()) |msg| {
+            var owned = msg;
+            if (owned == .Done) saw_done = true;
+            _ = ui.onMsg(&state, owned);
+            owned.deinit(a);
+        }
+        if (!saw_done) std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_done);
+    try std.testing.expect(!state.busy);
+    const history = state.session.history.items;
+    try std.testing.expect(history.len >= 2);
+    try std.testing.expectEqualStrings("user", history[history.len - 2].role);
+    try std.testing.expectEqualStrings(completion, history[history.len - 2].content);
+    try std.testing.expectEqualStrings("assistant", history[history.len - 1].role);
+    try std.testing.expectEqualStrings("Acknowledged background result", history[history.len - 1].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    try expectContains(requestBody(sent[1]), "Background task t-1 (bg) finished");
+    try expectContains(requestBody(sent[2]), "Background task t-1 (bg) finished");
+    try std.testing.expect(std.mem.indexOf(u8, requestBody(sent[2]), "parent question") == null);
 }
 
 test "chat ui drain processes queued done without a wake" {

@@ -255,16 +255,16 @@ fn appendUserMessage(
 fn appendUnreadMessages(
     allocator: std.mem.Allocator,
     base: []const u8,
-    unread: []const []u8,
+    unread: []const agent.InboxEntry,
 ) ![]u8 {
     if (unread.len == 0) return allocator.dupe(u8, base);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, base);
     try out.appendSlice(allocator, "\n\nUndelivered steering messages:");
-    for (unread) |msg| {
+    for (unread) |entry| {
         try out.appendSlice(allocator, "\n- ");
-        try out.appendSlice(allocator, msg);
+        try out.appendSlice(allocator, entry.text);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -282,11 +282,11 @@ fn drainBeforeFinish(
     const messages = try control.closeOrDrain();
     if (messages.len == 0) return false;
     defer {
-        for (messages) |msg| control.allocator.free(msg);
+        for (messages) |entry| control.allocator.free(entry.text);
         control.allocator.free(messages);
     }
-    for (messages) |msg| {
-        try appendUserMessage(allocator, history, gauge, msg);
+    for (messages) |entry| {
+        try appendUserMessage(allocator, history, gauge, entry.text);
     }
     return true;
 }
@@ -512,7 +512,7 @@ pub fn run(ctx: *const Context, allocator: std.mem.Allocator, req: Request) !Out
         is_error = true;
         const unread = req.control.takeUnread() catch &.{};
         defer {
-            for (unread) |msg| req.control.allocator.free(msg);
+            for (unread) |entry| req.control.allocator.free(entry.text);
             if (unread.len > 0) req.control.allocator.free(unread);
         }
         const with_unread = try appendUnreadMessages(allocator, err, unread);
