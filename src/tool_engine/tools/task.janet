@@ -130,8 +130,9 @@
                     output (or (get res :output) text)
                     annotation (or (get res :annotation) "")
                     is-error (get res :is-error)
+                    resumable (get res :resumable)
                     task-id (get res :task-id)
-                    final-text (if (and is-error (string? task-id) (> (length task-id) 0))
+                    final-text (if (and (= is-error true) (= resumable true) (string? task-id) (> (length task-id) 0))
                                  (string text "\n\nResume this task with the task tool using resume: \"" task-id "\"")
                                  text)]
                 (result final-text output annotation (= is-error true))))))))))

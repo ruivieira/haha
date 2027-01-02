@@ -4188,6 +4188,45 @@ test "task tool omits subagent_type when resuming and defaults new tasks to rese
     try expectContains(capture.last, "\"subagent_type\":\"research\"");
 }
 
+test "task tool appends the resume hint only for resumable error results" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main, .yolo = true });
+    defer reg.deinit();
+    const Fake = struct {
+        body: []const u8 = "",
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply {
+            _ = request_json;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const reply = allocator.dupe(u8, self.body) catch return .{ .err = "out of memory" };
+            return .{ .ok = reply };
+        }
+    };
+    var fake = Fake{};
+    reg.setSubagentBridge(.{ .ctx = &fake, .run_fn = Fake.run });
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\",\"resumable\":true}";
+    const resumable = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(resumable.is_error);
+    try expectContains(resumable.text, "Resume this task with the task tool using resume: \"t-1\"");
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\",\"resumable\":false}";
+    const explicit_false = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(explicit_false.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, explicit_false.text, "Resume this task") == null);
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\"}";
+    const missing_flag = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(missing_flag.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, missing_flag.text, "Resume this task") == null);
+
+    fake.body = "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\",\"resumable\":true}";
+    const success = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!success.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, success.text, "Resume this task") == null);
+}
+
 test "task tool without host bridge reports unavailable and task_message/stop are built-in allows" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

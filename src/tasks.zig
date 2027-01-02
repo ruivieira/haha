@@ -822,6 +822,10 @@ pub const TaskManager = struct {
             const output = task.result_output orelse text;
             const annotation = task.annotation orelse "";
             const is_error = task.is_error;
+            const resumable = !task.stop_requested and if (task.checkpoint_path) |p|
+                checkpoint.fileMtimeSeconds(self.io, p) != null
+            else
+                false;
             const id_copy = allocator.dupe(u8, task.id) catch "";
             const text_copy = allocator.dupe(u8, text) catch "";
             const output_copy = allocator.dupe(u8, output) catch "";
@@ -835,6 +839,7 @@ pub const TaskManager = struct {
                 .{ .key = "is-error", .value = .{ .bool = is_error } },
                 .{ .key = "task-id", .value = .{ .string = id_copy } },
                 .{ .key = "background", .value = .{ .bool = false } },
+                .{ .key = "resumable", .value = .{ .bool = resumable } },
             });
         }
         // Shutdown while waiting.
@@ -887,6 +892,7 @@ pub const TaskManager = struct {
             .{ .key = "is-error", .value = .{ .bool = false } },
             .{ .key = "task-id", .value = .{ .string = id_copy } },
             .{ .key = "background", .value = .{ .bool = true } },
+            .{ .key = "resumable", .value = .{ .bool = false } },
         });
     }
 
@@ -3498,6 +3504,152 @@ test "task manager shutdown leaves thread handles when snapshot allocation fails
     try std.testing.expect(thread_cleared);
     deinited = true;
     manager.deinit();
+}
+
+test "task manager result resumable reflects preserved checkpoints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, "chat-resumable", sink_state.sink());
+    defer manager.deinit();
+
+    // Failed task with a preserved checkpoint is resumable.
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"plain"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    const run_json = try std.fmt.allocPrint(a,
+        \\{{"description":"structured fail","prompt":"produce structured","output_schema":{s}}}
+    , .{schema_json});
+    var fail_reply = try okReplyJson(a, manager.handleRun(a, run_json));
+    defer fail_reply.deinit();
+    try std.testing.expect(fail_reply.value.object.get("is-error").?.bool == true);
+    try std.testing.expect(fail_reply.value.object.get("resumable").?.bool == true);
+    const fail_id = try a.dupe(u8, fail_reply.value.object.get("task-id").?.string);
+    const fail_ckpt = try checkpoint.recordPath(a, base, "chat-resumable", fail_id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(io, fail_ckpt) != null);
+
+    // Successful task deletes its checkpoint and is not resumable.
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"ok"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var ok_reply = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"ok\",\"prompt\":\"work\"}"));
+    defer ok_reply.deinit();
+    try std.testing.expect(ok_reply.value.object.get("is-error").?.bool == false);
+    try std.testing.expect(ok_reply.value.object.get("resumable").?.bool == false);
+    const ok_id = try a.dupe(u8, ok_reply.value.object.get("task-id").?.string);
+    const ok_ckpt = try checkpoint.recordPath(a, base, "chat-resumable", ok_id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(io, ok_ckpt) == null);
+
+    // Intentionally stopped foreground task is not resumable.
+    http_client.stubReset(0);
+    const sleep_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, sleep_body);
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        reply: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.reply = self.manager.handleRun(self.allocator, "{\"description\":\"stop me\",\"prompt\":\"work\"}");
+        }
+    };
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+    var id_buf: [64]u8 = undefined;
+    var id_len: usize = 0;
+    var waited: u64 = 0;
+    while (waited < 2000) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running) {
+                @memcpy(id_buf[0..info.id.len], info.id);
+                id_len = info.id.len;
+                break;
+            }
+        }
+        if (id_len > 0) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(id_len > 0);
+    const stop_id = id_buf[0..id_len];
+    var stop_reply = try okReplyJson(a, manager.handleStop(a, stop_id));
+    defer stop_reply.deinit();
+    thread.join();
+    var stop_result = try okReplyJson(run_arena_state.allocator(), run_ctx.reply.?);
+    defer stop_result.deinit();
+    try std.testing.expect(stop_result.value.object.get("is-error").?.bool == true);
+    try std.testing.expect(stop_result.value.object.get("resumable").?.bool == false);
+    const stop_ckpt = try checkpoint.recordPath(a, base, "chat-resumable", stop_id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(io, stop_ckpt) == null);
+}
+
+test "task manager resumable is false when the checkpoint cannot be saved" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+    const chat_id = "chat-no-ckpt";
+    const tasks_dir = try std.fs.path.join(a, &.{ base, "tasks" });
+    try std.Io.Dir.cwd().createDirPath(io, tasks_dir);
+    const blocked = try std.fs.path.join(a, &.{ tasks_dir, chat_id });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blocked, .data = "blocked" });
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, io, rt, chat_id, sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"plain"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const schema_json = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}";
+    const run_json = try std.fmt.allocPrint(a,
+        \\{{"description":"structured fail","prompt":"produce structured","output_schema":{s}}}
+    , .{schema_json});
+    var fail_reply = try okReplyJson(a, manager.handleRun(a, run_json));
+    defer fail_reply.deinit();
+    try std.testing.expect(fail_reply.value.object.get("is-error").?.bool == true);
+    try std.testing.expect(fail_reply.value.object.get("resumable").?.bool == false);
+    const id = try a.dupe(u8, fail_reply.value.object.get("task-id").?.string);
+    const ckpt = try checkpoint.recordPath(a, base, chat_id, id);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(io, ckpt) == null);
 }
 
 test "task info comparator orders running tasks before finished ones" {
