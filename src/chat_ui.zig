@@ -659,6 +659,14 @@ pub fn handleEventWithPermission(
     if (s.task_ui.tab_id) |tab_id| {
         switch (ev) {
             .key_press => |key| {
+                if (key.matches(vaxis.Key.enter, .{})) {
+                    _ = prompt.submitUnlocked(&s.prompt);
+                    if (s.prompt.takeSubmission()) |text| {
+                        defer s.allocator.free(text);
+                        return submitPrompt(s, text, ch);
+                    }
+                    return .Redraw;
+                }
                 if (key.matches(vaxis.Key.escape, .{})) {
                     s.task_ui.closeTab();
                     return .Redraw;
@@ -3151,6 +3159,22 @@ test "chat ui PageUp scrolls the active task tab without moving the transcript" 
     try std.testing.expectEqual(@as(usize, 0), s.task_ui.viewFor("t-tab").?.scroll_back);
     try std.testing.expectEqual(@as(u64, 5), s.scroll);
     try std.testing.expect(!s.follow_tail);
+}
+
+test "chat ui task tab submits while the parent prompt is locked" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    s.task_ui.openTask("t-steer");
+    s.busy = true;
+    s.prompt.locked = true;
+    try s.prompt.input.setText("steer this task");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expect(s.prompt.locked);
 }
 
 test "chat ui task picker elapsed time uses the task manager wall clock" {
