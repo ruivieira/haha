@@ -16,6 +16,31 @@ const tool = @import("tool.zig");
 
 pub const OWNER: []const u8 = "main";
 
+// Active checkpoint paths across all managers in the process. Protected by a
+// dedicated mutex; keys are owned copies allocated with the page allocator.
+var active_checkpoints_mutex: std.Io.Mutex = .init;
+var active_checkpoints: std.StringHashMapUnmanaged(void) = .empty;
+
+fn registerActiveCheckpoint(io: std.Io, path: []const u8) void {
+    active_checkpoints_mutex.lockUncancelable(io);
+    defer active_checkpoints_mutex.unlock(io);
+    if (active_checkpoints.contains(path)) return;
+    const key = std.heap.page_allocator.dupe(u8, path) catch return;
+    active_checkpoints.put(std.heap.page_allocator, key, {}) catch std.heap.page_allocator.free(key);
+}
+
+fn unregisterActiveCheckpoint(io: std.Io, path: []const u8) void {
+    active_checkpoints_mutex.lockUncancelable(io);
+    defer active_checkpoints_mutex.unlock(io);
+    if (active_checkpoints.fetchRemove(path)) |kv| std.heap.page_allocator.free(kv.key);
+}
+
+fn isActiveCheckpoint(io: std.Io, path: []const u8) bool {
+    active_checkpoints_mutex.lockUncancelable(io);
+    defer active_checkpoints_mutex.unlock(io);
+    return active_checkpoints.contains(path);
+}
+
 pub const TaskStatus = enum { queued, running, done, @"error", cancelled, saved };
 
 pub fn statusIcon(status: TaskStatus) []const u8 {
@@ -383,6 +408,7 @@ pub const TaskManager = struct {
     }
 
     fn destroyTask(self: *TaskManager, task: *Task) void {
+        if (task.checkpoint_path) |path| unregisterActiveCheckpoint(self.io, path);
         if (task.thread) |t| t.join();
         if (task.result_text) |v| self.allocator.free(v);
         if (task.result_output) |v| self.allocator.free(v);
@@ -450,6 +476,7 @@ pub const TaskManager = struct {
     }
 
     fn destroyUnstarted(self: *TaskManager, task: *Task) void {
+        if (task.checkpoint_path) |path| unregisterActiveCheckpoint(self.io, path);
         task.control.deinit();
         task.input_arena.deinit();
         self.allocator.destroy(task);
@@ -678,6 +705,7 @@ pub const TaskManager = struct {
             self.destroyUnstarted(task);
             return replyErr(allocator, "out of memory", .{});
         };
+        if (task.checkpoint_path) |path| registerActiveCheckpoint(self.io, path);
         const queued_snap = self.snapshotStatusLocked(task) catch null;
         self.mutex.unlock(self.io);
         self.emitSnapshot(queued_snap);
@@ -697,6 +725,7 @@ pub const TaskManager = struct {
                 task.finished_at = self.now();
                 task.result_text = self.allocator.dupe(u8, "failed to spawn task thread") catch null;
                 task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
+                if (task.checkpoint_path) |path| unregisterActiveCheckpoint(self.io, path);
                 if (resuming) self.releaseClaimLocked(task.id);
                 self.cond.broadcast(self.io);
                 const failed_snap = self.snapshotStatusLocked(task) catch null;
@@ -736,6 +765,7 @@ pub const TaskManager = struct {
             task.result_text = self.allocator.dupe(u8, "failed to spawn task thread") catch null;
             task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
             self.releaseSlotLocked();
+            if (task.checkpoint_path) |path| unregisterActiveCheckpoint(self.io, path);
             if (resuming) self.releaseClaimLocked(task.id);
             if (task.foreground_waiters > 0) task.foreground_waiters -= 1;
             self.cond.broadcast(self.io);
@@ -795,8 +825,9 @@ pub const TaskManager = struct {
         task.result_text = self.allocator.dupe(u8, "subagent cancelled before start") catch null;
         task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
         task.annotation = self.allocator.dupe(u8, "0 turns · 0 tool calls") catch null;
-        if (task.stop_requested) {
-            if (task.checkpoint_path) |path| checkpoint.delete(self.io, path);
+        if (task.checkpoint_path) |path| {
+            if (task.stop_requested) checkpoint.delete(self.io, path);
+            unregisterActiveCheckpoint(self.io, path);
         }
         if (resuming) self.releaseClaimLocked(task.id);
         self.cond.broadcast(self.io);
@@ -996,6 +1027,7 @@ pub const TaskManager = struct {
         var changed = false;
         if (old) |task| {
             if (task.checkpoint_path) |p| {
+                unregisterActiveCheckpoint(self.io, p);
                 checkpoint.delete(self.io, p);
             }
             self.destroyTask(task);
@@ -1168,7 +1200,7 @@ pub const TaskManager = struct {
                     const task_id = decodeSafeFileName(self.allocator, base_name) catch continue;
                     defer self.allocator.free(task_id);
                     self.mutex.lockUncancelable(self.io);
-                    const active = self.isRunningLocked(task_id);
+                    const active = self.isRunningLocked(task_id) or isActiveCheckpoint(self.io, path);
                     self.mutex.unlock(self.io);
                     if (!active) checkpoint.delete(self.io, path);
                 }
@@ -1332,6 +1364,7 @@ fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagen
     }
     manager.mutex.lockUncancelable(manager.io);
     task.completed = true;
+    if (task.checkpoint_path) |path| unregisterActiveCheckpoint(manager.io, path);
     if (slot_acquired and task.slot_held) {
         task.slot_held = false;
         manager.releaseSlotLocked();
@@ -2814,6 +2847,84 @@ test "task manager completion stays active until the result sink returns" {
     }
     try std.testing.expect(!manager.hasActiveTasks());
     try std.testing.expect(blocking.delivered);
+}
+
+test "task manager expiry keeps checkpoints active in another manager" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    var clock_a = test_support.FakeClock.init(1000);
+    var rt_a = try testTasksRuntime(a, base, .{ .keep_days = 7 });
+    rt_a.clock = clock_a.clock();
+    var sink_a = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_a.deinit();
+    const manager_a = try TaskManager.init(std.testing.allocator, std.testing.io, rt_a, "chat-active", sink_a.sink());
+    defer manager_a.deinit();
+
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var receipt = try okReplyJson(a, manager_a.handleRun(a,
+        \\{"description":"active","prompt":"work","background":true}
+    ));
+    defer receipt.deinit();
+    const active_id = try a.dupe(u8, receipt.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager_a, active_id, .running, 2000));
+
+    const make_record = struct {
+        fn make(id: []const u8) checkpoint.Record {
+            return .{
+                .task_id = id,
+                .owner = OWNER,
+                .description = "old",
+                .prompt = "p",
+                .subagent_type = "research",
+                .model_spec = "p/m",
+                .created_at = 100,
+                .updated_at = 100,
+                .history = &.{},
+            };
+        }
+    }.make;
+    const active_path = try checkpoint.recordPath(a, base, "chat-active", active_id);
+    try checkpoint.saveAtomic(a, std.testing.io, active_path, make_record(active_id));
+    const active_mtime = checkpoint.fileMtimeSeconds(std.testing.io, active_path).?;
+    const dead_path = try checkpoint.recordPath(a, base, "dead-workspace", "t-dead");
+    try checkpoint.saveAtomic(a, std.testing.io, dead_path, make_record("t-dead"));
+    const other_path = try checkpoint.recordPath(a, base, "other-chat", "t-other");
+    try checkpoint.saveAtomic(a, std.testing.io, other_path, make_record("t-other"));
+
+    var clock_b = test_support.FakeClock.init(active_mtime + 8 * 86_400);
+    var rt_b = try testTasksRuntime(a, base, .{ .keep_days = 7 });
+    rt_b.clock = clock_b.clock();
+    var sink_b = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_b.deinit();
+    const manager_b = try TaskManager.init(std.testing.allocator, std.testing.io, rt_b, "chat-cleanup", sink_b.sink());
+    defer manager_b.deinit();
+    // init runs cleanupExpired: another manager's active path is kept.
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, active_path) != null);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, dead_path) == null);
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, other_path) == null);
+    manager_b.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, active_path) != null);
+
+    // Once manager A's task stops and unregisters, stale cleanup can delete it.
+    try std.testing.expect(manager_a.cancelTask(active_id));
+    try std.testing.expect(waitForTaskStatus(manager_a, active_id, .cancelled, 2000));
+    try checkpoint.saveAtomic(a, std.testing.io, active_path, make_record(active_id));
+    manager_b.cleanupExpired();
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, active_path) == null);
 }
 
 test "task manager expiry scans all workspace chat directories" {
