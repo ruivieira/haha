@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embedded tool load order is now `bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, `task_stop`; embedded tool count/order tests were updated.
 - `Registry` now shares a parent permission manager pointer instead of always initializing its own, with mutex-protected `allowAlways` and `describe` snapshots.
 - TUI quit (Esc/Ctrl+C) asks for a second press while sub-agent tasks are running, then stops them.
-- Sub-agent checkpoints are scoped to a persistent per-workspace chat id derived from the working directory instead of `default`, so restarts keep listing and resuming that workspace's checkpoints; concurrent chats in the same workspace share task state, while abandoned workspaces' checkpoints still expire via `keep_days`.
+- Sub-agent checkpoints are scoped to a persistent per-workspace chat id derived from the working directory instead of `default`, so restarts keep listing and resuming that workspace's checkpoints; concurrent chats in the same workspace share checkpoint files, but each chat has its own task manager so live task state and controls are not shared, while abandoned workspaces' checkpoints still expire via `keep_days`.
 
 ### Fixed
 
