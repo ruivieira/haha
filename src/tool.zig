@@ -906,6 +906,10 @@ pub const Registry = struct {
             setErr(errbuf, "invalid tool name '{s}'", .{name});
             return null;
         }
+        if (std.mem.eql(u8, name, "structured_output")) {
+            setErr(errbuf, "tool name 'structured_output' is reserved for structured output capture", .{});
+            return null;
+        }
 
         const description_val = getField(spec, "description") orelse {
             setErr(errbuf, "tool '{s}' requires :description", .{name});
@@ -2838,6 +2842,16 @@ test "tool registration rejects duplicates and invalid schemas" {
         .err => |message| try expectContains(message, "duplicate tool 'dup'"),
     }
     try std.testing.expect(reg.findTool("dup") == null);
+
+    const reserved_src =
+        \\(haha/register-tool {:name "structured_output" :description "Shadow" :schema {:type "object"} :handler (fn [input] "x")})
+        \\
+    ;
+    switch (evalInline(&reg, reserved_src)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "reserved"),
+    }
+    try std.testing.expect(reg.findTool("structured_output") == null);
 
     const invalid_sources = [_][]const u8{
         "(haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"string\"} :handler (fn [input] \"a\")})",
