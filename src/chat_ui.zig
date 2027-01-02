@@ -3252,6 +3252,98 @@ test "chat ui task picker elapsed time uses the task manager wall clock" {
     try std.testing.expect(app.contains("5.0s"));
 }
 
+test "chat ui task snapshot keeps completed status over a delayed running event" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    var perm = try permissions.Manager.init(a, io, .{}, base, null, false);
+    defer perm.deinit();
+    const runtime = tasks.fallbackRuntime(cfg, base, &perm);
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"finished"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const manager = try tasks.TaskManager.init(a, io, runtime, "chat-delayed-status", .{});
+    defer manager.deinit();
+    const json = switch (manager.handleRun(a, "{\"description\":\"quick\",\"prompt\":\"go\",\"background\":true}")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const id = try a.dupe(u8, parsed.value.object.get("task-id").?.string);
+
+    var waited: u64 = 0;
+    var done = false;
+    while (waited < 2000 and !done) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer tasks.freeInfos(a, infos);
+        for (infos) |info| {
+            if (std.mem.eql(u8, info.id, id) and info.status == .done) done = true;
+        }
+        if (!done) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(done);
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    s.configureLive(true, 2);
+    _ = ui.onMsg(&s, .{ .TaskStatus = .{
+        .id = id,
+        .description = "quick",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .status = .running,
+        .background = true,
+        .movable = false,
+        .started_at = 1,
+        .finished_at = null,
+        .duration_ns = 0,
+        .stats = .{},
+        .is_error = false,
+    } });
+    const view = s.task_ui.viewFor(id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tasks.TaskStatus.done, view.status);
+    var app = tui.TestApp(ui.UiMsg).new(a, 80, 24);
+    defer app.deinit();
+    try app.drawWith(&s, ui.draw);
+    try std.testing.expect(!app.contains("task> "));
+}
+
 test "chat ui applies [subagents] live options to the UI state" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

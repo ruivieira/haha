@@ -297,27 +297,38 @@ pub const State = struct {
 
     pub fn updateStatus(self: *State, info: tasks.TaskInfo) void {
         const view = self.ensureView(info.id, info.description, info.subagent_type, info.model_spec) orelse return;
-        if (info.description.len > 0) {
-            self.allocator.free(view.description);
-            view.description = self.allocator.dupe(u8, info.description) catch "";
-        }
-        if (info.subagent_type.len > 0) {
-            self.allocator.free(view.subagent_type);
-            view.subagent_type = self.allocator.dupe(u8, info.subagent_type) catch "";
-        }
-        if (info.model_spec.len > 0) {
-            self.allocator.free(view.model_spec);
-            view.model_spec = self.allocator.dupe(u8, info.model_spec) catch "";
-        }
-        view.status = info.status;
-        view.background = info.background;
-        view.movable = info.movable;
-        view.stats = info.stats;
-        view.started_at = info.started_at;
-        view.finished_at = info.finished_at;
-        view.duration_ns = info.duration_ns;
-        view.is_error = info.is_error;
         if (self.manager != null) self.refresh();
+        var effective = info;
+        if (self.manager != null) {
+            // The manager snapshot is authoritative and avoids reviving a
+            // completed task with a delayed running notification.
+            for (self.snapshot) |snap| {
+                if (std.mem.eql(u8, snap.id, info.id)) {
+                    effective = snap;
+                    break;
+                }
+            }
+        }
+        if (effective.description.len > 0) {
+            self.allocator.free(view.description);
+            view.description = self.allocator.dupe(u8, effective.description) catch "";
+        }
+        if (effective.subagent_type.len > 0) {
+            self.allocator.free(view.subagent_type);
+            view.subagent_type = self.allocator.dupe(u8, effective.subagent_type) catch "";
+        }
+        if (effective.model_spec.len > 0) {
+            self.allocator.free(view.model_spec);
+            view.model_spec = self.allocator.dupe(u8, effective.model_spec) catch "";
+        }
+        view.status = effective.status;
+        view.background = effective.background;
+        view.movable = effective.movable;
+        view.stats = effective.stats;
+        view.started_at = effective.started_at;
+        view.finished_at = effective.finished_at;
+        view.duration_ns = effective.duration_ns;
+        view.is_error = effective.is_error;
         self.clampSelection();
     }
 
