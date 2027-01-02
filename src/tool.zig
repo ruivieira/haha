@@ -5,6 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
+const fuzzy_replace = @import("fuzzy_replace.zig");
+const file_tools = @import("file_tools.zig");
 const janet = @import("janet.zig");
 const permissions = @import("permissions.zig");
 const schema_mod = @import("schema.zig");
@@ -209,6 +211,21 @@ const embedded_tools = [_]EmbeddedTool{
         .source_name = "<embedded>/task_stop.janet",
         .source = @embedFile("tool_engine/tools/task_stop.janet"),
     },
+    .{
+        .name = "read",
+        .source_name = "<embedded>/read.janet",
+        .source = @embedFile("tool_engine/tools/read.janet"),
+    },
+    .{
+        .name = "write",
+        .source_name = "<embedded>/write.janet",
+        .source = @embedFile("tool_engine/tools/write.janet"),
+    },
+    .{
+        .name = "edit",
+        .source_name = "<embedded>/edit.janet",
+        .source = @embedFile("tool_engine/tools/edit.janet"),
+    },
 };
 
 const RegisteredTool = struct {
@@ -272,6 +289,9 @@ const HostIndex = struct {
     const subagent_run: i32 = 26;
     const subagent_message: i32 = 27;
     const subagent_stop: i32 = 28;
+    const file_read: i32 = 29;
+    const file_write: i32 = 30;
+    const file_edit: i32 = 31;
 };
 
 const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
@@ -304,6 +324,9 @@ const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
     .{ .name = "haha/subagent/run", .index = HostIndex.subagent_run },
     .{ .name = "haha/subagent/message", .index = HostIndex.subagent_message },
     .{ .name = "haha/subagent/stop", .index = HostIndex.subagent_stop },
+    .{ .name = "haha/file/read", .index = HostIndex.file_read },
+    .{ .name = "haha/file/write", .index = HostIndex.file_write },
+    .{ .name = "haha/file/edit", .index = HostIndex.file_edit },
 };
 
 pub const Registry = struct {
@@ -876,6 +899,9 @@ pub const Registry = struct {
             HostIndex.subagent_run => self.hostSubagentRun(args, errbuf),
             HostIndex.subagent_message => self.hostSubagentMessage(args, errbuf),
             HostIndex.subagent_stop => self.hostSubagentStop(args, errbuf),
+            HostIndex.file_read => self.hostFileRead(args, errbuf),
+            HostIndex.file_write => self.hostFileWrite(args, errbuf),
+            HostIndex.file_edit => self.hostFileEdit(args, errbuf),
             else => blk: {
                 setErr(errbuf, "unknown host function index {d}", .{index});
                 break :blk null;
@@ -1895,6 +1921,181 @@ pub const Registry = struct {
         }
     }
 
+    fn activeHome(self: *Registry) ?[]const u8 {
+        if (self.env) |env| return env.get("HOME");
+        return null;
+    }
+
+    fn fileOutcomeToJanet(self: *Registry, result: file_tools.ToolResult, errbuf: []u8) ?janet.Value {
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "text", .value = janet.string(result.text) },
+            .{ .key = "output", .value = janet.string(result.output) },
+            .{ .key = "annotation", .value = janet.string(result.annotation) },
+            .{ .key = "is-error", .value = janet.boolean(result.is_error) },
+        };
+        return makeStructRaw(self.allocatorFor(), &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
+
+    fn fileInvalid(self: *Registry, errbuf: []u8, comptime fmt: []const u8, args: anytype) ?janet.Value {
+        const text = std.fmt.allocPrint(self.allocatorFor(), fmt, args) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return self.fileOutcomeToJanet(.{
+            .text = text,
+            .output = text,
+            .annotation = "",
+            .is_error = true,
+        }, errbuf);
+    }
+
+    fn hostFileRead(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            return self.fileInvalid(errbuf, "invalid arguments for read: expected a JSON object", .{});
+        }
+        const input = args[0];
+        const input_type = janet.typeOf(input);
+        if (input_type != janet.T_TABLE and input_type != janet.T_STRUCT) {
+            return self.fileInvalid(errbuf, "invalid arguments for read: expected a JSON object", .{});
+        }
+        const path = switch (lookupStringField(input, "path", "file_path")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for read: invalid parameter 'path': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for read: invalid parameter 'path': expected string", .{}),
+        };
+        const offset = switch (lookupIntField(input, "offset")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(
+                errbuf,
+                "invalid arguments for read: invalid parameter 'offset': required. Pass offset. Use offset=1 for the top of the file.",
+                .{},
+            ),
+            .wrong_type => return self.fileInvalid(
+                errbuf,
+                "invalid arguments for read: invalid parameter 'offset': expected integer. Pass offset. Use offset=1 for the top of the file.",
+                .{},
+            ),
+        };
+        const limit = switch (lookupIntField(input, "limit")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(
+                errbuf,
+                "invalid arguments for read: invalid parameter 'limit': required. Pass limit. Use limit=0 to read the whole file, capped at 2000 lines.",
+                .{},
+            ),
+            .wrong_type => return self.fileInvalid(
+                errbuf,
+                "invalid arguments for read: invalid parameter 'limit': expected integer. Pass limit. Use limit=0 to read the whole file, capped at 2000 lines.",
+                .{},
+            ),
+        };
+        const allocator = self.allocatorFor();
+        const result = file_tools.readTool(
+            allocator,
+            self.ioFor(),
+            self.activeCwd(),
+            self.activeHome(),
+            path,
+            offset,
+            limit,
+        ) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return self.fileOutcomeToJanet(result, errbuf);
+    }
+
+    fn hostFileWrite(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            return self.fileInvalid(errbuf, "invalid arguments for write: expected a JSON object", .{});
+        }
+        const input = args[0];
+        const input_type = janet.typeOf(input);
+        if (input_type != janet.T_TABLE and input_type != janet.T_STRUCT) {
+            return self.fileInvalid(errbuf, "invalid arguments for write: expected a JSON object", .{});
+        }
+        const path = switch (lookupStringField(input, "path", "file_path")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'path': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'path': expected string", .{}),
+        };
+        const content = switch (lookupStringField(input, "content", null)) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'content': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'content': expected string", .{}),
+        };
+        const append = switch (lookupBoolField(input, "append")) {
+            .ok => |value| value,
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for write: invalid parameter 'append': expected boolean", .{}),
+        };
+        const allocator = self.allocatorFor();
+        const result = file_tools.writeTool(
+            allocator,
+            self.ioFor(),
+            self.activeCwd(),
+            self.activeHome(),
+            path,
+            content,
+            append,
+            self.activePlanPath(),
+        ) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return self.fileOutcomeToJanet(result, errbuf);
+    }
+
+    fn hostFileEdit(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        if (args.len < 1) {
+            return self.fileInvalid(errbuf, "invalid arguments for edit: expected a JSON object", .{});
+        }
+        const input = args[0];
+        const input_type = janet.typeOf(input);
+        if (input_type != janet.T_TABLE and input_type != janet.T_STRUCT) {
+            return self.fileInvalid(errbuf, "invalid arguments for edit: expected a JSON object", .{});
+        }
+        const path = switch (lookupStringField(input, "path", "file_path")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'path': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'path': expected string", .{}),
+        };
+        const old_string = switch (lookupStringField(input, "old_string", "old")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'old_string': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'old_string': expected string", .{}),
+        };
+        const new_string = switch (lookupStringField(input, "new_string", "new")) {
+            .ok => |value| value,
+            .missing => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'new_string': required", .{}),
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'new_string': expected string", .{}),
+        };
+        const replace_all = switch (lookupBoolField(input, "replace_all")) {
+            .ok => |value| value,
+            .wrong_type => return self.fileInvalid(errbuf, "invalid arguments for edit: invalid parameter 'replace_all': expected boolean", .{}),
+        };
+        const allocator = self.allocatorFor();
+        const result = file_tools.editTool(
+            allocator,
+            self.ioFor(),
+            self.activeCwd(),
+            self.activeHome(),
+            path,
+            old_string,
+            new_string,
+            replace_all,
+            self.activePlanPath(),
+        ) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+        return self.fileOutcomeToJanet(result, errbuf);
+    }
+
     fn hostEnvCwd(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
         _ = args;
         _ = errbuf;
@@ -2151,6 +2352,72 @@ fn getField(value: janet.Value, name: []const u8) ?janet.Value {
     };
     if (janet.typeOf(result) == janet.T_NIL) return null;
     return result;
+}
+
+fn isNullishFieldValue(value: janet.Value) bool {
+    const t = janet.typeOf(value);
+    if (t == janet.T_NIL) return true;
+    if (t == janet.T_KEYWORD) return std.mem.eql(u8, janet.bytes(value), "null");
+    return false;
+}
+
+fn getPresentField(value: janet.Value, name: []const u8) ?janet.Value {
+    const v = getField(value, name) orelse return null;
+    if (isNullishFieldValue(v)) return null;
+    return v;
+}
+
+const StringLookup = union(enum) {
+    ok: []const u8,
+    missing,
+    wrong_type,
+};
+
+fn lookupStringField(input: janet.Value, name: []const u8, alias: ?[]const u8) StringLookup {
+    var maybe_val = getPresentField(input, name);
+    if (maybe_val == null) {
+        if (alias) |a| maybe_val = getPresentField(input, a);
+    }
+    const value = maybe_val orelse return .missing;
+    if (janet.typeOf(value) == janet.T_STRING) return .{ .ok = janet.bytes(value) };
+    return .wrong_type;
+}
+
+const IntLookup = union(enum) {
+    ok: i64,
+    missing,
+    wrong_type,
+};
+
+fn lookupIntField(input: janet.Value, name: []const u8) IntLookup {
+    const value = getPresentField(input, name) orelse return .missing;
+    const t = janet.typeOf(value);
+    if (t == janet.T_NUMBER) {
+        const n = shim.jshim_number(value);
+        if (!std.math.isFinite(n) or n != @floor(n)) return .wrong_type;
+        if (n < -9223372036854775808.0 or n >= 9223372036854775808.0) return .wrong_type;
+        return .{ .ok = @intFromFloat(n) };
+    }
+    if (t == janet.T_ABSTRACT) {
+        const kind = shim.jshim_int_type(value);
+        if (kind == 1) return .{ .ok = shim.jshim_s64(value) };
+        if (kind == 2) {
+            const u = shim.jshim_u64(value);
+            if (u <= std.math.maxInt(i64)) return .{ .ok = @intCast(u) };
+        }
+    }
+    return .wrong_type;
+}
+
+const BoolLookup = union(enum) {
+    ok: bool,
+    wrong_type,
+};
+
+fn lookupBoolField(input: janet.Value, name: []const u8) BoolLookup {
+    const value = getPresentField(input, name) orelse return .{ .ok = false };
+    if (janet.typeOf(value) == janet.T_BOOLEAN) return .{ .ok = janet.isTruthy(value) };
+    return .wrong_type;
 }
 
 fn setErr(errbuf: []u8, comptime fmt: []const u8, args: anytype) void {
@@ -2548,7 +2815,7 @@ test "tool definitions describe the embedded bash function schema" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
     try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
     const def = defs[0];
@@ -2578,8 +2845,8 @@ test "tool call summary renders parsed bash commands and fallbacks" {
     const malformed = try reg.callInfo(arena, testCall("bash", "{broken"));
     try std.testing.expectEqualStrings("bash", malformed.name);
     try std.testing.expectEqualStrings("{broken", malformed.summary);
-    const unknown = try reg.callInfo(arena, testCall("read", "{\"path\":\"x\"}"));
-    try std.testing.expectEqualStrings("read", unknown.name);
+    const unknown = try reg.callInfo(arena, testCall("grep", "{\"path\":\"x\"}"));
+    try std.testing.expectEqualStrings("grep", unknown.name);
     try std.testing.expectEqualStrings("{\"path\":\"x\"}", unknown.summary);
 }
 
@@ -2607,8 +2874,8 @@ test "tool execute rejects malformed missing empty and unknown calls" {
     const blank = try reg.execute(arena, io, testCall("bash", "{\"command\":\"   \"}"));
     try std.testing.expect(blank.is_error and std.mem.indexOf(u8, blank.text, "invalid arguments") != null);
 
-    const unknown = try reg.execute(arena, io, testCall("read", "{\"path\":\"x\"}"));
-    try std.testing.expect(unknown.is_error and std.mem.indexOf(u8, unknown.text, "unknown tool 'read'") != null);
+    const unknown = try reg.execute(arena, io, testCall("grep", "{\"path\":\"x\"}"));
+    try std.testing.expect(unknown.is_error and std.mem.indexOf(u8, unknown.text, "unknown tool 'grep'") != null);
 }
 
 test "tool execute runs bash commands through /bin/sh and annotates output" {
@@ -2805,10 +3072,14 @@ test "tool registration custom handlers results headers and prompt hints" {
     try std.testing.expectEqualStrings("", errored.annotation);
 
     const hints = reg.promptHints();
-    try std.testing.expectEqual(@as(usize, 3), hints.len);
+    try std.testing.expectEqual(@as(usize, 4), hints.len);
     try std.testing.expect(std.mem.indexOf(u8, hints[0], "todo_write") != null);
-    try std.testing.expectEqualStrings("hint one", hints[1]);
-    try std.testing.expectEqualStrings("hint two", hints[2]);
+    try std.testing.expectEqualStrings(
+        "- When using the **read** tool, only read the sections you actually need.",
+        hints[1],
+    );
+    try std.testing.expectEqualStrings("hint one", hints[2]);
+    try std.testing.expectEqualStrings("hint two", hints[3]);
 }
 
 test "tool execution returns an error when janet is interrupted" {
@@ -3068,7 +3339,7 @@ test "user tools directory loads valid tools and skips missing directories" {
     {
         var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
         defer reg.deinit();
-        try std.testing.expectEqual(@as(usize, 7), reg.definitions(arena).len);
+        try std.testing.expectEqual(@as(usize, 10), reg.definitions(arena).len);
     }
 
     try tmp.dir.createDirPath(std.testing.io, "tools");
@@ -3090,14 +3361,14 @@ test "user tools directory loads valid tools and skips missing directories" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 11), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("bash") != null);
     try std.testing.expect(reg.findTool("skill") != null);
     try std.testing.expect(reg.findTool("valid") != null);
     const tool = reg.findTool("valid").?;
     try std.testing.expect(!tool.builtin);
-    try std.testing.expectEqual(@as(usize, 2), reg.promptHints().len);
-    try std.testing.expectEqualStrings("user hint", reg.promptHints()[1]);
+    try std.testing.expectEqual(@as(usize, 3), reg.promptHints().len);
+    try std.testing.expectEqualStrings("user hint", reg.promptHints()[2]);
 }
 
 test "user tools directory warns and rolls back syntax and runtime errors" {
@@ -3135,11 +3406,11 @@ test "user tools directory warns and rolls back syntax and runtime errors" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 11), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("valid") != null);
     try std.testing.expect(reg.findTool("broken") == null);
     try std.testing.expect(reg.findTool("partial") == null);
-    try std.testing.expectEqual(@as(usize, 1), reg.promptHints().len);
+    try std.testing.expectEqual(@as(usize, 2), reg.promptHints().len);
     try std.testing.expect(std.mem.indexOf(u8, reg.promptHints()[0], "todo_write") != null);
     const warnings = cap.stderrText();
     try std.testing.expect(std.mem.indexOf(u8, warnings, "a_valid.janet") == null);
@@ -3193,7 +3464,7 @@ test "user tools directory warns on duplicate tools and preserves the winner" {
         bash.description,
     );
     try std.testing.expect(reg.findTool("other") == null);
-    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 11), reg.definitions(arena).len);
     const warnings = cap.stderrText();
     try expectContains(warnings, "duplicate tool 'winner'");
     try expectContains(warnings, "b_second.janet");
@@ -3235,7 +3506,7 @@ test "embedded skill tool definition and schema vary by preset" {
         var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
         defer reg.deinit();
         const defs = reg.definitions(arena);
-        try std.testing.expectEqual(@as(usize, 7), defs.len);
+        try std.testing.expectEqual(@as(usize, 10), defs.len);
         try std.testing.expectEqualStrings("bash", defs[0].function.name);
         try std.testing.expectEqualStrings("skill", defs[1].function.name);
         try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
@@ -3337,7 +3608,7 @@ test "registry without skills service exposes empty catalog defaults" {
     var reg = try Registry.init(arena, std.testing.io, .{});
     defer reg.deinit();
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
     try expectContains(defs[1].function.description, "No skills available.");
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
     try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
@@ -3378,7 +3649,7 @@ test "embedded todo_write tool definition schema description and prompt hint" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
     const def = defs[2];
     try std.testing.expectEqualStrings("todo_write", def.function.name);
     try expectContains(def.function.description, "Create or update a structured todo list to track tasks.");
@@ -3390,10 +3661,14 @@ test "embedded todo_write tool definition schema description and prompt hint" {
     try expectContains(def.function.parameters_json, "\"high\",\"medium\",\"low\"");
 
     const hints = reg.promptHints();
-    try std.testing.expectEqual(@as(usize, 1), hints.len);
+    try std.testing.expectEqual(@as(usize, 2), hints.len);
     try std.testing.expectEqualStrings(
         "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.",
         hints[0],
+    );
+    try std.testing.expectEqualStrings(
+        "- When using the **read** tool, only read the sections you actually need.",
+        hints[1],
     );
 }
 
@@ -3795,7 +4070,7 @@ test "embedded plan_write tool definition header and host errors" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
     const def = defs[3];
     try std.testing.expectEqualStrings("plan_write", def.function.name);
     try expectContains(def.function.description, "plan mode");
@@ -4001,7 +4276,7 @@ test "embedded tools register in deterministic order with task tools main-only" 
     var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main });
     defer reg.deinit();
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
     try std.testing.expectEqualStrings("bash", defs[0].function.name);
     try std.testing.expectEqualStrings("skill", defs[1].function.name);
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
@@ -4009,6 +4284,9 @@ test "embedded tools register in deterministic order with task tools main-only" 
     try std.testing.expectEqualStrings("task", defs[4].function.name);
     try std.testing.expectEqualStrings("task_message", defs[5].function.name);
     try std.testing.expectEqualStrings("task_stop", defs[6].function.name);
+    try std.testing.expectEqualStrings("read", defs[7].function.name);
+    try std.testing.expectEqualStrings("write", defs[8].function.name);
+    try std.testing.expectEqualStrings("edit", defs[9].function.name);
 }
 
 test "tool audiences filter definitions, calls, hints and reject invalid values" {
@@ -4051,7 +4329,7 @@ test "tool audiences filter definitions, calls, hints and reject invalid values"
     for (reg.definitions(arena)) |def| {
         if (std.mem.startsWith(u8, def.function.name, "sub")) main_defs += 1;
     }
-    try std.testing.expectEqual(@as(usize, 7 + 1), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 10 + 1), reg.definitions(arena).len);
     try std.testing.expectEqual(@as(usize, 0), main_defs);
     try std.testing.expect(reg.findTool("sub_only") == null);
     try std.testing.expect(reg.findTool("sub_tool") == null);
@@ -4088,12 +4366,24 @@ test "tool audiences filter definitions, calls, hints and reject invalid values"
     var sub = try Registry.init(arena, std.testing.io, .{ .audience = Audience.research_sub, .yolo = true });
     defer sub.deinit();
     try std.testing.expect(sub.findTool("bash") != null);
+    try std.testing.expect(sub.findTool("read") != null);
+    try std.testing.expect(sub.findTool("write") == null);
+    try std.testing.expect(sub.findTool("edit") == null);
     try std.testing.expect(sub.findTool("plan_write") == null);
     try std.testing.expect(sub.findTool("task") == null);
     for (sub.definitions(arena)) |def| {
         try std.testing.expect(!std.mem.eql(u8, def.function.name, "plan_write"));
         try std.testing.expect(!std.mem.eql(u8, def.function.name, "task"));
+        try std.testing.expect(!std.mem.eql(u8, def.function.name, "write"));
+        try std.testing.expect(!std.mem.eql(u8, def.function.name, "edit"));
     }
+    var general = try Registry.init(arena, std.testing.io, .{ .audience = Audience.general_sub, .yolo = true });
+    defer general.deinit();
+    try std.testing.expect(general.findTool("read") != null);
+    try std.testing.expect(general.findTool("write") != null);
+    try std.testing.expect(general.findTool("edit") != null);
+    try std.testing.expect(general.findTool("plan_write") == null);
+    try std.testing.expect(general.findTool("task") == null);
 }
 
 test "task tool schema follows subagent options and plan mode blocks subagents" {
@@ -4385,4 +4675,457 @@ test "host run keeps checking timeout and cancel after output pipes close" {
     try std.testing.expect(out.is_error);
     try expectContains(out.text, "Cancelled");
     try std.testing.expect(elapsed < 1_000_000_000);
+}
+
+fn tempAbsPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    return allocator.dupe(u8, buf[0..n]);
+}
+
+test "embedded read write edit tool definitions schemas headers and scopes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+
+    const defs = reg.definitions(arena);
+    try std.testing.expectEqual(@as(usize, 10), defs.len);
+    try std.testing.expectEqualStrings("read", defs[7].function.name);
+    try std.testing.expectEqualStrings("write", defs[8].function.name);
+    try std.testing.expectEqualStrings("edit", defs[9].function.name);
+
+    const read_def = defs[7];
+    try expectContains(read_def.function.description, "Read a file. Returns contents with line numbers (1-indexed).");
+    try expectContains(read_def.function.parameters_json, "\"required\":[\"path\",\"offset\",\"limit\"]");
+    try expectContains(read_def.function.parameters_json, "Negative counts from the end");
+    try expectContains(read_def.function.parameters_json, "capped at 2000 lines");
+
+    const write_def = defs[8];
+    try expectContains(write_def.function.description, "Write content to a file, replacing existing content.");
+    try expectContains(write_def.function.parameters_json, "\"required\":[\"path\",\"content\"]");
+    try expectContains(write_def.function.parameters_json, "\"append\"");
+
+    const edit_def = defs[9];
+    try expectContains(edit_def.function.description, "Replace an exact string match in a file.");
+    try expectContains(edit_def.function.parameters_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]");
+    try expectContains(edit_def.function.parameters_json, "\"replace_all\"");
+
+    const read_info = try reg.callInfo(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":2,\"limit\":3}"));
+    try std.testing.expectEqualStrings("/tmp/a.txt:2-4", read_info.summary);
+    const read_info0 = try reg.callInfo(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":-2,\"limit\":0}"));
+    try std.testing.expectEqualStrings("/tmp/a.txt:-2", read_info0.summary);
+    const read_info1 = try reg.callInfo(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":1,\"limit\":0}"));
+    try std.testing.expectEqualStrings("/tmp/a.txt:1", read_info1.summary);
+    const read_info_null = try reg.callInfo(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":null,\"limit\":2}"));
+    try std.testing.expectEqualStrings("/tmp/a.txt:1-2", read_info_null.summary);
+    const read_info_alias = try reg.callInfo(arena, testCall("read", "{\"file_path\":\"rel.txt\",\"offset\":1,\"limit\":1}"));
+    try std.testing.expectEqualStrings("rel.txt:1-1", read_info_alias.summary);
+
+    const write_info = try reg.callInfo(arena, testCall("write", "{\"path\":\"/tmp/x.txt\",\"content\":\"alpha\\nbeta\"}"));
+    try std.testing.expectEqualStrings("/tmp/x.txt", write_info.summary);
+    const write_alias_info = try reg.callInfo(arena, testCall("write", "{\"file_path\":\"x.txt\",\"content\":\"html\"}"));
+    try std.testing.expectEqualStrings("x.txt", write_alias_info.summary);
+    const edit_info = try reg.callInfo(arena, testCall("edit", "{\"file_path\":\"/tmp/e.txt\",\"old\":\"a\",\"new\":\"b\"}"));
+    try std.testing.expectEqualStrings("/tmp/e.txt", edit_info.summary);
+
+    const read_scopes = (try reg.callScopes(arena, testCall("read", "{\"path\":\"/tmp/a.txt\",\"offset\":1,\"limit\":1}"))).?;
+    try std.testing.expectEqual(@as(usize, 1), read_scopes.scopes.len);
+    try std.testing.expectEqualStrings("/tmp/a.txt", read_scopes.scopes[0]);
+    const write_scopes = (try reg.callScopes(arena, testCall("write", "{\"file_path\":\"/tmp/b.txt\",\"content\":\"x\"}"))).?;
+    try std.testing.expectEqualStrings("/tmp/b.txt", write_scopes.scopes[0]);
+    const edit_scopes = (try reg.callScopes(arena, testCall("edit", "{\"path\":\"/tmp/e.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}"))).?;
+    try std.testing.expectEqualStrings("/tmp/e.txt", edit_scopes.scopes[0]);
+
+    const hints = reg.promptHints();
+    try std.testing.expectEqual(@as(usize, 2), hints.len);
+    try std.testing.expectEqualStrings(
+        "- When using the **read** tool, only read the sections you actually need.",
+        hints[1],
+    );
+}
+
+const READ_OFFSET_HINT = "Use offset=1 for the top of the file";
+const READ_LIMIT_HINT = "Use limit=0 to read the whole file";
+
+test "embedded read tool validates required fields aliases nulls and hints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "line 1\nline 2\n" });
+    const root = try tempPath(arena, &tmp);
+    const path = try std.fs.path.join(arena, &.{ root, "log.txt" });
+
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+
+    const args_missing_offset = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"limit\":2}}", .{path});
+    const missing_offset = try reg.execute(arena, io, testCall("read", args_missing_offset));
+    try std.testing.expect(missing_offset.is_error);
+    try expectContains(missing_offset.text, "invalid arguments for read");
+    try expectContains(missing_offset.text, "invalid parameter 'offset': required");
+    try expectContains(missing_offset.text, READ_OFFSET_HINT);
+
+    const args_null_offset = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":null,\"limit\":2}}", .{path});
+    const null_offset = try reg.execute(arena, io, testCall("read", args_null_offset));
+    try std.testing.expect(null_offset.is_error);
+    try expectContains(null_offset.text, READ_OFFSET_HINT);
+
+    const args_missing_limit = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1}}", .{path});
+    const missing_limit = try reg.execute(arena, io, testCall("read", args_missing_limit));
+    try std.testing.expect(missing_limit.is_error);
+    try expectContains(missing_limit.text, "invalid parameter 'limit': required");
+    try expectContains(missing_limit.text, READ_LIMIT_HINT);
+
+    const args_null_limit = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":null}}", .{path});
+    const null_limit = try reg.execute(arena, io, testCall("read", args_null_limit));
+    try std.testing.expect(null_limit.is_error);
+    try expectContains(null_limit.text, READ_LIMIT_HINT);
+
+    const args_alias = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\",\"offset\":1,\"limit\":1}}", .{path});
+    const alias = try reg.execute(arena, io, testCall("read", args_alias));
+    try std.testing.expect(!alias.is_error);
+    try std.testing.expectEqualStrings("1: line 1\n\n...\n\nTruncated lines: 2-2. Use offset=2 to read further.", alias.text);
+    try std.testing.expectEqualStrings("1 of 2 lines", alias.annotation);
+
+    const args_null_path = try std.fmt.allocPrint(arena, "{{\"path\":null,\"file_path\":\"{s}\",\"offset\":1,\"limit\":2}}", .{path});
+    const null_path = try reg.execute(arena, io, testCall("read", args_null_path));
+    try std.testing.expect(!null_path.is_error);
+    try std.testing.expectEqualStrings("1: line 1\n2: line 2", null_path.text);
+
+    const bad_offset = try reg.execute(arena, io, testCall("read", "{\"path\":\"x\",\"offset\":\"1\",\"limit\":1}"));
+    try std.testing.expect(bad_offset.is_error);
+    try expectContains(bad_offset.text, "invalid arguments for read");
+
+    const no_path = try reg.execute(arena, io, testCall("read", "{\"offset\":1,\"limit\":1}"));
+    try std.testing.expect(no_path.is_error);
+    try expectContains(no_path.text, "invalid parameter 'path': required");
+}
+
+test "embedded read tool pages lines truncates cuts and reports errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tempPath(arena, &tmp);
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+
+    // Right-aligned line numbers, limit=0 reads to the end.
+    var big = std.ArrayList(u8).empty;
+    var num_buf: [32]u8 = undefined;
+    for (1..101) |i| {
+        const line = try std.fmt.bufPrint(&num_buf, "line {d}\n", .{i});
+        try big.appendSlice(arena, line);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big.items });
+    const big_path = try std.fs.path.join(arena, &.{ root, "big.txt" });
+    const big_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{big_path});
+    const big_out = try reg.execute(arena, io, testCall("read", big_args));
+    try std.testing.expect(!big_out.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, big_out.text, "  1: line 1\n"));
+    try std.testing.expect(std.mem.endsWith(u8, big_out.text, "\n100: line 100"));
+    try std.testing.expectEqualStrings("100 lines", big_out.annotation);
+
+    // Negative offsets and limited pages.
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.txt", .data = "line 1\nline 2\nline 3\nline 4\nline 5\n" });
+    const small_path = try std.fs.path.join(arena, &.{ root, "small.txt" });
+    const neg_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":-3,\"limit\":0}}", .{small_path});
+    const neg = try reg.execute(arena, io, testCall("read", neg_args));
+    try std.testing.expectEqualStrings("3: line 3\n4: line 4\n5: line 5", neg.text);
+    const neg_lim_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":-3,\"limit\":2}}", .{small_path});
+    const neg_lim = try reg.execute(arena, io, testCall("read", neg_lim_args));
+    try std.testing.expectEqualStrings(
+        "3: line 3\n4: line 4\n\n...\n\nTruncated lines: 5-5. Use offset=5 to read further.",
+        neg_lim.text,
+    );
+
+    // 2000 line output cap for limit=0 and explicit limits.
+    var huge = std.ArrayList(u8).empty;
+    for (1..2501) |i| {
+        const line = try std.fmt.bufPrint(&num_buf, "line {d}\n", .{i});
+        try huge.appendSlice(arena, line);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "huge.txt", .data = huge.items });
+    const huge_path = try std.fs.path.join(arena, &.{ root, "huge.txt" });
+    const huge_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{huge_path});
+    const huge_out = try reg.execute(arena, io, testCall("read", huge_args));
+    try std.testing.expect(std.mem.indexOf(u8, huge_out.text, "2000: line 2000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, huge_out.text, "2001: line 2001") == null);
+    try expectContains(huge_out.text, "Truncated lines: 2001-2500. Use offset=2001 to read further.");
+    try std.testing.expectEqualStrings("2000 of 2500 lines", huge_out.annotation);
+
+    const huge_lim_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":2500}}", .{huge_path});
+    const huge_lim = try reg.execute(arena, io, testCall("read", huge_lim_args));
+    try std.testing.expect(std.mem.indexOf(u8, huge_lim.text, "2000: line 2000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, huge_lim.text, "2001: line 2001") == null);
+
+    // Empty and past-end messages.
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.txt", .data = "" });
+    const empty_path = try std.fs.path.join(arena, &.{ root, "empty.txt" });
+    const empty_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{empty_path});
+    const empty = try reg.execute(arena, io, testCall("read", empty_args));
+    try std.testing.expectEqualStrings("(empty file)", empty.text);
+    const past_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":100,\"limit\":10}}", .{small_path});
+    const past = try reg.execute(arena, io, testCall("read", past_args));
+    try expectContains(past.text, "offset 100 is past the end of the file (5 lines)");
+
+    // CRLF is stripped.
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "a\r\nb\r\n" });
+    const crlf_path = try std.fs.path.join(arena, &.{ root, "crlf.txt" });
+    const crlf_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{crlf_path});
+    const crlf = try reg.execute(arena, io, testCall("read", crlf_args));
+    try std.testing.expectEqualStrings("1: a\n2: b", crlf.text);
+
+    // Long line cuts at 500 bytes and 8192 when read alone.
+    const long_line = try repeated(arena, "x", 9000);
+    const long_content = try std.mem.concat(arena, u8, &.{ "short\n", long_line, "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = long_content });
+    const long_path = try std.fs.path.join(arena, &.{ root, "long.txt" });
+    const alone_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":2,\"limit\":1}}", .{long_path});
+    const alone = try reg.execute(arena, io, testCall("read", alone_args));
+    const expected_alone = try std.mem.concat(arena, u8, &.{
+        "2: ",
+        long_line[0..8192],
+        "...\n\nLines cut at 8192 bytes, the `...` at their end is not in the file: 2 (9000 bytes).",
+    });
+    try std.testing.expectEqualStrings(expected_alone, alone.text);
+    const page_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":2}}", .{long_path});
+    const page_out = try reg.execute(arena, io, testCall("read", page_args));
+    try expectContains(page_out.text, "Lines cut at 500 bytes");
+    try expectContains(page_out.text, "Read one alone (limit=1) for up to 8192 bytes of it.");
+
+    // Missing, directory, and invalid UTF-8 errors.
+    const missing_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{try std.fs.path.join(arena, &.{ root, "nope.txt" })});
+    const missing = try reg.execute(arena, io, testCall("read", missing_args));
+    try std.testing.expect(missing.is_error);
+    try expectContains(missing.text, "path not found");
+
+    const dir_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{root});
+    const dir_out = try reg.execute(arena, io, testCall("read", dir_args));
+    try std.testing.expect(dir_out.is_error);
+    try expectContains(dir_out.text, "path is a directory");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.txt", .data = "ok\n\xff\n" });
+    const bad_path = try std.fs.path.join(arena, &.{ root, "bad.txt" });
+    const bad_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{bad_path});
+    const bad = try reg.execute(arena, io, testCall("read", bad_args));
+    try std.testing.expect(bad.is_error);
+    try expectContains(bad.text, "non-utf8 content; use read_bytes");
+}
+
+test "embedded write tool handles files append newline paths and plan guard" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tempAbsPath(arena, &tmp);
+
+    var env_map = try test_support.EnvMap.fromPairs(arena, &[_][2][]const u8{.{ "HOME", root }});
+    var reg = try Registry.init(arena, io, .{
+        .cwd = root,
+        .env = env_map.env(),
+    });
+    defer reg.deinit();
+
+    const nested_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"path\":\"a/b/c/new.txt\",\"content\":\"hello\"}}",
+        .{},
+    );
+    const created = try reg.execute(arena, io, testCall("write", nested_args));
+    try std.testing.expect(!created.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, created.text, "wrote 5 bytes to "));
+    try std.testing.expectEqualStrings("5 bytes", created.annotation);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("hello", try tmp.dir.readFile(io, "a/b/c/new.txt", &buf));
+
+    const overwrite_args = try std.fmt.allocPrint(arena, "{{\"path\":\"a/b/c/new.txt\",\"content\":\"bye\"}}", .{});
+    const overwritten = try reg.execute(arena, io, testCall("write", overwrite_args));
+    try std.testing.expect(!overwritten.is_error);
+    try std.testing.expectEqualStrings("bye", try tmp.dir.readFile(io, "a/b/c/new.txt", &buf));
+
+    const append_args = try std.fmt.allocPrint(arena, "{{\"path\":\"a/b/c/new.txt\",\"content\":\" world\",\"append\":true}}", .{});
+    const appended = try reg.execute(arena, io, testCall("write", append_args));
+    try std.testing.expect(!appended.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, appended.text, "appended 6 bytes to "));
+    try std.testing.expect(std.mem.endsWith(u8, appended.text, "(file now 9 bytes)"));
+    try std.testing.expectEqualStrings("bye world", try tmp.dir.readFile(io, "a/b/c/new.txt", &buf));
+
+    const empty_args = try std.fmt.allocPrint(arena, "{{\"path\":\"empty.txt\",\"content\":\"\"}}", .{});
+    const empty = try reg.execute(arena, io, testCall("write", empty_args));
+    try std.testing.expect(!empty.is_error);
+    try std.testing.expectEqualStrings("0 bytes", empty.annotation);
+    try std.testing.expectEqualStrings("", try tmp.dir.readFile(io, "empty.txt", &buf));
+
+    // Trailing newline preservation on overwrite, but not on append.
+    try tmp.dir.writeFile(io, .{ .sub_path = "nl.txt", .data = "alpha\n" });
+    const nl_args = try std.fmt.allocPrint(arena, "{{\"path\":\"nl.txt\",\"content\":\"beta\"}}", .{});
+    _ = try reg.execute(arena, io, testCall("write", nl_args));
+    try std.testing.expectEqualStrings("beta\n", try tmp.dir.readFile(io, "nl.txt", &buf));
+    const nl_append_args = try std.fmt.allocPrint(arena, "{{\"path\":\"nl.txt\",\"content\":\"gamma\"}}", .{});
+    _ = try reg.execute(arena, io, testCall("write", nl_append_args));
+    try std.testing.expectEqualStrings("gamma\n", try tmp.dir.readFile(io, "nl.txt", &buf));
+    const append_verbatim_args = try std.fmt.allocPrint(arena, "{{\"path\":\"nl.txt\",\"content\":\"delta\",\"append\":true}}", .{});
+    _ = try reg.execute(arena, io, testCall("write", append_verbatim_args));
+    try std.testing.expectEqualStrings("gamma\ndelta", try tmp.dir.readFile(io, "nl.txt", &buf));
+
+    // Tilde path via HOME.
+    const tilde_args = try std.fmt.allocPrint(arena, "{{\"path\":\"~/tilde.txt\",\"content\":\"x\"}}", .{});
+    const tilde = try reg.execute(arena, io, testCall("write", tilde_args));
+    try std.testing.expect(!tilde.is_error);
+    try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, "tilde.txt", &buf));
+
+    // Validation of optional append and required fields, plus aliases/nulls.
+    const bad_append = try reg.execute(arena, io, testCall("write", "{\"path\":\"x\",\"content\":\"y\",\"append\":\"no\"}"));
+    try std.testing.expect(bad_append.is_error);
+    try expectContains(bad_append.text, "invalid parameter 'append'");
+    const missing_content = try reg.execute(arena, io, testCall("write", "{\"path\":\"x\"}"));
+    try std.testing.expect(missing_content.is_error);
+    try expectContains(missing_content.text, "invalid parameter 'content': required");
+    const alias_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"alias.txt\",\"content\":\"ok\"}}", .{});
+    const aliased = try reg.execute(arena, io, testCall("write", alias_args));
+    try std.testing.expect(!aliased.is_error);
+    try std.testing.expectEqualStrings("ok", try tmp.dir.readFile(io, "alias.txt", &buf));
+
+    // Plan guard blocks non-plan writes and does not create parent dirs.
+    try tmp.dir.createDirPath(io, "plans");
+    const plan_path = try std.fs.path.join(arena, &.{ root, "plans", "plan.md" });
+    reg.setPlanPath(plan_path);
+    const blocked_args = try std.fmt.allocPrint(arena, "{{\"path\":\"blocked/deep/file.txt\",\"content\":\"bad\"}}", .{});
+    const blocked = try reg.execute(arena, io, testCall("write", blocked_args));
+    try std.testing.expect(blocked.is_error);
+    try std.testing.expectEqualStrings("write restricted to plan file in plan mode", blocked.text);
+    try std.testing.expect((std.Io.Dir.cwd().statFile(io, try std.fs.path.join(arena, &.{ root, "blocked" }), .{}) catch null) == null);
+
+    const plan_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"content\":\"# Plan\"}}", .{plan_path});
+    const plan_out = try reg.execute(arena, io, testCall("write", plan_args));
+    try std.testing.expect(!plan_out.is_error);
+    try std.testing.expectEqualStrings("# Plan", try tmp.dir.readFile(io, "plans/plan.md", &buf));
+
+    const read_plan_args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":1,\"limit\":0}}", .{plan_path});
+    const read_plan = try reg.execute(arena, io, testCall("read", read_plan_args));
+    try std.testing.expect(!read_plan.is_error);
+    try std.testing.expectEqualStrings("1: # Plan", read_plan.text);
+}
+
+test "embedded edit tool handles fuzzy replace_all errors crlf shift approx and guard" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tempAbsPath(arena, &tmp);
+    var reg = try Registry.init(arena, io, .{ .cwd = root });
+    defer reg.deinit();
+    var buf: [256]u8 = undefined;
+
+    // Exact edit with shift note and diff-stat annotation.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shift.txt", .data = "a\nb\nc\nd\n" });
+    const shift_edit = try reg.execute(arena, io, testCall("edit", "{\"path\":\"shift.txt\",\"old_string\":\"b\",\"new_string\":\"X\\nY\"}"));
+    try std.testing.expect(!shift_edit.is_error);
+    try expectContains(shift_edit.text, "edited ");
+    try expectContains(shift_edit.text, "lines after 2 shifted by +1");
+    try std.testing.expectEqualStrings("+2 -1", shift_edit.annotation);
+    try std.testing.expectEqualStrings("a\nX\nY\nc\nd\n", try tmp.dir.readFile(io, "shift.txt", &buf));
+
+    // Fuzzy indentation edit and replace_all with aliases.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fuzzy.txt", .data = "foo\nfoo\n" });
+    const fuzzy_args =
+        \\{"file_path":"fuzzy.txt","old":"foo","new":"bar"}
+    ;
+    const fuzzy = try reg.execute(arena, io, testCall("edit", fuzzy_args));
+    try std.testing.expect(fuzzy.is_error);
+    try std.testing.expectEqualStrings(fuzzy_replace.MULTIPLE_MATCHES, fuzzy.text);
+
+    const replace_all_args =
+        \\{"file_path":"fuzzy.txt","old":"foo","new":"bar","replace_all":true}
+    ;
+    const replaced = try reg.execute(arena, io, testCall("edit", replace_all_args));
+    try std.testing.expect(!replaced.is_error);
+    try std.testing.expectEqualStrings("+2 -2", replaced.annotation);
+    try std.testing.expectEqualStrings("bar\nbar\n", try tmp.dir.readFile(io, "fuzzy.txt", &buf));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "indent.txt", .data = "class Foo\n  def bar\n    baz(\n      a,\n    )\n  end\nend\n" });
+    const indent_old = "def bar\n  baz(\n    a,\n  )\nend";
+    const indent_new = "def bar\n  baz(\n    a,\n    b,\n  )\nend";
+    const indent_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"path\":\"indent.txt\",\"old_string\":{f},\"new_string\":{f}}}",
+        .{ std.json.fmt(indent_old, .{}), std.json.fmt(indent_new, .{}) },
+    );
+    const indent_edit = try reg.execute(arena, io, testCall("edit", indent_args));
+    try std.testing.expect(!indent_edit.is_error);
+    try std.testing.expectEqualStrings(
+        "class Foo\n  def bar\n    baz(\n      a,\n      b,\n    )\n  end\nend\n",
+        try tmp.dir.readFile(io, "indent.txt", &buf),
+    );
+
+    // CRLF preservation.
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "fn f() {\r\n    a();\r\n}\r\n" });
+    const crlf_edit = try reg.execute(arena, io, testCall("edit", "{\"path\":\"crlf.txt\",\"old_string\":\"    a();\",\"new_string\":\"    b();\\n    c();\"}"));
+    try std.testing.expect(!crlf_edit.is_error);
+    try std.testing.expectEqualStrings("fn f() {\r\n    b();\r\n    c();\r\n}\r\n", try tmp.dir.readFile(io, "crlf.txt", &buf));
+
+    // No match and empty old string errors leave the file untouched.
+    const before_fail = try tmp.dir.readFile(io, "crlf.txt", &buf);
+    const no_match = try reg.execute(arena, io, testCall("edit", "{\"path\":\"crlf.txt\",\"old_string\":\"missing\",\"new_string\":\"x\"}"));
+    try std.testing.expect(no_match.is_error);
+    try std.testing.expectEqualStrings(fuzzy_replace.NO_MATCH, no_match.text);
+    const empty_old = try reg.execute(arena, io, testCall("edit", "{\"path\":\"crlf.txt\",\"old_string\":\"\",\"new_string\":\"x\"}"));
+    try std.testing.expect(empty_old.is_error);
+    try std.testing.expectEqualStrings(fuzzy_replace.EMPTY_OLD_STRING, empty_old.text);
+    try std.testing.expectEqualStrings(before_fail, try tmp.dir.readFile(io, "crlf.txt", &buf));
+
+    // Approximate-match warning and diff stat.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "approx.txt",
+        .data = "fn h() {\n    validate();\n    process();\n    save();\n    log();\n    respond();\n}\n",
+    });
+    const approx_old = "fn h() {\n    validate();\n    WRONG();\n    save();\n    log();\n    respond();\n}";
+    const approx_new = "fn h() {\n    validate();\n    fixed();\n    save();\n    log();\n    respond();\n}";
+    const approx_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"path\":\"approx.txt\",\"old_string\":{f},\"new_string\":{f}}}",
+        .{ std.json.fmt(approx_old, .{}), std.json.fmt(approx_new, .{}) },
+    );
+    const approx = try reg.execute(arena, io, testCall("edit", approx_args));
+    try std.testing.expect(!approx.is_error);
+    try expectContains(approx.text, "old_string matched approximately. Re-read the file before editing it again");
+    try std.testing.expectEqualStrings("+1 -1", approx.annotation);
+
+    // Argument validation for replace_all and required alias handling.
+    const bad_replace_all = try reg.execute(arena, io, testCall("edit", "{\"path\":\"crlf.txt\",\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":\"yes\"}"));
+    try std.testing.expect(bad_replace_all.is_error);
+    try expectContains(bad_replace_all.text, "invalid parameter 'replace_all'");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "nulls.txt", .data = "old text\n" });
+    const null_args = "{\"path\":\"nulls.txt\",\"old_string\":\"old\",\"new_string\":\"new\",\"replace_all\":null}";
+    const null_edit = try reg.execute(arena, io, testCall("edit", null_args));
+    try std.testing.expect(!null_edit.is_error);
+    try std.testing.expectEqualStrings("new text\n", try tmp.dir.readFile(io, "nulls.txt", &buf));
+
+    // Plan guard.
+    try tmp.dir.createDirPath(io, "plans");
+    const plan_path = try std.fs.path.join(arena, &.{ root, "plans", "plan.md" });
+    reg.setPlanPath(plan_path);
+    const blocked = try reg.execute(arena, io, testCall("edit", "{\"path\":\"nulls.txt\",\"old_string\":\"new\",\"new_string\":\"x\"}"));
+    try std.testing.expect(blocked.is_error);
+    try std.testing.expectEqualStrings("write restricted to plan file in plan mode", blocked.text);
+    try std.testing.expectEqualStrings("new text\n", try tmp.dir.readFile(io, "nulls.txt", &buf));
+
+    const plan_write = try reg.execute(arena, io, testCall("write", "{\"path\":\"plans/plan.md\",\"content\":\"old plan\\n\"}"));
+    try std.testing.expect(!plan_write.is_error);
+    const plan_edit = try reg.execute(arena, io, testCall("edit", "{\"path\":\"plans/plan.md\",\"old_string\":\"old plan\",\"new_string\":\"new plan\"}"));
+    try std.testing.expect(!plan_edit.is_error);
+    try std.testing.expectEqualStrings("new plan\n", try tmp.dir.readFile(io, "plans/plan.md", &buf));
 }

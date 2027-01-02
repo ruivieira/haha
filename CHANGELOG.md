@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Embedded `read`, `write`, and `edit` tools backed by `haha/file/read`, `haha/file/write`, and `haha/file/edit` host functions and new Zig modules `src/fuzzy_replace.zig`, `src/edit_helpers.zig`, and `src/file_tools.zig`.
+- `read` tool: required `offset`/`limit` validation with hints, right-aligned 1-indexed line numbers, negative offsets, 2000-line cap, 500-byte line cuts (8192 bytes for `limit=1`), CRLF stripping, truncation and cut notes, and missing/directory/invalid-UTF-8 errors; registers its sections-only prompt hint.
+- `write` tool: required `path`/`content`, optional `append`, parent-directory creation, trailing-newline preservation on overwrite, append with updated file size, byte-count messages, and the active plan-file guard.
+- `edit` tool: full `fuzzy_replace` strategy order (exact, line-trimmed, whitespace-normalized, indentation-flexible, escape-normalized, trimmed-boundary, context-aware), reindent/drift handling, `replace_all`, CRLF/LF preservation, shift notes, approximate-match warning, `+added -removed` diff-stat annotation, and argument aliases (`file_path`, `old`, `new`) with JSON-null handling.
 - Sub-agents via the embedded `task` tool with `description`, `prompt`, `subagent_type` (`research` default / `general`), optional `output_schema`, `background`, `resume`, and option-gated `model_tier`/`model` fields. Supporting embedded tools `task_message` (queued/interrupt steering) and `task_stop` are registered main-only.
 - Tool and prompt-hint audiences (`main`, `research_sub`, `general_sub`, `sub`, `model`, `all`) with filtering of definitions, lookup/execution, and hints; `plan_write` and task tools are main-only, while research/general keep `bash`, `skill`, and `todo_write` (documented research/bash caveat).
 - Parallel per-task Janet runtimes: each registry VM is portable across threads via saved VM snapshots with thread-local execution, targeted per-VM interrupts, and cooperative cancellation including cancellable child-process polling in `haha/run`.
@@ -24,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Embedded tool load order is now `bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, `task_stop`; embedded tool count/order tests were updated.
+- Embedded tool load order is now `bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, `task_stop`, `read`, `write`, `edit`; embedded tool count/order and prompt hint tests were updated.
+- `read`, `write`, and `edit` prompt by default with their target path as a permission scope (not built-in allows; deny rules still win), and plan-mode auto-allow applies only when the path matches the active plan file. `write`/`edit` are available to `main`/`general_sub` while `read` is available to all model audiences (including research sub-agents).
+- `BASE_SYSTEM_PROMPT` now mentions the `read`, `write`, `edit`, and `bash` tools, and `RESEARCH_SUBAGENT_PROMPT` mentions the `read` tool while keeping its no-modification instruction.
 - `Registry` now shares a parent permission manager pointer instead of always initializing its own, with mutex-protected `allowAlways` and `describe` snapshots.
 - TUI quit (Esc/Ctrl+C) asks for a second press while sub-agent tasks are running, then stops them.
 - Sub-agent checkpoints are scoped to a persistent per-workspace chat id derived from the working directory instead of `default`, so restarts keep listing and resuming that workspace's checkpoints; concurrent chats in the same workspace share checkpoint files, but each chat has its own task manager so live task state and controls are not shared, while abandoned workspaces' checkpoints still expire via `keep_days`.

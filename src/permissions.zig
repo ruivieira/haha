@@ -1338,3 +1338,43 @@ test "plan mode keeps builtin flow and auto allows plan file writes" {
     try std.testing.expect(denied.checkWithPlan("plan_write", .{}, plan_file, true) == .denied);
     try std.testing.expect(denied.checkWithPlan("write", .{ .scopes = &.{plan_file} }, plan_file, true) == .denied);
 }
+
+test "file tools prompt by default with path scopes and plan mode auto allows only the plan path" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan_file = "/state/plans/test.md";
+
+    var manager = try Manager.init(a, std.testing.io, .{}, "/tmp", null, false);
+    defer manager.deinit();
+
+    inline for (.{ "read", "write", "edit" }) |tool_name| {
+        switch (manager.check(tool_name, .{ .scopes = &.{"/tmp/a.txt"} })) {
+            .needs_prompt => |prompt| {
+                try std.testing.expectEqualStrings(tool_name, prompt.tool);
+                try std.testing.expectEqual(@as(usize, 1), prompt.scopes.len);
+                try std.testing.expectEqualStrings("/tmp/a.txt", prompt.scopes[0]);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(
+            manager.checkWithPlan(tool_name, .{ .scopes = &.{plan_file} }, plan_file, true) == .allowed,
+        );
+        try std.testing.expect(
+            manager.checkWithPlan(tool_name, .{ .scopes = &.{"/tmp/other.txt"} }, plan_file, true) == .needs_prompt,
+        );
+    }
+
+    const deny_rules = [_]Rule{
+        .{ .tool = "read", .scope = "/secret/**", .effect = .deny },
+        .{ .tool = "edit", .scope = "*", .effect = .deny },
+    };
+    var denied = try Manager.init(a, std.testing.io, .{ .rules = &deny_rules }, "/tmp", null, false);
+    defer denied.deinit();
+    switch (denied.check("read", .{ .scopes = &.{"/secret/file.txt"} })) {
+        .denied => |reason| try std.testing.expect(std.mem.indexOf(u8, reason, "deny rule") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(denied.check("edit", .{ .scopes = &.{plan_file} }) == .denied);
+}

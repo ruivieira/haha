@@ -2,9 +2,9 @@ const std = @import("std");
 const template = @import("template.zig");
 const test_support = @import("test_support.zig");
 
-pub const BASE_SYSTEM_PROMPT: []const u8 = "You are a coding assistant running in a terminal. You may use the bash tool to run shell commands when you need to inspect or change the workspace. After any tool results, continue until you can answer the user normally without calling tools.";
+pub const BASE_SYSTEM_PROMPT: []const u8 = "You are a coding assistant running in a terminal. You may use the read, write, and edit tools to inspect or change files, and the bash tool to run shell commands when you need to inspect or change the workspace. After any tool results, continue until you can answer the user normally without calling tools.";
 
-pub const RESEARCH_SUBAGENT_PROMPT: []const u8 = "You are a research sub-agent running in a terminal. Inspect the workspace and gather the facts needed for the task handed to you. Use the available tools to read files and run read-only shell commands, then report a concise, concrete answer for the parent agent. Do not modify files or start other sub-agents.";
+pub const RESEARCH_SUBAGENT_PROMPT: []const u8 = "You are a research sub-agent running in a terminal. Inspect the workspace and gather the facts needed for the task handed to you. Use the read tool to inspect files and bash to run read-only shell commands, then report a concise, concrete answer for the parent agent. Do not modify files or start other sub-agents.";
 pub const GENERAL_SUBAGENT_PROMPT: []const u8 = "You are a general-purpose sub-agent running in a terminal. Complete the task handed to you using the available tools, stay focused on the goal, and report a concise, concrete result for the parent agent. Do not start other sub-agents.";
 
 pub const INSTRUCTION_FILES: [10][]const u8 = .{
@@ -301,9 +301,15 @@ test "instructions base prompt renders environment and model without instruction
     var fake = test_support.FakeClock.init(0);
 
     try std.testing.expectEqualStrings(
-        "You are a coding assistant running in a terminal. You may use the bash tool to run shell commands when you need to inspect or change the workspace. After any tool results, continue until you can answer the user normally without calling tools.",
+        "You are a coding assistant running in a terminal. You may use the read, write, and edit tools to inspect or change files, and the bash tool to run shell commands when you need to inspect or change the workspace. After any tool results, continue until you can answer the user normally without calling tools.",
         BASE_SYSTEM_PROMPT,
     );
+    try std.testing.expect(std.mem.indexOf(u8, BASE_SYSTEM_PROMPT, "read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, BASE_SYSTEM_PROMPT, "write") != null);
+    try std.testing.expect(std.mem.indexOf(u8, BASE_SYSTEM_PROMPT, "edit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, BASE_SYSTEM_PROMPT, "bash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RESEARCH_SUBAGENT_PROMPT, "read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, RESEARCH_SUBAGENT_PROMPT, "Do not modify files") != null);
     const prompt = try systemPromptFor(arena, memfs.fs(), fake.clock(), "/empty/project", null, "provider/model-a");
     const env = try std.fmt.allocPrint(
         arena,
