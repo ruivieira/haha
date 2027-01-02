@@ -36,6 +36,8 @@ const View = struct {
     finished_at: ?i64 = null,
     duration_ns: u64 = 0,
     is_error: bool = false,
+    scroll_back: usize = 0,
+    max_scroll: usize = 0,
     entries: std.ArrayList(Entry) = .empty,
     active_text: ?usize = null,
     active_thinking: ?usize = null,
@@ -213,6 +215,7 @@ pub const State = struct {
                 break;
             }
         }
+        if (self.findView(id)) |existing| existing.scroll_back = 0;
         if (self.findView(id) == null) {
             const view = self.allocator.create(View) catch return;
             view.* = .{
@@ -331,6 +334,7 @@ pub const State = struct {
         is_error: bool,
     ) void {
         const view = self.ensureView(task_id, description, "", "") orelse return;
+        view.scroll_back = 0;
         switch (kind) {
             .assistant_start => {
                 view.active_text = null;
@@ -459,6 +463,17 @@ pub const State = struct {
             .notice => {
                 _ = self.appendEntry(view, .{ .kind = .notice, .text = text });
             },
+        }
+    }
+
+    pub fn scrollTab(self: *State, id: []const u8, delta: i64) void {
+        const view = self.findView(id) orelse return;
+        if (delta > 0) {
+            const step: usize = @intCast(delta);
+            view.scroll_back +|= step;
+        } else if (delta < 0) {
+            const step: usize = @intCast(-delta);
+            view.scroll_back -|= step;
         }
     }
 
@@ -600,8 +615,10 @@ pub fn drawTaskTab(state: *State, win: vaxis.Window, th: tui.Theme, task_id: []c
                 lines.append(a, .{ .prefix = "  ", .text = a.dupe(u8, e.annotation) catch "", .style = th.faint }) catch {};
             }
         }
-        const avail = if (win.height > 2) win.height - 2 else 0;
-        const start: usize = if (lines.items.len > avail) lines.items.len - avail else 0;
+        const avail: usize = if (win.height > 2) win.height - 2 else 0;
+        v.max_scroll = lines.items.len -| avail;
+        if (v.scroll_back > v.max_scroll) v.scroll_back = v.max_scroll;
+        const start: usize = (lines.items.len -| avail) -| v.scroll_back;
         var i = start;
         while (i < lines.items.len and row + 1 < win.height) : (i += 1) {
             const ln = lines.items[i];
@@ -846,4 +863,37 @@ test "task ui picker scrolls to keep the selected row visible" {
     try std.testing.expectEqual(@as(usize, 6), state.selected);
     try std.testing.expect(app.contains("id-6"));
     try std.testing.expect(!app.contains("id-0"));
+}
+
+test "task ui task tab scrolls back through earlier rows" {
+    const a = std.testing.allocator;
+    var state = State.init(a);
+    defer state.deinit();
+    for (0..12) |i| {
+        const text = try std.fmt.allocPrint(a, "notice-{d}", .{i});
+        defer a.free(text);
+        state.onAgentEvent("t-scroll", "d", .notice, "", "", text, "", "", false);
+    }
+    state.openTask("t-scroll");
+    const DrawCtx = struct {
+        state: *State,
+        task_id: []const u8,
+        fn draw(self: *@This(), win: vaxis.Window, th: tui.Theme, now: u64) void {
+            _ = now;
+            drawTaskTab(self.state, win, th, self.task_id);
+        }
+    };
+    var ctx = DrawCtx{ .state = &state, .task_id = "t-scroll" };
+    var app = tui.TestApp(u32).new(a, 40, 8);
+    defer app.deinit();
+    try app.drawWith(&ctx, DrawCtx.draw);
+    try std.testing.expect(app.contains("notice-11"));
+    try std.testing.expect(!app.contains("notice-0"));
+    state.scrollTab("t-scroll", 100);
+    try std.testing.expect(state.viewFor("t-scroll").?.scroll_back > 0);
+    try app.drawWith(&ctx, DrawCtx.draw);
+    try std.testing.expect(app.contains("notice-0"));
+    try std.testing.expect(!app.contains("notice-11"));
+    state.scrollTab("t-scroll", -1000);
+    try std.testing.expectEqual(@as(usize, 0), state.viewFor("t-scroll").?.scroll_back);
 }

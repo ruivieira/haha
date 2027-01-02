@@ -685,9 +685,27 @@ pub fn handleEventWithPermission(
                     }
                     return .Redraw;
                 }
+                if (key.matches(vaxis.Key.page_up, .{})) {
+                    s.task_ui.scrollTab(tab_id, 10);
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.page_down, .{})) {
+                    s.task_ui.scrollTab(tab_id, -10);
+                    return .Redraw;
+                }
                 if (key.matches('x', .{ .ctrl = true })) {
                     s.task_ui.closeTab();
                     s.task_ui.openPicker();
+                    return .Redraw;
+                }
+            },
+            .mouse => |m| {
+                if (m.button == .wheel_up) {
+                    s.task_ui.scrollTab(tab_id, 3);
+                    return .Redraw;
+                }
+                if (m.button == .wheel_down) {
+                    s.task_ui.scrollTab(tab_id, -3);
                     return .Redraw;
                 }
             },
@@ -3095,4 +3113,28 @@ test "quit gate asks twice while tasks are running" {
     s.quit_armed = false;
     // Without a manager there are no running tasks.
     try std.testing.expectEqual(tui.Action.Quit, gateQuit(&s, .Quit));
+}
+
+test "chat ui PageUp scrolls the active task tab without moving the transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    for (0..12) |i| {
+        const text = try std.fmt.allocPrint(a, "row-{d}", .{i});
+        s.task_ui.onAgentEvent("t-tab", "d", .notice, "", "", text, "", "", false);
+    }
+    s.task_ui.openTask("t-tab");
+    s.scroll = 5;
+    s.follow_tail = false;
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_up, .{}), &ch));
+    try std.testing.expect(s.task_ui.viewFor("t-tab").?.scroll_back > 0);
+    try std.testing.expectEqual(@as(u64, 5), s.scroll);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_down, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 0), s.task_ui.viewFor("t-tab").?.scroll_back);
+    try std.testing.expectEqual(@as(u64, 5), s.scroll);
+    try std.testing.expect(!s.follow_tail);
 }
