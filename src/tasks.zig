@@ -794,6 +794,9 @@ pub const TaskManager = struct {
         task.result_text = self.allocator.dupe(u8, "subagent cancelled before start") catch null;
         task.result_output = if (task.result_text) |t| self.allocator.dupe(u8, t) catch null else null;
         task.annotation = self.allocator.dupe(u8, "0 turns · 0 tool calls") catch null;
+        if (task.stop_requested) {
+            if (task.checkpoint_path) |path| checkpoint.delete(self.io, path);
+        }
         if (resuming) self.releaseClaimLocked(task.id);
         self.cond.broadcast(self.io);
         const snap = self.snapshotStatusLocked(task) catch null;
@@ -1726,6 +1729,18 @@ fn errReplyText(a: std.mem.Allocator, reply: tool.SubagentReply) ![]const u8 {
     };
 }
 
+fn waitForResumeClaim(manager: *TaskManager, id: []const u8, timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (waited < timeout_ms) : (waited += 5) {
+        manager.mutex.lockUncancelable(manager.io);
+        const pending = manager.resume_claims.contains(id);
+        manager.mutex.unlock(manager.io);
+        if (pending) return true;
+        std.Io.sleep(manager.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
+}
+
 fn waitForTaskStatus(manager: *TaskManager, id: []const u8, want: TaskStatus, timeout_ms: u64) bool {
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 5) {
@@ -2375,6 +2390,124 @@ test "task manager explicit stop deletes the checkpoint and marks user stop" {
     try std.testing.expect(comp.user_stopped);
     try std.testing.expectEqual(TaskStatus.cancelled, comp.status);
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+}
+
+test "task manager stop before start deletes a resumed checkpoint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .max_concurrent = 1 });
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-before-stop", sink_state.sink());
+    defer manager.deinit();
+    const saved_id = "t-before-stop";
+    const ckpt = try checkpoint.recordPath(a, base, "chat-before-stop", saved_id);
+    const record = checkpoint.Record{
+        .task_id = saved_id,
+        .owner = OWNER,
+        .description = "saved",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, ckpt, record);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        manager.running_count = manager.rt.subagents.max_concurrent;
+        manager.mutex.unlock(manager.io);
+    }
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        reply: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.reply = self.manager.handleRun(self.allocator, "{\"resume\":\"t-before-stop\",\"prompt\":\"continue\"}");
+        }
+    };
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+    try std.testing.expect(waitForResumeClaim(manager, saved_id, 2000));
+    var stop_reply = try okReplyJson(a, manager.handleStop(a, saved_id));
+    defer stop_reply.deinit();
+    try expectContains(stop_reply.value.object.get("text").?.string, "Stop requested for");
+    thread.join();
+    const err_text = try errReplyText(run_arena_state.allocator(), run_ctx.reply.?);
+    try expectContains(err_text, "cancelled before start");
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        manager.running_count = 0;
+        manager.mutex.unlock(manager.io);
+    }
+}
+
+test "task manager shutdown before start preserves a resumed checkpoint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{ .max_concurrent = 1 });
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-before-shutdown", sink_state.sink());
+    defer manager.deinit();
+    const saved_id = "t-before-shutdown";
+    const ckpt = try checkpoint.recordPath(a, base, "chat-before-shutdown", saved_id);
+    const record = checkpoint.Record{
+        .task_id = saved_id,
+        .owner = OWNER,
+        .description = "saved",
+        .prompt = "p",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .created_at = 100,
+        .updated_at = 200,
+        .history = &.{},
+    };
+    try checkpoint.saveAtomic(a, std.testing.io, ckpt, record);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        manager.running_count = manager.rt.subagents.max_concurrent;
+        manager.mutex.unlock(manager.io);
+    }
+    const RunCtx = struct {
+        manager: *TaskManager,
+        allocator: std.mem.Allocator,
+        reply: ?tool.SubagentReply = null,
+        fn run(self: *@This()) void {
+            self.reply = self.manager.handleRun(self.allocator, "{\"resume\":\"t-before-shutdown\",\"prompt\":\"continue\"}");
+        }
+    };
+    var run_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer run_arena_state.deinit();
+    var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
+    const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
+    try std.testing.expect(waitForResumeClaim(manager, saved_id, 2000));
+    manager.shutdown();
+    thread.join();
+    const err_text = try errReplyText(run_arena_state.allocator(), run_ctx.reply.?);
+    try expectContains(err_text, "cancelled before start");
+    try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) != null);
+    {
+        manager.mutex.lockUncancelable(manager.io);
+        manager.running_count = 0;
+        manager.mutex.unlock(manager.io);
+    }
 }
 
 test "task manager keeps completed tasks alive for foreground waiters" {
