@@ -1014,6 +1014,10 @@ fn quitNeedsConfirm(s: *ui.UiState) bool {
     return s.hasRunningTasks() and !s.quit_armed;
 }
 
+fn applySubagentLive(state: *ui.UiState, subagents: config.SubagentConfig) void {
+    state.configureLive(subagents.live, subagents.live_lines);
+}
+
 pub fn gateQuit(s: *ui.UiState, act: tui.Action) tui.Action {
     if (act != .Quit) {
         s.quit_armed = false;
@@ -1319,6 +1323,7 @@ pub fn run(
     }
     registry.setSubagentBridge(task_manager.bridge());
     registry.setSubagentOptions(cfg.subagents);
+    applySubagentLive(&state, cfg.subagents);
     state.setTaskManager(task_manager);
     state.refreshHint();
     state.background_inject_ctx = @ptrCast(&turn_slot);
@@ -3213,4 +3218,19 @@ test "chat ui task picker elapsed time uses the task manager wall clock" {
     defer app.deinit();
     try app.drawWith(&s, ui.draw);
     try std.testing.expect(app.contains("5.0s"));
+}
+
+test "chat ui applies [subagents] live options to the UI state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const parsed = switch (config.parse_subagents(a, "[subagents]\nlive = false\nlive_lines = 5\n")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    applySubagentLive(&s, parsed);
+    try std.testing.expect(!s.live_tasks);
+    try std.testing.expectEqual(@as(u32, 5), s.live_lines);
 }

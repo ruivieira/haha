@@ -23,7 +23,7 @@ pub const Entry = struct {
     pending: bool = false,
 };
 
-const View = struct {
+pub const View = struct {
     id: []const u8,
     description: []const u8,
     subagent_type: []const u8,
@@ -317,7 +317,7 @@ pub const State = struct {
         view.finished_at = info.finished_at;
         view.duration_ns = info.duration_ns;
         view.is_error = info.is_error;
-        if (self.picker_open) self.refresh();
+        if (self.manager != null) self.refresh();
         self.clampSelection();
     }
 
