@@ -5,6 +5,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const agent = @import("agent.zig");
+const checkpoint = @import("checkpoint.zig");
 const config = @import("config.zig");
 const context = @import("context.zig");
 const http_client = @import("http_client.zig");
@@ -16,6 +17,8 @@ const permissions = @import("permissions.zig");
 const prompt = @import("prompt.zig");
 const provider = @import("provider.zig");
 const session = @import("session.zig");
+const tasks = @import("tasks.zig");
+const test_support = @import("test_support.zig");
 const tool = @import("tool.zig");
 const todo = @import("todo.zig");
 const tui = @import("tui.zig");
@@ -115,21 +118,38 @@ pub const UiQueue = struct {
     }
 };
 
-/// Single-slot answer channel between the worker's permission ask and the UI.
+/// Multi-request answer broker between worker/task permission asks and the UI.
+/// The legacy arm/answer/wait methods remain a single-slot view used by the
+/// foreground chat worker; task asks register their own request ids.
 pub const PermissionChannel = struct {
+    allocator: std.mem.Allocator = std.heap.page_allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     answer_slot: ?permissions.Answer = null,
     closed: bool = false,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_id: u64 = 1,
+    pending: std.ArrayList(PendingRequest) = .empty,
+
+    pub const PendingRequest = struct {
+        id: u64,
+        task_id: []u8,
+        label: []u8,
+        answer: ?permissions.Answer = null,
+    };
 
     pub fn init(io: std.Io) PermissionChannel {
         return .{ .io = io };
     }
 
     pub fn deinit(self: *PermissionChannel) void {
-        _ = self;
+        for (self.pending.items) |req| {
+            self.allocator.free(req.task_id);
+            self.allocator.free(req.label);
+        }
+        self.pending.deinit(self.allocator);
+        self.pending = .empty;
     }
 
     pub fn arm(self: *PermissionChannel) void {
@@ -143,7 +163,7 @@ pub const PermissionChannel = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         self.answer_slot = value;
-        self.cond.signal(self.io);
+        self.cond.broadcast(self.io);
     }
 
     pub fn wait(self: *PermissionChannel) ?permissions.Answer {
@@ -159,24 +179,368 @@ pub const PermissionChannel = struct {
         return null;
     }
 
+    pub fn register(self: *PermissionChannel, task_id: []const u8, label: []const u8) !u64 {
+        return self.registerInternal(task_id, label, null);
+    }
+
+    /// Register a task permission request, rejecting already-cancelled tasks
+    /// while holding the same mutex that cancelTask takes.
+    pub fn registerChecked(
+        self: *PermissionChannel,
+        task_id: []const u8,
+        label: []const u8,
+        control: *const agent.TurnControl,
+    ) !u64 {
+        return self.registerInternal(task_id, label, control);
+    }
+
+    fn registerInternal(
+        self: *PermissionChannel,
+        task_id: []const u8,
+        label: []const u8,
+        control: ?*const agent.TurnControl,
+    ) !u64 {
+        const id_copy = try self.allocator.dupe(u8, task_id);
+        errdefer self.allocator.free(id_copy);
+        const label_copy = try self.allocator.dupe(u8, label);
+        errdefer self.allocator.free(label_copy);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return error.ChannelClosed;
+        if (control) |ctl| {
+            if (ctl.isCancelled()) return error.TaskCancelled;
+        }
+        const id = self.next_id;
+        self.next_id += 1;
+        try self.pending.append(self.allocator, .{
+            .id = id,
+            .task_id = id_copy,
+            .label = label_copy,
+        });
+        return id;
+    }
+
+    pub fn waitId(self: *PermissionChannel, id: u64) ?permissions.Answer {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (true) {
+            for (self.pending.items, 0..) |req, idx| {
+                if (req.id != id) continue;
+                if (req.answer) |value| {
+                    const removed = self.pending.orderedRemove(idx);
+                    self.allocator.free(removed.task_id);
+                    self.allocator.free(removed.label);
+                    return value;
+                }
+                if (self.closed) return null;
+                self.cond.waitUncancelable(self.io, &self.mutex);
+                break;
+            } else {
+                return null;
+            }
+        }
+    }
+
+    pub fn answerId(self: *PermissionChannel, id: u64, value: permissions.Answer) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        for (self.pending.items) |*req| {
+            if (req.id == id and req.answer == null) {
+                req.answer = value;
+                self.cond.broadcast(self.io);
+                return;
+            }
+        }
+    }
+
+    pub fn cancelTask(self: *PermissionChannel, task_id: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items) |*req| {
+            if (std.mem.eql(u8, req.task_id, task_id) and req.answer == null) req.answer = .deny;
+        }
+        self.cond.broadcast(self.io);
+    }
+
     /// Marks the run as cancelled before releasing a waiting worker, so the
     /// worker cannot continue the turn after Ctrl+C.
     pub fn cancel(self: *PermissionChannel) void {
         self.cancelled.store(true, .release);
-        self.answer(.deny);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.closed) self.answer_slot = .deny;
+        for (self.pending.items) |*req| {
+            if (req.answer == null) req.answer = .deny;
+        }
+        self.cond.broadcast(self.io);
     }
 
     pub fn isCancelled(self: *const PermissionChannel) bool {
         return self.cancelled.load(.acquire);
     }
 
+    pub fn hasPending(self: *PermissionChannel) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.pending.items.len > 0;
+    }
+
     pub fn close(self: *PermissionChannel) void {
         self.mutex.lockUncancelable(self.io);
         self.closed = true;
+        for (self.pending.items) |*req| {
+            if (req.answer == null) req.answer = .deny;
+        }
         self.cond.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
 };
+
+/// Shared slot exposing the worker's active turn control so UI/task threads
+/// can inject background results into a running turn.
+pub const ActiveTurnSlot = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    control: ?*agent.TurnControl = null,
+
+    pub fn init(io: std.Io) ActiveTurnSlot {
+        return .{ .io = io };
+    }
+
+    pub fn set(self: *ActiveTurnSlot, control: ?*agent.TurnControl) void {
+        self.mutex.lockUncancelable(self.io);
+        self.control = control;
+        self.mutex.unlock(self.io);
+    }
+
+    pub fn inject(self: *ActiveTurnSlot, text: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const control = self.control orelse return false;
+        control.pushCompletion(text) catch return false;
+        return true;
+    }
+
+    pub fn cancel(self: *ActiveTurnSlot) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.control) |control| control.cancel();
+    }
+
+    fn injectCb(ctx: ?*anyopaque, text: []const u8) bool {
+        const self: *ActiveTurnSlot = @ptrCast(@alignCast(ctx.?));
+        return self.inject(text);
+    }
+};
+
+/// Bridge from the TaskManager callbacks to the TUI UI queue and permission
+/// broker. Methods run on task threads.
+pub const TuiSink = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    queue: *UiQueue,
+    permission_channel: *PermissionChannel,
+    wake: tui.Waker,
+
+    fn push(self: *TuiSink, msg: ui.UiMsg) void {
+        self.queue.send(msg) catch {
+            var owned = msg;
+            owned.deinit(self.allocator);
+            return;
+        };
+        self.wake.wake();
+    }
+
+    fn dup(self: *TuiSink, s: []const u8) []const u8 {
+        return self.allocator.dupe(u8, s) catch "";
+    }
+
+    fn sink(self: *TuiSink) tasks.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .on_event = onEvent,
+            .on_status = onStatus,
+            .on_result = onResult,
+            .ask = ask,
+            .cancel_ask = cancelAsk,
+        };
+    }
+
+    fn onEvent(ctx: ?*anyopaque, id: []const u8, ev: agent.Event) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        switch (ev) {
+            .TodoList => return,
+            .ThinkingDelta => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .thinking,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .Delta => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .delta,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolPending => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_pending,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = "",
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolCall => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_call,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = self.dup(e.summary),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .ToolResult => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_result,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = self.dup(e.text),
+                .output = self.dup(e.output),
+                .annotation = self.dup(e.annotation),
+                .is_error = e.is_error,
+            } }),
+            .ToolSkipped => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .tool_skipped,
+                .id = self.dup(e.id),
+                .name = self.dup(e.name),
+                .text = self.dup(e.reason),
+                .output = "",
+                .annotation = self.dup(e.reason),
+                .is_error = true,
+            } }),
+            .Notice => |e| self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .notice,
+                .id = "",
+                .name = "",
+                .text = self.dup(e.text),
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            .AssistantStart => self.push(.{ .TaskAgentEvent = .{
+                .task_id = self.dup(id),
+                .description = "",
+                .kind = .assistant_start,
+                .id = "",
+                .name = "",
+                .text = "",
+                .output = "",
+                .annotation = "",
+                .is_error = false,
+            } }),
+            else => {},
+        }
+    }
+
+    fn onStatus(ctx: ?*anyopaque, update: tasks.StatusUpdate) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        self.push(.{ .TaskStatus = .{
+            .id = self.dup(update.id),
+            .description = self.dup(update.description),
+            .subagent_type = self.dup(update.subagent_type),
+            .model_spec = self.dup(update.model_spec),
+            .status = update.status,
+            .background = update.background,
+            .movable = false,
+            .started_at = update.started_at,
+            .finished_at = update.finished_at,
+            .duration_ns = update.duration_ns,
+            .stats = update.stats,
+            .is_error = update.is_error,
+        } });
+    }
+
+    fn onResult(ctx: ?*anyopaque, completion: tasks.Completion) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        const message = tasks.formatCompletionMessage(self.allocator, completion) catch return;
+        self.push(.{ .BackgroundTaskResult = .{
+            .id = self.dup(completion.id),
+            .description = self.dup(completion.description),
+            .message = message,
+            .is_error = completion.is_error,
+            .cancelled = completion.status == .cancelled,
+            .user_stopped = completion.user_stopped,
+            .deliver = !completion.user_stopped,
+        } });
+    }
+
+    fn ask(
+        ctx: ?*anyopaque,
+        id: []const u8,
+        description: []const u8,
+        req: permissions.Prompt,
+        control: *agent.TurnControl,
+    ) permissions.Answer {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        const label = std.fmt.allocPrint(self.allocator, "task {s}: {s}", .{ id, description }) catch "task";
+        defer self.allocator.free(label);
+        const tool_copy = self.dup(req.tool);
+        const scopes_copy = cloneScopesForSink(self.allocator, req.scopes) catch {
+            self.allocator.free(tool_copy);
+            return .deny;
+        };
+        const req_id = self.permission_channel.registerChecked(id, label, control) catch {
+            self.allocator.free(tool_copy);
+            permission_ui.freeScopes(self.allocator, scopes_copy);
+            return .deny;
+        };
+        if (control.isCancelled()) {
+            self.permission_channel.cancelTask(id);
+            _ = self.permission_channel.waitId(req_id);
+            self.allocator.free(tool_copy);
+            permission_ui.freeScopes(self.allocator, scopes_copy);
+            return .deny;
+        }
+        self.push(.{ .PermissionRequest = .{
+            .tool = tool_copy,
+            .scopes = scopes_copy,
+            .id = req_id,
+            .label = self.dup(label),
+            .task_id = self.dup(id),
+        } });
+        return self.permission_channel.waitId(req_id) orelse .deny;
+    }
+
+    fn cancelAsk(ctx: ?*anyopaque, id: []const u8) void {
+        const self: *TuiSink = @ptrCast(@alignCast(ctx.?));
+        self.permission_channel.cancelTask(id);
+    }
+};
+
+fn cloneScopesForSink(allocator: std.mem.Allocator, scopes: []const []const u8) ![]const []const u8 {
+    return permission_ui.cloneScopes(allocator, scopes);
+}
 
 // ============================================================================
 // Event mapping
@@ -202,6 +566,11 @@ pub fn eventMsg(ev: agent.Event) ui.UiMsg {
             .output = e.output,
             .annotation = e.annotation,
             .is_error = e.is_error,
+        } },
+        .ToolSkipped => |e| .{ .ToolSkipped = .{
+            .id = e.id,
+            .name = e.name,
+            .reason = e.reason,
         } },
         .TodoList => |e| .{ .TodoList = .{ .items = e.items } },
         .Notice => |e| .{ .Notice = .{ .text = e.text } },
@@ -237,9 +606,13 @@ pub fn handleEventWithPermission(
         switch (ev) {
             .key_press => |key| {
                 if (key.matches('c', .{ .ctrl = true })) {
-                    if (perm) |p| p.cancel();
-                    s.clearPermission();
-                    s.quit = true;
+                    // Let gateQuit own the confirmation decision; only tear down
+                    // the prompt if this press is actually going to quit.
+                    if (!quitNeedsConfirm(s)) {
+                        if (perm) |p| p.cancel();
+                        s.clearPermission();
+                        s.quit = true;
+                    }
                     return .Quit;
                 }
                 const scroll_delta: i32 = if (key.matches(vaxis.Key.up, .{}))
@@ -257,13 +630,138 @@ pub fn handleEventWithPermission(
                     return .Redraw;
                 }
                 if (permission_ui.answerForKey(key)) |answer| {
+                    const req_id = s.permission_id;
                     s.clearPermission();
-                    if (perm) |p| p.answer(answer);
+                    if (perm) |p| {
+                        if (req_id != 0) {
+                            p.answerId(req_id, answer);
+                        } else {
+                            p.answer(answer);
+                        }
+                    }
                     return .Redraw;
                 }
                 return .None;
             },
             else => return .None,
+        }
+    }
+    if (s.task_ui.picker_open) {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches(vaxis.Key.escape, .{}) or key.matches('x', .{ .ctrl = true })) {
+                    s.task_ui.closePicker();
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.up, .{})) {
+                    s.task_ui.pickerMove(-1);
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.down, .{})) {
+                    s.task_ui.pickerMove(1);
+                    return .Redraw;
+                }
+                if (key.matches('r', .{ .ctrl = true })) {
+                    s.task_ui.running_only = !s.task_ui.running_only;
+                    s.task_ui.clampSelection();
+                    return .Redraw;
+                }
+                if (key.matches('s', .{ .ctrl = true })) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        if (s.task_manager) |manager| {
+                            if (manager.cancelTask(info.id)) {
+                                s.onNotice("Stop requested for task.");
+                            } else {
+                                s.onNotice("task is not running");
+                            }
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches('d', .{ .ctrl = true })) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        if (info.status == .running or info.status == .queued) {
+                            s.onNotice("stop the task before deleting it");
+                        } else if (s.task_manager) |manager| {
+                            _ = manager.deleteTask(info.id);
+                            s.task_ui.refresh();
+                            if (s.task_ui.snapshot.len == 0) s.task_ui.closePicker();
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.enter, .{})) {
+                    if (s.task_ui.selectedInfo()) |info| {
+                        s.task_ui.openTask(info.id);
+                    }
+                    return .Redraw;
+                }
+                return .None;
+            },
+            else => return .None,
+        }
+    }
+    if (s.task_ui.tab_id) |tab_id| {
+        switch (ev) {
+            .key_press => |key| {
+                if (key.matches(vaxis.Key.enter, .{})) {
+                    _ = prompt.submitUnlocked(&s.prompt);
+                    if (s.prompt.takeSubmission()) |text| {
+                        defer s.allocator.free(text);
+                        return submitPrompt(s, text, ch);
+                    }
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.escape, .{})) {
+                    s.task_ui.closeTab();
+                    return .Redraw;
+                }
+                if (key.matches('s', .{ .ctrl = true })) {
+                    if (s.task_manager) |manager| {
+                        if (manager.cancelTask(tab_id)) {
+                            s.onNotice("Stop requested for task.");
+                        } else {
+                            s.onNotice("task is not running");
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches('d', .{ .ctrl = true })) {
+                    if (s.task_manager) |manager| {
+                        if (manager.deleteTask(tab_id)) {
+                            s.task_ui.closeTab();
+                            s.task_ui.refresh();
+                        } else {
+                            s.onNotice("stop the task before deleting it");
+                        }
+                    }
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.page_up, .{})) {
+                    s.task_ui.scrollTab(tab_id, 10);
+                    return .Redraw;
+                }
+                if (key.matches(vaxis.Key.page_down, .{})) {
+                    s.task_ui.scrollTab(tab_id, -10);
+                    return .Redraw;
+                }
+                if (key.matches('x', .{ .ctrl = true })) {
+                    s.task_ui.closeTab();
+                    s.task_ui.openPicker();
+                    return .Redraw;
+                }
+            },
+            .mouse => |m| {
+                if (m.button == .wheel_up) {
+                    s.task_ui.scrollTab(tab_id, 3);
+                    return .Redraw;
+                }
+                if (m.button == .wheel_down) {
+                    s.task_ui.scrollTab(tab_id, -3);
+                    return .Redraw;
+                }
+            },
+            else => {},
         }
     }
     if (s.plan_form.isVisible()) {
@@ -319,6 +817,28 @@ pub fn handleEventWithPermission(
             if (key.matches('t', .{ .ctrl = true })) {
                 if (s.toggleTodos()) return .Redraw;
             }
+            if (key.matches('x', .{ .ctrl = true })) {
+                if (s.task_manager == null) {
+                    s.onNotice("tasks are not available");
+                } else {
+                    s.task_ui.togglePicker();
+                    if (s.task_ui.picker_open and s.task_ui.snapshot.len == 0) {
+                        s.task_ui.closePicker();
+                        s.onNotice("No tasks.");
+                    }
+                }
+                return .Redraw;
+            }
+            if (key.matches('b', .{ .ctrl = true })) {
+                if (s.task_manager) |manager| {
+                    if (manager.detachLastMovable() != null) {
+                        s.onNotice("Moved the running task to the background.");
+                    } else {
+                        s.onNotice("no running sub-agent to move to the background");
+                    }
+                }
+                return .Redraw;
+            }
         },
         .mouse => |m| {
             if (m.type == .press and m.button == .left) {
@@ -355,17 +875,55 @@ pub fn handleEventWithPermission(
 }
 
 pub fn submitPrompt(s: *ui.UiState, text: []const u8, ch: *ChatChannel) tui.Action {
+    if (s.task_ui.tab_id) |tab_id| {
+        if (text.len > 0 and text[0] != '/') {
+            if (s.task_manager) |manager| {
+                const reply = manager.sendMessage(s.allocator, tab_id, text, false);
+                switch (reply) {
+                    .ok => |json| {
+                        s.allocator.free(json);
+                        const msg = std.fmt.allocPrint(s.allocator, "Message queued for {s}.", .{tab_id}) catch "Message queued.";
+                        defer s.allocator.free(msg);
+                        s.onNotice(msg);
+                    },
+                    .err => |msg| {
+                        defer s.allocator.free(msg);
+                        const line = std.fmt.allocPrint(s.allocator, "task_message: {s}", .{msg}) catch "task_message error";
+                        defer s.allocator.free(line);
+                        s.onNotice(line);
+                    },
+                }
+            }
+            return .Redraw;
+        }
+    }
     switch (session.classify(text)) {
         .Exit => {
             s.quit = true;
             return .Quit;
         },
         .Clear => {
+            if (s.busy or s.prompt.locked) {
+                s.onNotice("wait for the current turn to finish before clearing");
+                return .Redraw;
+            }
             s.clearConversation();
             return .Redraw;
         },
         .Usage => {
             s.showUsage();
+            return .Redraw;
+        },
+        .Tasks => {
+            if (s.task_manager == null) {
+                s.onNotice("tasks are not available");
+            } else {
+                s.task_ui.openPicker();
+                if (s.task_ui.snapshot.len == 0) {
+                    s.task_ui.closePicker();
+                    s.onNotice("No tasks.");
+                }
+            }
             return .Redraw;
         },
         .Compact => {
@@ -501,6 +1059,35 @@ const DrainResult = struct {
     quit: bool = false,
 };
 
+fn sendChatRequestCb(ctx: ?*anyopaque, req: ui.ChatRequest) bool {
+    const ch: *ChatChannel = @ptrCast(@alignCast(ctx.?));
+    ch.send(req) catch return false;
+    return true;
+}
+
+fn quitNeedsConfirm(s: *ui.UiState) bool {
+    return s.hasRunningTasks() and !s.quit_armed;
+}
+
+fn applySubagentLive(state: *ui.UiState, subagents: config.SubagentConfig) void {
+    state.configureLive(subagents.live, subagents.live_lines);
+}
+
+pub fn gateQuit(s: *ui.UiState, act: tui.Action) tui.Action {
+    if (act != .Quit) {
+        s.quit_armed = false;
+        return act;
+    }
+    if (quitNeedsConfirm(s)) {
+        s.quit = false;
+        s.quit_armed = true;
+        s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
+        return .Redraw;
+    }
+    s.quit = true;
+    return .Quit;
+}
+
 fn drainUiQueue(state: *ui.UiState, queue: *UiQueue, allocator: std.mem.Allocator) DrainResult {
     var result = DrainResult{};
     while (queue.tryRecv()) |msg| {
@@ -543,6 +1130,7 @@ const WorkerCtx = struct {
     permissions: *PermissionChannel,
     ui_queue: *UiQueue,
     wake: tui.Waker,
+    turn_slot: ?*ActiveTurnSlot = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn pushWake(self: *WorkerCtx, msg: ui.UiMsg) bool {
@@ -595,6 +1183,25 @@ fn workerAsk(raw: ?*anyopaque, req: permissions.Prompt) permissions.Answer {
     return answer;
 }
 
+fn deliverUnread(ctx: *WorkerCtx, control: *agent.TurnControl) void {
+    const unread = control.takeUnread() catch return;
+    defer {
+        for (unread) |entry| ctx.allocator.free(entry.text);
+        if (unread.len > 0) ctx.allocator.free(unread);
+    }
+    for (unread) |entry| {
+        ctx.pushClonedWake(.{ .BackgroundTaskResult = .{
+            .id = "",
+            .description = "",
+            .message = entry.text,
+            .is_error = false,
+            .cancelled = false,
+            .user_stopped = false,
+            .deliver = true,
+        } });
+    }
+}
+
 fn workerMain(ctx: *WorkerCtx) void {
     while (true) {
         if (ctx.cancelled()) break;
@@ -604,7 +1211,9 @@ fn workerMain(ctx: *WorkerCtx) void {
         var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk } };
+        var control = agent.TurnControl.init(ctx.allocator, ctx.io);
+        defer control.deinit();
+        const cb = agent.EventCallback{ .ctx = ctx, .call = workerEvent, .permission = .{ .ctx = ctx, .ask = workerAsk }, .control = &control };
         if (req.compact) {
             ctx.registry.setPlanPath(null);
             switch (agent.compact(
@@ -632,6 +1241,8 @@ fn workerMain(ctx: *WorkerCtx) void {
                 },
             }
         } else {
+            if (ctx.turn_slot) |slot| slot.set(&control);
+            defer if (ctx.turn_slot) |slot| slot.set(null);
             const active_system = if (req.plan_path) |p| blk: {
                 break :blk plan.withPrompt(arena, ctx.system_prompt, p) catch {
                     ctx.pushClonedWake(.{ .Failed = .{ .message = "out of memory" } });
@@ -662,12 +1273,14 @@ fn workerMain(ctx: *WorkerCtx) void {
                         .usage = outcome.usage,
                         .gauge = outcome.gauge,
                     } });
+                    deliverUnread(ctx, &control);
                 },
                 .err => |err| {
                     if (!ctx.cancelled() and !isCancelled(err)) {
                         const message = agent.describe(arena, err) catch "unknown error";
                         ctx.pushClonedWake(.{ .Failed = .{ .message = message } });
                     }
+                    if (!ctx.cancelled()) deliverUnread(ctx, &control);
                 },
             }
         }
@@ -686,6 +1299,7 @@ pub fn run(
     system_prompt: []const u8,
     state_dir: []const u8,
     initial_mode: plan.Mode,
+    task_runtime: tasks.Runtime,
 ) !void {
     var state = ui.UiState.newWithPlan(allocator, cfg.model_spec, .{
         .io = io,
@@ -699,8 +1313,10 @@ pub fn run(
     var ui_queue = UiQueue.init(allocator, io);
     defer ui_queue.deinit();
     var permission_channel = PermissionChannel.init(io);
+    permission_channel.allocator = allocator;
     defer permission_channel.deinit();
 
+    var turn_slot = ActiveTurnSlot.init(io);
     var tty_live = true;
     var vx_live = true;
     var loop_live = true;
@@ -745,8 +1361,31 @@ pub fn run(
     var wake_ctx = WakeLoopCtx{ .loop = &loop };
     const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = WakeLoopCtx.wake };
 
-    state.permissions = &registry.permissions;
+    state.permissions = registry.permissions;
+    var tui_sink = TuiSink{
+        .allocator = allocator,
+        .io = io,
+        .queue = &ui_queue,
+        .permission_channel = &permission_channel,
+        .wake = waker,
+    };
+    const task_chat_id = try checkpoint.workspaceChatId(allocator, task_runtime.cwd);
+    defer allocator.free(task_chat_id);
+    const task_manager = tasks.TaskManager.init(allocator, io, task_runtime, task_chat_id, tui_sink.sink()) catch |err| return err;
+    defer task_manager.deinit();
+    defer {
+        registry.setSubagentBridge(null);
+        state.setTaskManager(null);
+    }
+    registry.setSubagentBridge(task_manager.bridge());
+    registry.setSubagentOptions(cfg.subagents);
+    applySubagentLive(&state, cfg.subagents);
+    state.setTaskManager(task_manager);
     state.refreshHint();
+    state.background_inject_ctx = @ptrCast(&turn_slot);
+    state.background_inject_fn = ActiveTurnSlot.injectCb;
+    state.send_request_ctx = @ptrCast(&channel);
+    state.send_request_fn = sendChatRequestCb;
 
     var ctx = WorkerCtx{
         .allocator = allocator,
@@ -758,6 +1397,7 @@ pub fn run(
         .permissions = &permission_channel,
         .ui_queue = &ui_queue,
         .wake = waker,
+        .turn_slot = &turn_slot,
     };
 
     var tick_stop = std.atomic.Value(bool).init(false);
@@ -776,7 +1416,8 @@ pub fn run(
         permission_channel.close();
         channel.close(io);
         waker.wake();
-        janet.interrupt();
+        ctx.registry.interrupt();
+        task_manager.shutdown();
         worker.join();
     };
 
@@ -805,10 +1446,12 @@ pub fn run(
         if (worker_live) {
             worker_live = false;
             ctx.stop.store(true, .release);
+            turn_slot.cancel();
             permission_channel.close();
             channel.close(io);
             waker.wake();
-            janet.interrupt();
+            ctx.registry.interrupt();
+            task_manager.shutdown();
             worker.join();
         }
     }
@@ -834,16 +1477,18 @@ pub fn run(
             },
             .paste => |text| {
                 defer allocator.free(text);
-                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
+                const act = gateQuit(&state, handleEventWithPermission(&state, ev, &channel, &permission_channel));
                 if (act == .Quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
                 try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
             .key_press, .mouse => {
-                const act = handleEventWithPermission(&state, ev, &channel, &permission_channel);
+                const act = gateQuit(&state, handleEventWithPermission(&state, ev, &channel, &permission_channel));
                 if (act == .Quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
@@ -852,10 +1497,11 @@ pub fn run(
             .tick => {
                 const d = drainUiQueue(&state, &ui_queue, allocator);
                 if (d.quit) {
+                    turn_slot.cancel();
                     running = false;
                     break;
                 }
-                if (d.changed or state.busy) try renderFrame(&state, &vx, tty.writer(), theme, io);
+                if (d.changed or state.busy or state.hasRunningTasks()) try renderFrame(&state, &vx, tty.writer(), theme, io);
             },
         }
     }
@@ -1528,6 +2174,163 @@ test "chat ui worker handles a request and releases all allocations" {
     try std.testing.expectEqualStrings("Hello", state.session.history.items[1].content);
 }
 
+test "chat ui failed parent turn still delivers an injected background completion" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+    http_client.stubReset(4);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 1\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const failure_body =
+        \\data: {"error":{"code":503,"message":"boom"}}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const reply_body =
+        \\data: {"choices":[{"delta":{"content":"Acknowledged background result"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, failure_body, reply_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    const NoopWaker = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    var wake_ctx: u8 = 0;
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = NoopWaker.wake };
+
+    var state = ui.UiState.new(a, "test/test-model");
+    defer state.deinit();
+    var turn_slot = ActiveTurnSlot.init(std.testing.io);
+    state.background_inject_ctx = @ptrCast(&turn_slot);
+    state.background_inject_fn = ActiveTurnSlot.injectCb;
+    state.send_request_ctx = @ptrCast(&channel);
+    state.send_request_fn = sendChatRequestCb;
+
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .permissions = &permission_channel,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+        .turn_slot = &turn_slot,
+    };
+    const parent = state.startTurn("parent question");
+    try channel.send(parent);
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    defer {
+        channel.close(std.testing.io);
+        worker.join();
+    }
+
+    // Wait for the parent turn to reach the provider, then inject the
+    // background completion through the UI path production uses.
+    var attempts: usize = 0;
+    while (http_client.stubRequestCount() < 1 and attempts < 500) : (attempts += 1) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(http_client.stubRequestCount() >= 1);
+    const completion = "Background task t-1 (bg) finished:\nanswer";
+    _ = ui.onMsg(&state, .{ .BackgroundTaskResult = .{
+        .id = "t-1",
+        .description = "bg",
+        .message = completion,
+        .is_error = false,
+        .cancelled = false,
+        .user_stopped = false,
+        .deliver = true,
+    } });
+    try std.testing.expect(state.busy);
+    try expectContains(state.entries.items[state.entries.items.len - 1].text, "Background task t-1 (bg) finished");
+
+    // The parent turn fails; onFailed drops that notice, and the requeued
+    // completion arrives right after as a fresh background turn.
+    var saw_failed = false;
+    var saw_requeued = false;
+    attempts = 0;
+    while (attempts < 1000) : (attempts += 1) {
+        while (ui_queue.tryRecv()) |msg| {
+            var owned = msg;
+            switch (owned) {
+                .Failed => saw_failed = true,
+                .BackgroundTaskResult => |m| {
+                    if (std.mem.indexOf(u8, m.message, "Background task t-1 (bg) finished") != null) {
+                        saw_requeued = true;
+                    }
+                },
+                else => {},
+            }
+            _ = ui.onMsg(&state, owned);
+            owned.deinit(a);
+        }
+        if (saw_failed and saw_requeued) break;
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_failed);
+    try std.testing.expect(saw_requeued);
+    try std.testing.expect(state.busy);
+    var completion_entries: usize = 0;
+    var notices: usize = 0;
+    for (state.entries.items) |entry| {
+        if (entry.kind == .User and std.mem.eql(u8, entry.text, completion)) completion_entries += 1;
+        if (entry.kind == .System and std.mem.indexOf(u8, entry.text, "Background task t-1 (bg) finished") != null) {
+            notices += 1;
+        }
+    }
+    // The dropped notice is harmless: the completion starts its own turn.
+    try std.testing.expectEqual(@as(usize, 0), notices);
+    try std.testing.expectEqual(@as(usize, 1), completion_entries);
+
+    var saw_done = false;
+    attempts = 0;
+    while (attempts < 1000 and !saw_done) : (attempts += 1) {
+        while (ui_queue.tryRecv()) |msg| {
+            var owned = msg;
+            if (owned == .Done) saw_done = true;
+            _ = ui.onMsg(&state, owned);
+            owned.deinit(a);
+        }
+        if (!saw_done) std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_done);
+    try std.testing.expect(!state.busy);
+    const history = state.session.history.items;
+    try std.testing.expect(history.len >= 2);
+    try std.testing.expectEqualStrings("user", history[history.len - 2].role);
+    try std.testing.expectEqualStrings(completion, history[history.len - 2].content);
+    try std.testing.expectEqualStrings("assistant", history[history.len - 1].role);
+    try std.testing.expectEqualStrings("Acknowledged background result", history[history.len - 1].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    try expectContains(requestBody(sent[1]), "Background task t-1 (bg) finished");
+    try expectContains(requestBody(sent[2]), "Background task t-1 (bg) finished");
+    try std.testing.expect(std.mem.indexOf(u8, requestBody(sent[2]), "parent question") == null);
+}
+
 test "chat ui drain processes queued done without a wake" {
     const a = std.testing.allocator;
     var state = ui.UiState.new(a, "test/test-model");
@@ -1664,7 +2467,7 @@ const PermissionWorkerFixture = struct {
         fixture.queue = UiQueue.init(allocator, std.testing.io);
         fixture.perm = PermissionChannel.init(std.testing.io);
         fixture.state = ui.UiState.new(allocator, "test/test-model");
-        fixture.state.permissions = &fixture.registry.permissions;
+        fixture.state.permissions = fixture.registry.permissions;
         fixture.state.refreshHint();
         const waker = tui.Waker{ .ctx = @ptrCast(&fixture.waker_ctx), .func = FixtureWaker.wake };
         fixture.ctx = .{
@@ -1796,6 +2599,94 @@ test "chat ui permission ctrl-c denies and quits" {
     try std.testing.expect(s.quit);
     try std.testing.expect(!s.permissionPending());
     try std.testing.expectEqual(permissions.Answer.deny, perm.wait().?);
+}
+
+test "chat ui permission ctrl-c gates quit while tasks are running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    const runtime = tasks.fallbackRuntime(cfg, base, registry.permissions);
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const manager = try tasks.TaskManager.init(a, std.testing.io, runtime, "chat-quit-gate", .{});
+    defer manager.deinit();
+    switch (manager.handleRun(a, "{\"description\":\"running\",\"prompt\":\"work\",\"background\":true}")) {
+        .ok => |json| a.free(json),
+        .err => return error.TestUnexpectedResult,
+    }
+    var waited: u64 = 0;
+    while (waited < 2000 and manager.activeCount() == 0) : (waited += 5) {
+        std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(manager.activeCount() > 0);
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var perm = PermissionChannel.init(std.testing.io);
+    defer perm.deinit();
+    perm.arm();
+    const scopes = [_][]const u8{"ls"};
+    _ = ui.onMsg(&s, .{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes } });
+    try std.testing.expect(s.permissionPending());
+
+    const ctrl_c = keyEvent('c', .{ .ctrl = true });
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expect(!perm.isCancelled());
+    try std.testing.expect(s.quit_armed);
+    try std.testing.expect(!s.quit);
+
+    // Answering the permission prompt keeps the task running and clears the
+    // armed confirmation; another Ctrl+C asks again before quitting.
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &perm)));
+    try std.testing.expect(!s.permissionPending());
+    try std.testing.expectEqual(permissions.Answer.allow_once, perm.wait().?);
+    try std.testing.expect(!s.quit_armed);
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
+    try std.testing.expect(s.quit_armed);
+    try std.testing.expect(!s.quit);
+
+    try std.testing.expectEqual(tui.Action.Quit, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
+    try std.testing.expect(s.quit);
 }
 
 test "chat ui slash yolo and permissions use the manager" {
@@ -2293,4 +3184,456 @@ test "chat ui worker injects plan prompt and clears plan path for compaction" {
         var owned = msg;
         owned.deinit(a);
     }
+}
+
+test "chat ui compact request does not publish the turn slot" {
+    const a = std.testing.allocator;
+    var registry_arena = std.heap.ArenaAllocator.init(a);
+    defer registry_arena.deinit();
+    const registry = try testRegistry(registry_arena.allocator());
+    defer registry.deinit();
+
+    var channel = ChatChannel.init(a, std.testing.io);
+    defer channel.deinit();
+    var ui_queue = UiQueue.init(a, std.testing.io);
+    defer ui_queue.deinit();
+    const CountingWaker = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    var wake_ctx: u8 = 0;
+    const waker = tui.Waker{ .ctx = @ptrCast(&wake_ctx), .func = CountingWaker.wake };
+    var slot = ActiveTurnSlot.init(std.testing.io);
+    var sentinel = agent.TurnControl.init(a, std.testing.io);
+    defer sentinel.deinit();
+    slot.set(&sentinel);
+
+    var permission_channel = PermissionChannel.init(std.testing.io);
+    defer permission_channel.deinit();
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .io = std.testing.io,
+        .registry = registry,
+        .cfg = testConfig(),
+        .system_prompt = "test system prompt",
+        .channel = &channel,
+        .permissions = &permission_channel,
+        .ui_queue = &ui_queue,
+        .wake = waker,
+        .turn_slot = &slot,
+    };
+    try channel.send(.{
+        .messages = &.{},
+        .gauge = @import("context.zig").Gauge.new(),
+        .compact = true,
+    });
+    channel.close(std.testing.io);
+    const worker = try std.Thread.spawn(.{}, workerMain, .{&ctx});
+    worker.join();
+    try std.testing.expect(slot.control == &sentinel);
+    while (ui_queue.tryRecv()) |msg| {
+        var owned = msg;
+        owned.deinit(a);
+    }
+}
+
+test "permission answer broadcasts to wake a foreground waiter" {
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = std.testing.allocator;
+    defer channel.deinit();
+    const id = try channel.register("t-1", "task t-1: probe");
+
+    const Waiters = struct {
+        fn waitId(ch: *PermissionChannel, req_id: u64, out: *?permissions.Answer) void {
+            out.* = ch.waitId(req_id);
+        }
+        fn waitFg(ch: *PermissionChannel, out: *?permissions.Answer) void {
+            out.* = ch.wait();
+        }
+        fn watchdog(ch: *PermissionChannel, done: *std.atomic.Value(bool)) void {
+            var waited: u64 = 0;
+            while (waited < 1000) : (waited += 10) {
+                if (done.load(.acquire)) return;
+                std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+            ch.close();
+        }
+    };
+    var task_answer: ?permissions.Answer = null;
+    var fg_answer: ?permissions.Answer = null;
+    var done = std.atomic.Value(bool).init(false);
+    const task_thread = try std.Thread.spawn(.{}, Waiters.waitId, .{ &channel, id, &task_answer });
+    const fg_thread = try std.Thread.spawn(.{}, Waiters.waitFg, .{ &channel, &fg_answer });
+    const watchdog = try std.Thread.spawn(.{}, Waiters.watchdog, .{ &channel, &done });
+    std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(30), .awake) catch {};
+    channel.answer(.allow_once);
+    fg_thread.join();
+    try std.testing.expectEqual(permissions.Answer.allow_once, fg_answer.?);
+    channel.answerId(id, .deny);
+    task_thread.join();
+    done.store(true, .release);
+    watchdog.join();
+    try std.testing.expectEqual(permissions.Answer.deny, task_answer.?);
+}
+
+test "chat ui permission key answers task prompts by request id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = a;
+    defer channel.deinit();
+
+    const req_id = try channel.register("t-1", "task t-1: probe");
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &.{},
+        .id = req_id,
+        .label = "task t-1: probe",
+    } });
+    try std.testing.expect(s.permissionPending());
+    try std.testing.expectEqual(req_id, s.permission_id);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &channel));
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(req_id).?);
+
+    // Legacy id 0 path still answers the foreground slot.
+    _ = s.onMsg(.{ .PermissionRequest = .{
+        .tool = "bash",
+        .scopes = &.{},
+        .id = 0,
+        .label = "",
+    } });
+    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &channel));
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.wait().?);
+
+    // answerId does not overwrite an existing answer.
+    const req2 = try channel.register("t-2", "task t-2: probe");
+    channel.answerId(req2, .allow_once);
+    channel.answerId(req2, .deny);
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(req2).?);
+}
+
+test "permission broker rejects registration for cancelled tasks" {
+    const a = std.testing.allocator;
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = a;
+    defer channel.deinit();
+    var control = agent.TurnControl.init(a, std.testing.io);
+    defer control.deinit();
+    control.cancel();
+    try std.testing.expectError(error.TaskCancelled, channel.registerChecked("t-cancelled", "task t-cancelled: probe", &control));
+    try std.testing.expect(!channel.hasPending());
+
+    var queue = UiQueue.init(a, std.testing.io);
+    defer queue.deinit();
+    var waker_ctx = FixtureWaker{};
+    var sink = TuiSink{
+        .allocator = a,
+        .io = std.testing.io,
+        .queue = &queue,
+        .permission_channel = &channel,
+        .wake = .{ .ctx = @ptrCast(&waker_ctx), .func = FixtureWaker.wake },
+    };
+    try std.testing.expectEqual(.deny, TuiSink.ask(&sink, "t-cancelled", "probe", .{ .tool = "bash", .scopes = &.{} }, &control));
+    try std.testing.expect(queue.tryRecv() == null);
+    try std.testing.expect(!channel.hasPending());
+
+    var live = agent.TurnControl.init(a, std.testing.io);
+    defer live.deinit();
+    const req_id = try channel.registerChecked("t-live", "task t-live: probe", &live);
+    channel.cancelTask("t-live");
+    try std.testing.expectEqual(permissions.Answer.deny, channel.waitId(req_id).?);
+}
+
+test "permission broker routes concurrent task requests by id and cancels per task" {
+    var channel = PermissionChannel.init(std.testing.io);
+    channel.allocator = std.testing.allocator;
+    defer channel.deinit();
+    const id_a = try channel.register("t-a", "task t-a: alpha");
+    const id_b = try channel.register("t-b", "task t-b: beta");
+    try std.testing.expect(id_a != id_b);
+    channel.answerId(id_b, .allow_once);
+    try std.testing.expectEqual(permissions.Answer.allow_once, channel.waitId(id_b).?);
+    channel.cancelTask("t-a");
+    try std.testing.expectEqual(permissions.Answer.deny, channel.waitId(id_a).?);
+    // Legacy single-slot API still works for the foreground worker.
+    channel.arm();
+    channel.answer(.allow_session);
+    try std.testing.expectEqual(permissions.Answer.allow_session, channel.wait().?);
+}
+
+test "quit gate asks twice while tasks are running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.quit_armed = false;
+    // Without a manager there are no running tasks.
+    try std.testing.expectEqual(tui.Action.Quit, gateQuit(&s, .Quit));
+}
+
+test "chat ui PageUp scrolls the active task tab without moving the transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var s = ui.UiState.new(a, "test/test-model");
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    for (0..12) |i| {
+        const text = try std.fmt.allocPrint(a, "row-{d}", .{i});
+        s.task_ui.onAgentEvent("t-tab", "d", .notice, "", "", text, "", "", false);
+    }
+    s.task_ui.openTask("t-tab");
+    s.scroll = 5;
+    s.follow_tail = false;
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_up, .{}), &ch));
+    try std.testing.expect(s.task_ui.viewFor("t-tab").?.scroll_back > 0);
+    try std.testing.expectEqual(@as(u64, 5), s.scroll);
+    try std.testing.expect(!s.follow_tail);
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.page_down, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 0), s.task_ui.viewFor("t-tab").?.scroll_back);
+    try std.testing.expectEqual(@as(u64, 5), s.scroll);
+    try std.testing.expect(!s.follow_tail);
+}
+
+test "chat ui task tab submits while the parent prompt is locked" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    s.task_ui.openTask("t-steer");
+    s.busy = true;
+    s.prompt.locked = true;
+    try s.prompt.input.setText("steer this task");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expect(s.prompt.locked);
+}
+
+test "chat ui blocks /clear while the parent turn is running" {
+    const a = std.testing.allocator;
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    var ch = ChatChannel.init(a, std.testing.io);
+    defer ch.deinit();
+    try appendHistory(&s, .{ .role = "user", .content = "earlier question" });
+    try appendHistory(&s, .{ .role = "assistant", .content = "earlier answer" });
+    s.task_ui.openTask("t-steer");
+    s.busy = true;
+    s.prompt.locked = true;
+
+    // With a task tab open and the parent turn running, /clear is refused and
+    // the keyboard event still reaches the task tab path.
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expect(s.prompt.locked);
+    try std.testing.expectEqual(@as(usize, 2), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "wait for the current turn to finish");
+
+    // The same guard holds on the plain transcript path while busy.
+    s.task_ui.closeTab();
+    s.prompt.locked = false;
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expect(s.prompt.input.isEmpty());
+    try std.testing.expect(s.busy);
+    try std.testing.expectEqual(@as(usize, 2), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "wait for the current turn to finish");
+
+    // Once the turn finishes, /clear clears the conversation again.
+    s.busy = false;
+    s.prompt.locked = false;
+    try s.prompt.input.setText("/clear");
+    try std.testing.expectEqual(tui.Action.Redraw, handleEvent(&s, keyEvent(vaxis.Key.enter, .{}), &ch));
+    try std.testing.expectEqual(@as(usize, 0), s.session.history.items.len);
+    try expectContains(s.entries.items[s.entries.items.len - 1].text, "Conversation history cleared");
+}
+
+test "chat ui task picker elapsed time uses the task manager wall clock" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const registry = try testRegistry(a);
+    defer registry.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    var clock = test_support.FakeClock.init(1000);
+    var runtime = tasks.fallbackRuntime(cfg, base, registry.permissions);
+    runtime.clock = clock.clock();
+    http_client.stubReset(0);
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"sleep 5\"}"}}]}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    const manager = try tasks.TaskManager.init(a, std.testing.io, runtime, "chat-picker-clock", .{});
+    defer manager.deinit();
+    switch (manager.handleRun(a, "{\"description\":\"running\",\"prompt\":\"work\",\"background\":true}")) {
+        .ok => |json| a.free(json),
+        .err => return error.TestUnexpectedResult,
+    }
+    var waited: u64 = 0;
+    var running = false;
+    while (waited < 2000 and !running) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer tasks.freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running and info.started_at != null) running = true;
+        }
+        if (!running) std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(running);
+    clock.seconds = 1005;
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    s.task_ui.openPicker();
+    try std.testing.expect(s.task_ui.picker_open);
+    var app = tui.TestApp(ui.UiMsg).new(a, 80, 24);
+    defer app.deinit();
+    try app.drawWith(&s, ui.draw);
+    try std.testing.expect(app.contains("5.0s"));
+}
+
+test "chat ui task snapshot keeps completed status over a delayed running event" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &path_buf);
+    const base = path_buf[0..base_len];
+
+    const providers = switch (config.parse_providers(a,
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://stub.test/v1"
+        \\api_key = "sk-test"
+        \\default_model = "p/m"
+        \\
+        \\[[p.models]]
+        \\id = "m"
+        \\tier = "medium"
+        \\
+    )) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cfg = testConfig();
+    cfg.slug = "p";
+    cfg.model_id = "m";
+    cfg.model_spec = "p/m";
+    cfg.providers = providers;
+    cfg.subagents = .{};
+    var perm = try permissions.Manager.init(a, io, .{}, base, null, false);
+    defer perm.deinit();
+    const runtime = tasks.fallbackRuntime(cfg, base, &perm);
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"finished"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const manager = try tasks.TaskManager.init(a, io, runtime, "chat-delayed-status", .{});
+    defer manager.deinit();
+    const json = switch (manager.handleRun(a, "{\"description\":\"quick\",\"prompt\":\"go\",\"background\":true}")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const id = try a.dupe(u8, parsed.value.object.get("task-id").?.string);
+
+    var waited: u64 = 0;
+    var done = false;
+    while (waited < 2000 and !done) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer tasks.freeInfos(a, infos);
+        for (infos) |info| {
+            if (std.mem.eql(u8, info.id, id) and info.status == .done) done = true;
+        }
+        if (!done) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(done);
+
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    s.setTaskManager(manager);
+    s.configureLive(true, 2);
+    _ = ui.onMsg(&s, .{ .TaskStatus = .{
+        .id = id,
+        .description = "quick",
+        .subagent_type = "research",
+        .model_spec = "p/m",
+        .status = .running,
+        .background = true,
+        .movable = false,
+        .started_at = 1,
+        .finished_at = null,
+        .duration_ns = 0,
+        .stats = .{},
+        .is_error = false,
+    } });
+    const view = s.task_ui.viewFor(id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tasks.TaskStatus.done, view.status);
+    var app = tui.TestApp(ui.UiMsg).new(a, 80, 24);
+    defer app.deinit();
+    try app.drawWith(&s, ui.draw);
+    try std.testing.expect(!app.contains("task> "));
+}
+
+test "chat ui applies [subagents] live options to the UI state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const parsed = switch (config.parse_subagents(a, "[subagents]\nlive = false\nlive_lines = 5\n")) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var s = ui.UiState.new(a, "test/test-model");
+    defer s.deinit();
+    applySubagentLive(&s, parsed);
+    try std.testing.expect(!s.live_tasks);
+    try std.testing.expectEqual(@as(u32, 5), s.live_lines);
 }

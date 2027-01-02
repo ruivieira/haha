@@ -19,6 +19,7 @@ pub const SlashCommand = enum {
     Yolo,
     Permissions,
     Plan,
+    Tasks,
     Exit,
     None,
 };
@@ -31,6 +32,7 @@ pub fn classify(text: []const u8) SlashCommand {
     if (std.mem.eql(u8, text, "/yolo")) return .Yolo;
     if (std.mem.eql(u8, text, "/permissions")) return .Permissions;
     if (std.mem.eql(u8, text, "/plan")) return .Plan;
+    if (std.mem.eql(u8, text, "/tasks")) return .Tasks;
     return .None;
 }
 
@@ -201,6 +203,7 @@ pub const Session = struct {
                 try output.writeOut(text);
                 return true;
             },
+            .Tasks => return true,
             .Exit => return false,
             .None => return true,
         }
@@ -363,7 +366,7 @@ const SubmitCtx = struct {
                 self.at_line_start = std.mem.endsWith(u8, d.text, "\n");
                 return true;
             },
-            .ThinkingDelta, .ToolPending, .TodoList => return true,
+            .ThinkingDelta, .ToolPending, .ToolSkipped, .TodoList => return true,
             .ToolCall => |tc| {
                 const header = if (std.mem.eql(u8, tc.name, tool.BASH_TOOL_NAME))
                     std.fmt.allocPrint(self.allocator, "$ {s}", .{tc.summary}) catch return false

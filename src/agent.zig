@@ -23,6 +23,7 @@ pub const Event = union(enum) {
         annotation: []const u8,
         is_error: bool,
     },
+    ToolSkipped: struct { id: []const u8, name: []const u8, reason: []const u8 },
     /// Borrowed todo items emitted after a successful todo_write call; valid
     /// only for the duration of the callback.
     TodoList: struct { items: []const todo.Item },
@@ -61,10 +62,191 @@ pub const Asker = struct {
     ask: ?*const fn (ctx: ?*anyopaque, req: permissions.Prompt) permissions.Answer = null,
 };
 
+pub const CancelHook = struct {
+    ctx: ?*anyopaque = null,
+    call: ?*const fn (ctx: ?*anyopaque, interrupt_only: bool) void = null,
+};
+
+/// Where an inbox entry came from: user steering or a background task result
+/// injected into the running turn.
+pub const InboxKind = enum { steering, completion };
+
+pub const InboxEntry = struct {
+    kind: InboxKind = .steering,
+    text: []u8,
+};
+
+/// Thread-safe controller for one agent turn: cancellation, interruption and
+/// steering messages injected into the conversation between rounds.
+pub const TurnControl = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    inbox: std.ArrayList(InboxEntry) = .empty,
+    closed: bool = false,
+    cancel_hook: ?CancelHook = null,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    interrupt: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) TurnControl {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    pub fn setCancelHook(self: *TurnControl, hook: ?CancelHook) void {
+        self.mutex.lockUncancelable(self.io);
+        self.cancel_hook = hook;
+        self.mutex.unlock(self.io);
+    }
+
+    fn fireCancelHook(self: *TurnControl, interrupt_only: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.cancel_hook) |h| {
+            if (h.call) |f| f(h.ctx, interrupt_only);
+        }
+    }
+
+    pub fn deinit(self: *TurnControl) void {
+        for (self.inbox.items) |entry| self.allocator.free(entry.text);
+        self.inbox.deinit(self.allocator);
+        self.inbox = .empty;
+    }
+
+    pub fn cancel(self: *TurnControl) void {
+        self.cancelled.store(true, .release);
+        self.interrupt.store(true, .release);
+        self.fireCancelHook(false);
+    }
+
+    fn tokenCancelled(ctx: ?*anyopaque) bool {
+        const self: *TurnControl = @ptrCast(@alignCast(ctx.?));
+        return self.isCancelled() or self.interruptRequested();
+    }
+
+    pub fn cancelToken(self: *TurnControl) tool.CancelToken {
+        return .{ .ctx = @ptrCast(self), .is_cancelled = tokenCancelled };
+    }
+
+    pub fn isCancelled(self: *const TurnControl) bool {
+        return self.cancelled.load(.acquire);
+    }
+
+    pub fn interruptRequested(self: *const TurnControl) bool {
+        return self.interrupt.load(.acquire);
+    }
+
+    pub fn takeInterrupt(self: *TurnControl) bool {
+        return self.interrupt.swap(false, .acquire);
+    }
+
+    pub fn clearInterrupt(self: *TurnControl) void {
+        self.interrupt.store(false, .release);
+    }
+
+    pub fn pushMessage(self: *TurnControl, text: []const u8, interrupt: bool) !void {
+        return self.pushTagged(text, .steering, interrupt);
+    }
+
+    /// Queue a background task completion for this turn. Tagged separately from
+    /// steering so an aborted turn can hand it back to the unread path.
+    pub fn pushCompletion(self: *TurnControl, text: []const u8) !void {
+        return self.pushTagged(text, .completion, false);
+    }
+
+    fn pushTagged(self: *TurnControl, text: []const u8, kind: InboxKind, interrupt: bool) !void {
+        const copy = try self.allocator.dupe(u8, text);
+        self.mutex.lockUncancelable(self.io);
+        if (self.closed) {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return error.TurnClosed;
+        }
+        self.inbox.append(self.allocator, .{ .kind = kind, .text = copy }) catch |err| {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return err;
+        };
+        self.mutex.unlock(self.io);
+        if (interrupt) {
+            self.interrupt.store(true, .release);
+            self.fireCancelHook(true);
+        }
+    }
+
+    /// Mark the turn as closed so later steering messages are rejected.
+    pub fn close(self: *TurnControl) void {
+        self.mutex.lockUncancelable(self.io);
+        self.closed = true;
+        self.mutex.unlock(self.io);
+    }
+
+    /// If messages are pending, take them without closing so the turn can
+    /// continue; otherwise close the turn and return an empty slice.
+    pub fn closeOrDrain(self: *TurnControl) ![]const InboxEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len > 0) {
+            const messages = try self.inbox.toOwnedSlice(self.allocator);
+            self.inbox = .empty;
+            return messages;
+        }
+        self.closed = true;
+        return &.{};
+    }
+
+    /// Remove and return any pending messages without closing the turn.
+    pub fn drainMessages(self: *TurnControl) ![]const InboxEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len == 0) return &.{};
+        const messages = try self.inbox.toOwnedSlice(self.allocator);
+        self.inbox = .empty;
+        return messages;
+    }
+
+    /// Close the turn and return any unread messages still queued.
+    pub fn takeUnread(self: *TurnControl) ![]const InboxEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.closed = true;
+        if (self.inbox.items.len == 0) return &.{};
+        const messages = try self.inbox.toOwnedSlice(self.allocator);
+        self.inbox = .empty;
+        return messages;
+    }
+
+    pub fn hasMessages(self: *TurnControl) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inbox.items.len > 0;
+    }
+
+    /// Pop the oldest inbox entry, duplicating its text into `allocator`.
+    pub fn popEntry(self: *TurnControl, allocator: std.mem.Allocator) ?InboxEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.inbox.items.len == 0) return null;
+        const owned = self.inbox.orderedRemove(0);
+        defer self.allocator.free(owned.text);
+        const text = allocator.dupe(u8, owned.text) catch return null;
+        return .{ .kind = owned.kind, .text = text };
+    }
+};
+
+pub const RoundCallback = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (ctx: ?*anyopaque, messages: []const provider.Message) bool,
+};
+
 pub const EventCallback = struct {
     ctx: ?*anyopaque = null,
     call: *const fn (ctx: ?*anyopaque, ev: Event) bool,
     permission: Asker = .{},
+    control: ?*TurnControl = null,
+    round: ?RoundCallback = null,
+    /// Leave `control` open when a turn completes so a caller can start
+    /// another round with the same controller (e.g. sub-agent nudge rounds).
+    keep_control_open: bool = false,
 };
 
 pub fn describe(allocator: std.mem.Allocator, err: Error) ![]u8 {
@@ -91,7 +273,7 @@ fn wireMessages(
 ) ![]provider.Message {
     var wire: std.ArrayList(provider.Message) = .empty;
     try wire.append(allocator, .{
-        .role = "system",
+        .role = try allocator.dupe(u8, "system"),
         .content = try allocator.dupe(u8, system_prompt),
     });
     for (history) |message| {
@@ -195,6 +377,131 @@ fn compactPrefix(
     } };
 }
 
+fn appendUserSteering(
+    allocator: std.mem.Allocator,
+    msg: []u8,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+) Result(void) {
+    const user_role = allocator.dupe(u8, "user") catch {
+        allocator.free(msg);
+        return .{ .err = oomError() };
+    };
+    history.append(allocator, .{ .role = user_role, .content = msg }) catch {
+        allocator.free(user_role);
+        allocator.free(msg);
+        return .{ .err = oomError() };
+    };
+    const added = [_]provider.Message{.{ .role = "user", .content = msg }};
+    gauge.append(&added);
+    return .{ .ok = {} };
+}
+
+fn trackConsumedCompletion(
+    allocator: std.mem.Allocator,
+    entry: InboxEntry,
+    consumed: *std.ArrayList([]u8),
+) Result(void) {
+    if (entry.kind != .completion) return .{ .ok = {} };
+    const copy = allocator.dupe(u8, entry.text) catch return .{ .err = oomError() };
+    consumed.append(allocator, copy) catch {
+        allocator.free(copy);
+        return .{ .err = oomError() };
+    };
+    return .{ .ok = {} };
+}
+
+fn injectDrained(
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    entries: []const InboxEntry,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+    consumed: *std.ArrayList([]u8),
+) Result(void) {
+    var failed = false;
+    for (entries) |entry| {
+        defer control.allocator.free(entry.text);
+        if (failed) continue;
+        const copy = allocator.dupe(u8, entry.text) catch {
+            failed = true;
+            continue;
+        };
+        switch (appendUserSteering(allocator, copy, history, gauge)) {
+            .ok => {},
+            .err => {
+                failed = true;
+                continue;
+            },
+        }
+        switch (trackConsumedCompletion(allocator, entry, consumed)) {
+            .ok => {},
+            .err => failed = true,
+        }
+    }
+    control.allocator.free(entries);
+    if (failed) return .{ .err = oomError() };
+    return .{ .ok = {} };
+}
+
+fn drainControl(
+    allocator: std.mem.Allocator,
+    control: ?*TurnControl,
+    history: *std.ArrayList(provider.Message),
+    gauge: *context.Gauge,
+    consumed: *std.ArrayList([]u8),
+) Result(usize) {
+    const ctl = control orelse return .{ .ok = 0 };
+    if (ctl.isCancelled()) return .{ .err = .Cancelled };
+    _ = ctl.takeInterrupt();
+    var appended: usize = 0;
+    while (ctl.popEntry(allocator)) |entry| {
+        switch (appendUserSteering(allocator, entry.text, history, gauge)) {
+            .ok => {},
+            .err => |e| return .{ .err = e },
+        }
+        switch (trackConsumedCompletion(allocator, entry, consumed)) {
+            .ok => {},
+            .err => |e| return .{ .err = e },
+        }
+        appended += 1;
+    }
+    return .{ .ok = appended };
+}
+
+/// Hand background completions consumed by an aborted turn back to the inbox so
+/// the unread path can deliver them again.
+fn requeueConsumedCompletions(control: ?*TurnControl, consumed: []const []u8) void {
+    const ctl = control orelse return;
+    for (consumed) |text| {
+        ctl.pushCompletion(text) catch return;
+    }
+}
+
+fn appendSyntheticToolResult(
+    allocator: std.mem.Allocator,
+    history: *std.ArrayList(provider.Message),
+    call: provider.ToolCall,
+    text: []const u8,
+) Result(void) {
+    const tool_role = allocator.dupe(u8, "tool") catch return .{ .err = oomError() };
+    const tool_content = allocator.dupe(u8, text) catch {
+        allocator.free(tool_role);
+        return .{ .err = oomError() };
+    };
+    const tool_id = allocator.dupe(u8, call.id) catch {
+        allocator.free(tool_role);
+        allocator.free(tool_content);
+        return .{ .err = oomError() };
+    };
+    history.append(allocator, .{
+        .role = tool_role,
+        .content = tool_content,
+        .tool_call_id = tool_id,
+    }) catch return .{ .err = oomError() };
+    return .{ .ok = {} };
+}
+
 fn applyReply(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -205,8 +512,12 @@ fn applyReply(
 ) Result(StepOutcome) {
     if (reply.tool_calls.len == 0) {
         const content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+        const assistant_role = allocator.dupe(u8, "assistant") catch {
+            allocator.free(content);
+            return .{ .err = oomError() };
+        };
         history.append(allocator, .{
-            .role = "assistant",
+            .role = assistant_role,
             .content = content,
         }) catch return .{ .err = oomError() };
         return .{ .ok = .Done };
@@ -217,13 +528,32 @@ fn applyReply(
         calls[idx] = call.clone(allocator) catch return .{ .err = oomError() };
     }
     const assistant_content = allocator.dupe(u8, reply.text) catch return .{ .err = oomError() };
+    const assistant_role = allocator.dupe(u8, "assistant") catch return .{ .err = oomError() };
     history.append(allocator, .{
-        .role = "assistant",
+        .role = assistant_role,
         .content = assistant_content,
         .tool_calls = calls,
     }) catch return .{ .err = oomError() };
 
+    var interrupted_tools = false;
     for (reply.tool_calls) |call| {
+        if (on_event.control) |ctl| {
+            if (ctl.isCancelled()) return .{ .err = .Cancelled };
+            if (interrupted_tools or ctl.interruptRequested()) {
+                interrupted_tools = true;
+                const synthetic = INTERRUPTED_TOOL_REASON;
+                switch (appendSyntheticToolResult(allocator, history, call, synthetic)) {
+                    .ok => {},
+                    .err => |e| return .{ .err = e },
+                }
+                if (!on_event.call(on_event.ctx, .{ .ToolSkipped = .{
+                    .id = call.id,
+                    .name = call.function.name,
+                    .reason = synthetic,
+                } })) return .{ .err = .Cancelled };
+                continue;
+            }
+        }
         const info = registry.callInfo(allocator, call) catch return .{ .err = oomError() };
         const call_event = Event{ .ToolCall = .{
             .id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() },
@@ -311,6 +641,9 @@ fn applyReply(
         } else {
             outcome = registry.execute(allocator, io, call) catch return .{ .err = oomError() };
         }
+        if (on_event.control) |ctl| {
+            if (ctl.interruptRequested()) interrupted_tools = true;
+        }
         var pending_todo = registry.takeTodoUpdate();
         defer if (pending_todo) |*list| list.deinit();
         if (!outcome.is_error) {
@@ -331,8 +664,9 @@ fn applyReply(
 
         const tool_content = allocator.dupe(u8, outcome.text) catch return .{ .err = oomError() };
         const tool_id = allocator.dupe(u8, call.id) catch return .{ .err = oomError() };
+        const tool_role = allocator.dupe(u8, "tool") catch return .{ .err = oomError() };
         history.append(allocator, .{
-            .role = "tool",
+            .role = tool_role,
             .content = tool_content,
             .tool_call_id = tool_id,
         }) catch return .{ .err = oomError() };
@@ -340,14 +674,42 @@ fn applyReply(
     return .{ .ok = .Continue };
 }
 
+const INTERRUPTED_TOOL_REASON: []const u8 = "Interrupted by a new message before this tool ran.";
+
+const PendingStreamTool = struct {
+    id: []u8,
+    name: []u8,
+};
+
 const StreamCtx = struct {
     allocator: std.mem.Allocator,
     on_event: EventCallback,
+    control: ?*TurnControl = null,
     oom: bool = false,
     streamed: bool = false,
+    /// Tool calls announced by the current provider stream that have not been
+    /// handled by `applyReply` yet.
+    pending_tools: std.ArrayList(PendingStreamTool) = .empty,
+
+    fn stopped(self: *const StreamCtx) bool {
+        if (self.control) |ctl| return ctl.isCancelled() or ctl.interruptRequested();
+        return false;
+    }
+
+    /// Drop the announced tool calls once the stream completed and handed them
+    /// to `applyReply`.
+    fn clearPending(self: *StreamCtx) void {
+        for (self.pending_tools.items) |pending| {
+            self.allocator.free(pending.id);
+            self.allocator.free(pending.name);
+        }
+        self.pending_tools.deinit(self.allocator);
+        self.pending_tools = .empty;
+    }
 
     fn call(raw: ?*anyopaque, kind: provider.StreamDelta, text: []const u8) bool {
         const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
+        if (self.stopped()) return false;
         const copy = self.allocator.dupe(u8, text) catch {
             self.oom = true;
             return false;
@@ -368,8 +730,21 @@ const StreamCtx = struct {
         };
         const name_copy = self.allocator.dupe(u8, name) catch {
             self.oom = true;
+            self.allocator.free(id_copy);
             return false;
         };
+        // Record the announcement before the stop check: a stream abandoned
+        // mid-way still has to retire every call it announced.
+        self.pending_tools.append(self.allocator, .{
+            .id = id_copy,
+            .name = name_copy,
+        }) catch {
+            self.oom = true;
+            self.allocator.free(id_copy);
+            self.allocator.free(name_copy);
+            return false;
+        };
+        if (self.stopped()) return false;
         self.streamed = true;
         return self.on_event.call(self.on_event.ctx, .{ .ToolPending = .{
             .id = id_copy,
@@ -377,6 +752,21 @@ const StreamCtx = struct {
         } });
     }
 };
+
+/// Retire tool calls announced by a stream that is being discarded so listeners
+/// do not keep them pending forever. Emits `ToolSkipped` only; no call/result
+/// events are produced for calls that never ran.
+fn skipPendingStreamTools(stream_ctx: *StreamCtx, on_event: EventCallback) Result(void) {
+    for (stream_ctx.pending_tools.items) |pending| {
+        if (!on_event.call(on_event.ctx, .{ .ToolSkipped = .{
+            .id = pending.id,
+            .name = pending.name,
+            .reason = INTERRUPTED_TOOL_REASON,
+        } })) return .{ .err = .Cancelled };
+    }
+    stream_ctx.clearPending();
+    return .{ .ok = {} };
+}
 
 fn retryDelayMs(cfg: config.ResolvedConfig, retry_number: u32) u64 {
     if (cfg.retry_base_ms == 0 or cfg.retry_max_ms == 0) return 0;
@@ -415,12 +805,38 @@ pub fn runTurn(
         std.mem.eql(u8, history.items[history.items.len - 1].role, "user")) 1 else 0;
     var overflow_recoveries: u64 = 0;
     var step: u64 = 0;
+    var restart = false;
     const max_steps = cfg.max_steps;
+    const previous_token = registry.cancel_token;
+    if (on_event.control) |ctl| registry.setCancelToken(ctl.cancelToken());
+    defer registry.setCancelToken(previous_token);
+    defer if (!on_event.keep_control_open) {
+        if (on_event.control) |ctl| ctl.close();
+    };
+    // Background completions folded into this turn's history. They are only
+    // dropped once the turn commits; an aborted turn requeues them so the
+    // unread path can deliver them again.
+    var consumed_completions: std.ArrayList([]u8) = .empty;
+    defer {
+        for (consumed_completions.items) |text| allocator.free(text);
+        consumed_completions.deinit(allocator);
+    }
+    var committed = false;
+    defer if (!committed) requeueConsumedCompletions(on_event.control, consumed_completions.items);
 
-    while (true) {
+    outer: while (true) {
+        switch (drainControl(allocator, on_event.control, &history, &local_gauge, &consumed_completions)) {
+            .ok => |drained| {
+                // Newly drained messages must survive the compaction below
+                // verbatim instead of being rolled into the summary.
+                if (drained > 0) carry_len += @intCast(drained);
+            },
+            .err => |e| return .{ .err = e },
+        }
         if (max_steps) |limit| {
             if (step >= limit) {
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                committed = true;
                 return .{ .ok = .{
                     .messages = msgs,
                     .usage = total_usage,
@@ -429,9 +845,10 @@ pub fn runTurn(
                 } };
             }
         }
-        if (step > 0) {
+        if (step > 0 or restart) {
             if (!on_event.call(on_event.ctx, .AssistantStart)) return .{ .err = .Cancelled };
         }
+        restart = false;
         if (context.shouldCompact(local_gauge, cfg.context_window)) {
             const cut = compactionCut(history.items.len, carry_len);
             if (cut > 0 and context.hasProgress(cut)) {
@@ -463,7 +880,8 @@ pub fn runTurn(
         var retries_used: u32 = 0;
         while (reply_slot == null) {
             const wire = wireMessages(allocator, history.items, system_prompt) catch return .{ .err = oomError() };
-            var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event };
+            var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event, .control = on_event.control };
+            defer stream_ctx.clearPending();
             const attempt = provider.streamChatWithToolsPartsHooks(
                 allocator,
                 cfg,
@@ -473,10 +891,26 @@ pub fn runTurn(
                 .{ .ctx = &stream_ctx, .call = StreamCtx.onToolStart },
             );
             switch (attempt) {
-                .ok => |reply| reply_slot = reply,
+                .ok => |reply| {
+                    stream_ctx.clearPending();
+                    reply_slot = reply;
+                },
                 .err => |err| {
                     if (stream_ctx.oom) return .{ .err = oomError() };
-                    if (isStreamStopped(err)) return .{ .err = .Cancelled };
+                    if (isStreamStopped(err)) {
+                        if (on_event.control) |ctl| {
+                            if (ctl.isCancelled()) return .{ .err = .Cancelled };
+                            if (ctl.interruptRequested() or ctl.hasMessages()) {
+                                switch (skipPendingStreamTools(&stream_ctx, on_event)) {
+                                    .ok => {},
+                                    .err => |e| return .{ .err = e },
+                                }
+                                restart = true;
+                                continue :outer;
+                            }
+                        }
+                        return .{ .err = .Cancelled };
+                    }
                     if (provider.isContextOverflow(err) and overflow_recoveries < 1) {
                         const cut = compactionCut(history.items.len, carry_len);
                         if (cut > 0 and context.hasProgress(cut)) {
@@ -502,6 +936,7 @@ pub fn runTurn(
                                     local_gauge = compacted.gauge;
                                     total_usage = compacted.usage;
                                     retries_used = 0;
+                                    if (!on_event.call(on_event.ctx, .AssistantStart)) return .{ .err = .Cancelled };
                                     continue;
                                 },
                             }
@@ -533,9 +968,28 @@ pub fn runTurn(
             .err => |e| return .{ .err = e },
         };
         local_gauge.append(history.items[before_len..]);
+        if (on_event.round) |round| {
+            if (!round.call(round.ctx, history.items)) return .{ .err = .Cancelled };
+        }
         switch (outcome) {
             .Done => {
+                if (on_event.control) |ctl| {
+                    const drained = if (on_event.keep_control_open)
+                        ctl.drainMessages() catch return .{ .err = oomError() }
+                    else
+                        ctl.closeOrDrain() catch return .{ .err = oomError() };
+                    if (drained.len > 0) {
+                        switch (injectDrained(allocator, ctl, drained, &history, &local_gauge, &consumed_completions)) {
+                            .ok => {},
+                            .err => |e| return .{ .err = e },
+                        }
+                        carry_len = @intCast(drained.len);
+                        restart = true;
+                        continue :outer;
+                    }
+                }
                 const msgs = history.toOwnedSlice(allocator) catch return .{ .err = oomError() };
+                committed = true;
                 return .{ .ok = .{
                     .messages = msgs,
                     .usage = total_usage,
@@ -695,6 +1149,7 @@ const Recorder = struct {
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .Notice => |e| return self.push("notice:{s}", .{e.text}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -803,6 +1258,7 @@ const DetailedCtx = struct {
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
             .Notice => |e| return self.push("notice:{s}", .{e.text}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
             .ToolPending, .CompactionStarted, .CompactionDone => return true,
         }
     }
@@ -1561,6 +2017,187 @@ test "agent run_turn auto-compacts after a tool round and appends a continue pro
     try expectContains(final_sent, context.CONTINUE_PROMPT);
 }
 
+const ToolSteerCompactCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    final_body: []const u8,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *ToolSteerCompactCtx, comptime fmt: []const u8, args: anytype) bool {
+        const s = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, s) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *ToolSteerCompactCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| return self.push("pending:{s}:{s}", .{ e.id, e.name }),
+            .ToolResult => |e| {
+                if (!self.push("result:{s}", .{e.text})) return false;
+                self.control.pushMessage("steer one", false) catch return false;
+                self.control.pushMessage("steer two", false) catch return false;
+                return true;
+            },
+            .CompactionStarted => {
+                if (!self.push("started", .{})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost(
+                    "/v1/chat/completions",
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Summary\"}}]}\n\ndata: [DONE]\n\n",
+                );
+                return true;
+            },
+            .CompactionDone => |e| {
+                if (!self.push("done:{s}", .{e.summary})) return false;
+                http_client.stubClearRoutes();
+                http_client.stubOnPost("/v1/chat/completions", 200, self.final_body);
+                return true;
+            },
+            else => return true,
+        }
+    }
+};
+
+test "agent run_turn keeps drained steering messages out of the compaction summary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"content":"checking"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_body);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = ToolSteerCompactCtx{ .allocator = arena, .control = &control, .final_body = final_body };
+    var cb = callbackFor(ToolSteerCompactCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("steer one", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("steer two", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[4].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, "printf out");
+    try expectNotContains(summary_sent, "steer one");
+    try expectNotContains(summary_sent, "steer two");
+    const final_sent = requestBody(sent[2]);
+    try expectContains(final_sent, context.SUMMARY_QUESTION);
+    try expectContains(final_sent, "steer one");
+    try expectContains(final_sent, "steer two");
+}
+
+const MultiFollowUpCtx = struct {
+    control: *TurnControl,
+
+    fn onEvent(self: *MultiFollowUpCtx, ev: Event) bool {
+        if (ev == .Delta and std.mem.eql(u8, ev.Delta.text, "first")) {
+            self.control.pushMessage("follow one", false) catch return false;
+            self.control.pushMessage("follow two", false) catch return false;
+        }
+        return true;
+    }
+};
+
+test "agent run_turn keeps multiple messages drained after a reply out of the summary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const summary_body =
+        \\data: {"choices":[{"delta":{"content":"Summary"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"second"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, summary_body, second_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    var cfg = testConfig();
+    cfg.context_window = 4096;
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = MultiFollowUpCtx{ .control = &control };
+    var cb = callbackFor(MultiFollowUpCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings(context.SUMMARY_QUESTION, outcome.messages[0].content);
+    try std.testing.expectEqualStrings("Summary", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("follow one", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("follow two", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("second", outcome.messages[4].content);
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 3), sent.len);
+    const summary_sent = requestBody(sent[1]);
+    try expectContains(summary_sent, "hello");
+    try expectNotContains(summary_sent, "follow one");
+    try expectNotContains(summary_sent, "follow two");
+    const final_sent = requestBody(sent[2]);
+    try expectContains(final_sent, context.SUMMARY_QUESTION);
+    try expectContains(final_sent, "follow one");
+    try expectContains(final_sent, "follow two");
+}
+
 test "agent run_turn recovers once from a context overflow" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1963,6 +2600,7 @@ const PendingCtx = struct {
             .Delta => |e| return self.push("delta:{s}", .{e.text}),
             .AssistantStart => return self.push("start", .{}),
             .TodoList => |e| return self.push("todos:{d}", .{e.items.len}),
+            .ToolSkipped => |e| return self.push("skipped:{s}", .{e.id}),
             .ThinkingDelta, .CompactionStarted, .CompactionDone, .Notice => return true,
         }
     }
@@ -1971,6 +2609,70 @@ const PendingCtx = struct {
         return callbackFor(PendingCtx, self);
     }
 };
+
+test "agent run_turn drains messages queued during the final stream and closes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const first_body =
+        \\data: {"choices":[{"delta":{"content":"first"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const second_body =
+        \\data: {"choices":[{"delta":{"content":"second"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ first_body, second_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    const Ctx = struct {
+        control: *TurnControl,
+        fn onEvent(self: *@This(), ev: Event) bool {
+            if (ev == .Delta and std.mem.eql(u8, ev.Delta.text, "first")) {
+                self.control.pushMessage("follow up", false) catch return false;
+            }
+            return true;
+        }
+    };
+    var ctx = Ctx{ .control = &control };
+    const cb = EventCallback{
+        .ctx = &ctx,
+        .call = struct {
+            fn call(raw: ?*anyopaque, ev: Event) bool {
+                const self: *Ctx = @ptrCast(@alignCast(raw.?));
+                return self.onEvent(ev);
+            }
+        }.call,
+        .control = &control,
+    };
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), http_client.stubRequestCount());
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+    try std.testing.expectEqualStrings("first", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("follow up", outcome.messages[2].content);
+    try std.testing.expectEqualStrings("second", outcome.messages[3].content);
+    try std.testing.expectError(error.TurnClosed, control.pushMessage("late", false));
+}
 
 test "agent run_turn emits ToolPending before ToolCall" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2016,6 +2718,247 @@ test "agent run_turn emits ToolPending before ToolCall" {
     try std.testing.expectEqualStrings("start", ctx.events.items[3]);
     try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
     try std.testing.expectEqual(@as(usize, 4), outcome.messages.len);
+}
+
+const SteerFirstCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *SteerFirstCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *SteerFirstCtx, ev: Event) bool {
+        switch (ev) {
+            .Delta => |e| {
+                if (!self.push("delta:{s}", .{e.text})) return false;
+                if (std.mem.eql(u8, e.text, "ab")) self.control.pushMessage("steer", true) catch {};
+                return true;
+            },
+            .AssistantStart => return self.push("start", .{}),
+            else => return true,
+        }
+    }
+};
+
+const SteeredParallelCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+    fn push(self: *SteeredParallelCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+    fn onEvent(self: *SteeredParallelCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| return self.push("pending:{s}:{s}", .{ e.id, e.name }),
+            .ToolCall => |e| {
+                if (std.mem.eql(u8, e.id, "c1")) self.control.pushMessage("steer", true) catch {};
+                return self.push("call:{s}:{s}:{s}", .{ e.id, e.name, e.summary });
+            },
+            .ToolResult => |e| return self.push("result:{s}:{s}", .{ e.id, e.text }),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}:{s}", .{ e.id, e.name, e.reason }),
+            else => return true,
+        }
+    }
+};
+test "agent run_turn emits ToolSkipped for an interrupted sibling tool call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"printf two\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteeredParallelCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteeredParallelCtx, &ctx);
+    cb.control = &control;
+    _ = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqualStrings("pending:c1:bash", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("pending:c2:bash", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("call:c1:bash:printf out", ctx.events.items[2]);
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[3], "result:c1:"));
+    try std.testing.expect(std.mem.startsWith(u8, ctx.events.items[4], "skipped:c2:bash:"));
+    var c2_results: usize = 0;
+    for (ctx.events.items) |ev| {
+        if (std.mem.startsWith(u8, ev, "result:c2:")) c2_results += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), c2_results);
+}
+
+const SteerPendingCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *SteerPendingCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *SteerPendingCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| {
+                if (!self.push("pending:{s}:{s}", .{ e.id, e.name })) return false;
+                if (std.mem.eql(u8, e.id, "c1")) self.control.pushMessage("steer", true) catch {};
+                return true;
+            },
+            .ToolCall => |e| return self.push("call:{s}:{s}", .{ e.id, e.name }),
+            .ToolResult => |e| return self.push("result:{s}", .{e.id}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
+            .AssistantStart => return self.push("start", .{}),
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            else => return true,
+        }
+    }
+};
+
+test "agent run_turn emits ToolSkipped for tools of an interrupted stream" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"printf two\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteerPendingCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteerPendingCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    // Both announced calls are retired with ToolSkipped, never executed, and
+    // the replacement stream still runs.
+    try std.testing.expectEqual(@as(usize, 5), ctx.events.items.len);
+    try std.testing.expectEqualStrings("pending:c1:bash", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("skipped:c1:Interrupted by a new message before this tool ran.", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("skipped:c2:Interrupted by a new message before this tool ran.", ctx.events.items[2]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[3]);
+    try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
+    for (ctx.events.items) |ev| {
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "call:"));
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "result:"));
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "pending:c2:"));
+    }
+    try std.testing.expectEqual(@as(usize, 3), outcome.messages.len);
+    try std.testing.expectEqualStrings("run", outcome.messages[0].content);
+    try std.testing.expectEqualStrings("steer", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[2].content);
+}
+
+test "agent run_turn emits AssistantStart when steering restarts the first stream" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const aborted_body =
+        \\data: {"choices":[{"delta":{"content":"ab"}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"cd"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"new"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ aborted_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "hello" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteerFirstCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteerFirstCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 3), ctx.events.items.len);
+    try std.testing.expectEqualStrings("delta:ab", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("delta:new", ctx.events.items[2]);
+    try std.testing.expectEqual(@as(usize, 3), outcome.messages.len);
+    try std.testing.expectEqualStrings("steer", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("new", outcome.messages[2].content);
 }
 
 test "agent run_turn retries 5xx only when nothing streamed" {
@@ -2461,4 +3404,160 @@ test "agent plan mode runs plan_write and treats user tools as opaque" {
     try history3.append(arena, .{ .role = "user", .content = "use tool" });
     _ = try expectOk(StepOutcome, applyReply(arena, io, &registry, &history3, user_reply, ignore.callback()));
     try std.testing.expectEqualStrings("user tool ran", history3.items[2].content);
+}
+
+test "agent TurnControl cancel hook fires for cancel and interrupt until cleared" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Hook = struct {
+        count: usize = 0,
+        interrupt_only: bool = false,
+        fn fire(ctx: ?*anyopaque, interrupt_only: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.interrupt_only = interrupt_only;
+        }
+    };
+    var hook = Hook{};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    control.setCancelHook(.{ .ctx = &hook, .call = Hook.fire });
+    control.cancel();
+    try std.testing.expectEqual(@as(usize, 1), hook.count);
+    try std.testing.expect(!hook.interrupt_only);
+    control.pushMessage("interrupt now", true) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
+    try std.testing.expect(hook.interrupt_only);
+    control.setCancelHook(null);
+    control.cancel();
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
+    control.pushMessage("after clear", true) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), hook.count);
+}
+
+const CompletionCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    completion: []const u8,
+    next_status: u16,
+    next_body: []const u8,
+    switched: bool = false,
+
+    fn onEvent(self: *CompletionCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolResult => {
+                self.control.pushCompletion(self.completion) catch return false;
+                if (!self.switched) {
+                    http_client.stubClearRoutes();
+                    http_client.stubOnPost("/v1/chat/completions", self.next_status, self.next_body);
+                    self.switched = true;
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+};
+
+const tool_round_body =
+    \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+    \\
+    \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+    \\
+    \\data: [DONE]
+    \\
+;
+
+test "agent run_turn requeues a consumed background completion when the turn fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_round_body);
+
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    var ctx = CompletionCtx{
+        .allocator = arena,
+        .control = &control,
+        .completion = "Background task t-1 (bg) finished:\nanswer",
+        .next_status = 503,
+        .next_body = "down",
+    };
+    var cb = callbackFor(CompletionCtx, &ctx);
+    cb.control = &control;
+    const res = runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    );
+    const failed = switch (res) {
+        .ok => false,
+        .err => |err| switch (err) {
+            .Provider => true,
+            .Cancelled => false,
+        },
+    };
+    try std.testing.expect(failed);
+    // The completion was folded into the follow-up request before it failed.
+    const sent = http_client.stubRequests();
+    try std.testing.expectEqual(@as(usize, 2), sent.len);
+    try expectContains(requestBody(sent[1]), "Background task t-1 (bg) finished");
+    // The aborted turn hands it back for delivery instead of losing it.
+    const unread = try control.takeUnread();
+    try std.testing.expectEqual(@as(usize, 1), unread.len);
+    try std.testing.expectEqual(InboxKind.completion, unread[0].kind);
+    try std.testing.expectEqualStrings("Background task t-1 (bg) finished:\nanswer", unread[0].text);
+}
+
+test "agent run_turn commits a consumed background completion without requeueing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+    http_client.stubOnPost("/v1/chat/completions", 200, tool_round_body);
+
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    defer control.deinit();
+    var ctx = CompletionCtx{
+        .allocator = arena,
+        .control = &control,
+        .completion = "Background task t-2 (bg) finished:\ncommitted",
+        .next_status = 200,
+        .next_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n",
+    };
+    var cb = callbackFor(CompletionCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    try std.testing.expectEqual(@as(usize, 5), outcome.messages.len);
+    try std.testing.expectEqualStrings("Background task t-2 (bg) finished:\ncommitted", outcome.messages[3].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[4].content);
+    const unread = try control.takeUnread();
+    try std.testing.expectEqual(@as(usize, 0), unread.len);
+    try std.testing.expectError(error.TurnClosed, control.pushCompletion("late"));
 }

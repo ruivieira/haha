@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sub-agents via the embedded `task` tool with `description`, `prompt`, `subagent_type` (`research` default / `general`), optional `output_schema`, `background`, `resume`, and option-gated `model_tier`/`model` fields. Supporting embedded tools `task_message` (queued/interrupt steering) and `task_stop` are registered main-only.
+- Tool and prompt-hint audiences (`main`, `research_sub`, `general_sub`, `sub`, `model`, `all`) with filtering of definitions, lookup/execution, and hints; `plan_write` and task tools are main-only, while research/general keep `bash`, `skill`, and `todo_write` (documented research/bash caveat).
+- Parallel per-task Janet runtimes: each registry VM is portable across threads via saved VM snapshots with thread-local execution, targeted per-VM interrupts, and cooperative cancellation including cancellable child-process polling in `haha/run`.
+- Sub-agent runtime with per-role system prompts, structured-output `structured_output` tool and JSON-Schema subset validator (`src/schema.zig`), schema/validation nudge retries, stats, atomic checkpoints saved per round (`src/checkpoint.zig`), resume, claim checks, and `keep_days` expiry.
+- Per-chat `TaskManager` (`src/tasks.zig`) with foreground/background execution, `max_concurrent` semaphore queueing, foreground detach to background, task status/event/result sinks, and permission-broker hooks; shared permission manager across parent and sub-agent threads with locked session/config rule mutations.
+- Turn control (`agent.TurnControl`) with cancellation, interruption, and steering-message injection after tool rounds; tool results and compaction preserve message ownership for checkpoints.
+- TUI task UI (`src/task_ui.zig`): `/tasks` and `Ctrl+X` picker, running-first rows with status/duration/type/stats and `Ctrl+R` filter, per-task transcript tabs with streaming entries, per-task steering input, `Ctrl+S` stop, `Ctrl+D` delete, `Ctrl+B` detach, `N tasks · Ctrl+X` hint, ticker redraw while tasks run, and quit confirmation with running tasks.
+- Multi-request TUI permission broker routing concurrent worker/task asks by id, task-labelled permission prompts, and background result delivery (inject into active turn, start new turn when idle, queue otherwise).
+- Line-mode task support: foreground task tool execution, background result drains between lines/after input ends, `/tasks` snapshot output, and unattended denial preserved.
+- Live sub-agent rows in the parent transcript (`[subagents] live`, default true): for running/queued tasks, a `task>` header plus up to `live_lines` (1..12, default 3) most recent activity rows are appended to the transcript tail, update on task events, and disappear on completion.
+- New `[subagents]` table in `providers.toml` (`max_concurrent`, `keep_days`, `live`, `live_lines`, `allow_background`, `allow_model`, `allow_model_tier`, `default_tier`) with validation, model tier resolution/capping, reusable `resolveModel`, and exact-model gating.
+- Offline tests for audiences, schema validation, checkpoints, model tier resolution, sub-agent execution/nudges/steering/permissions, task manager lifecycle/semaphore/detach/stop/resume/expiry, permission broker, TUI task state/background delivery, and line-mode task flows.
+
+### Changed
+
+- Embedded tool load order is now `bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, `task_stop`; embedded tool count/order tests were updated.
+- `Registry` now shares a parent permission manager pointer instead of always initializing its own, with mutex-protected `allowAlways` and `describe` snapshots.
+- TUI quit (Esc/Ctrl+C) asks for a second press while sub-agent tasks are running, then stops them.
+- Sub-agent checkpoints are scoped to a persistent per-workspace chat id derived from the working directory instead of `default`, so restarts keep listing and resuming that workspace's checkpoints; concurrent chats in the same workspace share checkpoint files, but each chat has its own task manager so live task state and controls are not shared, while abandoned workspaces' checkpoints still expire via `keep_days`.
+
+### Fixed
+
+- Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
+- Shutting down the task manager (process exit or failure teardown) no longer marks running sub-agent tasks as intentional user stops: it cancels them, preserves their checkpoints for resume, and delivers a failed completion result.
+- Task tabs accept steering while the parent prompt is locked and keep their scrollback across new events; delayed status events no longer revive completed live rows, and `allow_background = false` blocks `Ctrl+B`/detach.
+- Hardened sub-agent state and tooling: bounded workspace checkpoint directory names, saturated `keep_days` expiry arithmetic, cancellation-safe permission registration, race-free task receipt/status snapshots, stream-read error reporting in `haha/run`, reserved `structured_output` tool name, no idle steering interrupt leakage into later Janet operations, and turn controllers that stay open across sub-agent nudge rounds.
+- Additional sub-agent review fixes: drained steering survives compaction and interrupted streams retire announced tools with `ToolSkipped`, consumed background completions are requeued when a turn fails, `/clear` is refused while a parent turn runs, revised resumes ignore stale structured capture, `task` results report a `resumable` flag and gate the resume hint on it, and task stop/shutdown/expiry races, checkpoint cleanup, Janet active-interrupt expiry, and partial checkpoint decode leaks were fixed.
+
+
 ## [0.0.3] - 2027-01-01
 
 ### Added

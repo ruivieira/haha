@@ -26,6 +26,17 @@ pub const SkillsConfig = struct {
     preset: skill_model.Preset = .catalog,
 };
 
+pub const SubagentConfig = struct {
+    max_concurrent: u32 = 8,
+    keep_days: i64 = 7,
+    live: bool = true,
+    live_lines: u32 = 3,
+    allow_background: bool = true,
+    allow_model: bool = false,
+    allow_model_tier: bool = true,
+    default_tier: ?[]const u8 = null,
+};
+
 pub const ModelEntry = struct {
     id: []const u8,
     tier: []const u8,
@@ -63,6 +74,8 @@ pub const ResolvedConfig = struct {
     retry_max_ms: u64 = DEFAULT_RETRY_MAX_MS,
     skills: SkillsConfig = .{},
     permissions: permissions.Config = .{},
+    subagents: SubagentConfig = .{},
+    providers: []const ProviderEntry = &.{},
 };
 
 pub const KeyResolution = struct {
@@ -284,6 +297,247 @@ pub fn parse_skills(allocator: std.mem.Allocator, text: []const u8) Result(Skill
         return .{ .ok = .{ .preset = preset } };
     }
     return .{ .ok = .{} };
+}
+
+pub fn parse_subagents(allocator: std.mem.Allocator, text: []const u8) Result(SubagentConfig) {
+    const doc = switch (toml.parse(allocator, text)) {
+        .ok => |v| v,
+        .err => |e| {
+            const msg = std.fmt.allocPrint(allocator, "invalid providers.toml: {s}", .{e}) catch
+                return .{ .err = "out of memory" };
+            return .{ .err = msg };
+        },
+    };
+    const entries = switch (doc) {
+        .table => |entries| entries,
+        else => return .{ .err = "invalid providers.toml: root is not a table" },
+    };
+    var cfg = SubagentConfig{};
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.key, "subagents")) continue;
+        const table = switch (entry.value) {
+            .table => entry.value,
+            else => continue,
+        };
+        if (table.get("max_concurrent")) |v| {
+            const n = switch (v) {
+                .integer => |i| i,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] max_concurrent: expected a positive integer", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+            if (n < 1 or n > std.math.maxInt(u32)) {
+                const msg = std.fmt.allocPrint(allocator, "invalid [subagents] max_concurrent: must be at least 1", .{}) catch return .{ .err = "out of memory" };
+                return .{ .err = msg };
+            }
+            cfg.max_concurrent = @intCast(n);
+        }
+        if (table.get("keep_days")) |v| {
+            const n = switch (v) {
+                .integer => |i| i,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] keep_days: expected an integer >= -1", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+            if (n < -1) {
+                const msg = std.fmt.allocPrint(allocator, "invalid [subagents] keep_days: must be at least -1", .{}) catch return .{ .err = "out of memory" };
+                return .{ .err = msg };
+            }
+            cfg.keep_days = n;
+        }
+        if (table.get("live")) |v| {
+            cfg.live = switch (v) {
+                .boolean => |b| b,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] live: expected a boolean", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+        }
+        if (table.get("live_lines")) |v| {
+            const n = switch (v) {
+                .integer => |i| i,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] live_lines: expected an integer between 1 and 12", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+            if (n < 1 or n > 12) {
+                const msg = std.fmt.allocPrint(allocator, "invalid [subagents] live_lines: expected an integer between 1 and 12", .{}) catch return .{ .err = "out of memory" };
+                return .{ .err = msg };
+            }
+            cfg.live_lines = @intCast(n);
+        }
+        if (table.get("allow_background")) |v| {
+            cfg.allow_background = switch (v) {
+                .boolean => |b| b,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] allow_background: expected a boolean", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+        }
+        if (table.get("allow_model")) |v| {
+            cfg.allow_model = switch (v) {
+                .boolean => |b| b,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] allow_model: expected a boolean", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+        }
+        if (table.get("allow_model_tier")) |v| {
+            cfg.allow_model_tier = switch (v) {
+                .boolean => |b| b,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] allow_model_tier: expected a boolean", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+        }
+        if (table.get("default_tier")) |v| {
+            const raw = switch (v) {
+                .string => |str| str,
+                else => {
+                    const msg = std.fmt.allocPrint(allocator, "invalid [subagents] default_tier: expected one of strong, medium, weak", .{}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                },
+            };
+            if (parseTier(raw) == null) {
+                const msg = std.fmt.allocPrint(allocator, "invalid [subagents] default_tier: unknown tier '{s}' (expected one of strong, medium, weak)", .{raw}) catch return .{ .err = "out of memory" };
+                return .{ .err = msg };
+            }
+            cfg.default_tier = allocator.dupe(u8, raw) catch return .{ .err = "out of memory" };
+        }
+        return .{ .ok = cfg };
+    }
+    return .{ .ok = cfg };
+}
+
+pub const Tier = enum { weak, medium, strong };
+
+pub fn parseTier(raw_: []const u8) ?Tier {
+    const raw = trim(raw_);
+    if (eq_ci(raw, "weak")) return .weak;
+    if (eq_ci(raw, "medium")) return .medium;
+    if (eq_ci(raw, "strong")) return .strong;
+    return null;
+}
+
+pub fn tierName(tier: Tier) []const u8 {
+    return switch (tier) {
+        .weak => "weak",
+        .medium => "medium",
+        .strong => "strong",
+    };
+}
+
+fn tierRank(tier: Tier) u2 {
+    return switch (tier) {
+        .weak => 0,
+        .medium => 1,
+        .strong => 2,
+    };
+}
+
+fn parentModelTier(providers: []const ProviderEntry, parent_spec: []const u8) ?Tier {
+    const trimmed = trim(parent_spec);
+    const slash = std.mem.findScalar(u8, trimmed, '/') orelse return null;
+    if (slash == 0 or slash + 1 >= trimmed.len) return null;
+    const slug = trimmed[0..slash];
+    const model_id = trimmed[slash + 1 ..];
+    for (providers) |p| {
+        if (!std.mem.eql(u8, p.slug, slug)) continue;
+        for (p.models) |m| {
+            if (std.mem.eql(u8, m.id, model_id)) {
+                return parseTier(m.tier) orelse .medium;
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Resolve the model spec for a sub-agent from its requested tier or exact
+/// model spec. Tier order is strong > medium > weak; the requested tier is
+/// capped at the parent model's tier when known.
+pub fn resolveTier(
+    allocator: std.mem.Allocator,
+    providers: []const ProviderEntry,
+    parent_spec: []const u8,
+    cfg: SubagentConfig,
+    requested_tier: ?[]const u8,
+    requested_model: ?[]const u8,
+) Result([]const u8) {
+    if (requested_model) |raw_model| {
+        const spec = trim(raw_model);
+        if (spec.len > 0) {
+            if (!cfg.allow_model) {
+                return .{ .err = "exact model selection is disabled for subagents (set allow_model = true in [subagents])" };
+            }
+            const parts = switch (split_spec(allocator, spec)) {
+                .ok => |p| p,
+                .err => |e| return .{ .err = e },
+            };
+            const provider = switch (find_provider(allocator, providers, parts.slug)) {
+                .ok => |p| p,
+                .err => |e| return .{ .err = e },
+            };
+            if (provider.models.len > 0) {
+                var known = false;
+                for (provider.models) |m| {
+                    if (std.mem.eql(u8, m.id, parts.model_id)) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known and !std.mem.eql(u8, trim(provider.default_model), spec)) {
+                    const msg = std.fmt.allocPrint(allocator, "unknown model '{s}' for provider '{s}'", .{ parts.model_id, parts.slug }) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                }
+            }
+            return .{ .ok = allocator.dupe(u8, spec) catch return .{ .err = "out of memory" } };
+        }
+    }
+    var desired: ?Tier = null;
+    if (cfg.allow_model_tier) {
+        if (requested_tier) |raw_tier| {
+            if (trim(raw_tier).len > 0) {
+                desired = parseTier(raw_tier) orelse {
+                    const msg = std.fmt.allocPrint(allocator, "invalid model_tier '{s}' (expected strong, medium, or weak)", .{raw_tier}) catch return .{ .err = "out of memory" };
+                    return .{ .err = msg };
+                };
+            }
+        }
+    }
+    if (desired == null) {
+        if (cfg.default_tier) |raw_default| {
+            desired = parseTier(raw_default) orelse {
+                const msg = std.fmt.allocPrint(allocator, "invalid default_tier '{s}' (expected strong, medium, or weak)", .{raw_default}) catch return .{ .err = "out of memory" };
+                return .{ .err = msg };
+            };
+        }
+    }
+    if (desired == null) {
+        return .{ .ok = allocator.dupe(u8, trim(parent_spec)) catch return .{ .err = "out of memory" } };
+    }
+    var target = desired.?;
+    if (parentModelTier(providers, parent_spec)) |parent_tier| {
+        if (tierRank(target) > tierRank(parent_tier)) target = parent_tier;
+    }
+    for (providers) |p| {
+        for (p.models) |m| {
+            if (parseTier(m.tier)) |mt| {
+                if (mt == target) {
+                    return join_model_spec(allocator, p.slug, m.id);
+                }
+            }
+        }
+    }
+    const msg = std.fmt.allocPrint(allocator, "no model configured with tier '{s}'", .{tierName(target)}) catch return .{ .err = "out of memory" };
+    return .{ .err = msg };
 }
 
 // ---------------------------------------------------------------------------
@@ -735,58 +989,16 @@ fn read_optional(
     }
 }
 
-pub fn resolve(
+/// Resolve a provider/model spec into a complete model configuration. Used by
+/// both the main resolve path and sub-agent model selection.
+pub fn resolveModel(
     allocator: std.mem.Allocator,
+    providers: []const ProviderEntry,
     env: test_support.Env,
     fs: test_support.Fs,
-    model_arg: ?[]const u8,
-    max_steps: ?u64,
+    state_dir: []const u8,
+    spec: []const u8,
 ) Result(ResolvedConfig) {
-    const paths = switch (resolve_paths(allocator, env)) {
-        .ok => |p| p,
-        .err => |e| return .{ .err = e },
-    };
-
-    const providers_path = std.fs.path.join(allocator, &.{ paths.config_dir, "providers.toml" }) catch
-        return .{ .err = "out of memory" };
-    const providers_text = switch (read_optional(allocator, fs, providers_path)) {
-        .ok => |v| v,
-        .err => |e| return .{ .err = e },
-    };
-    var providers: []const ProviderEntry = &[_]ProviderEntry{};
-    var skills_cfg = SkillsConfig{};
-    if (providers_text) |text| {
-        providers = switch (parse_providers(allocator, text)) {
-            .ok => |p| p,
-            .err => |e| return .{ .err = e },
-        };
-        skills_cfg = switch (parse_skills(allocator, text)) {
-            .ok => |c| c,
-            .err => |e| return .{ .err = e },
-        };
-    }
-
-    const permissions_cfg = switch (permissions_config.load(allocator, fs, paths.config_dir)) {
-        .ok => |c| c,
-        .err => |e| return .{ .err = e },
-    };
-
-    const model_path = std.fs.path.join(allocator, &.{ paths.state_dir, "model" }) catch
-        return .{ .err = "out of memory" };
-    const model_text = switch (read_optional(allocator, fs, model_path)) {
-        .ok => |v| v,
-        .err => |e| return .{ .err = e },
-    };
-    var state_model: ?[]const u8 = null;
-    if (model_text) |text| {
-        const trimmed = trim(text);
-        if (trimmed.len > 0) state_model = trimmed;
-    }
-
-    const spec = switch (select_model_spec(allocator, model_arg, state_model, providers)) {
-        .ok => |v| v,
-        .err => |e| return .{ .err = e },
-    };
     const parts = switch (split_spec(allocator, spec)) {
         .ok => |v| v,
         .err => |e| return .{ .err = e },
@@ -817,7 +1029,7 @@ pub fn resolve(
         .err => |e| return .{ .err = e },
     };
 
-    const auth_dir = std.fs.path.join(allocator, &.{ paths.state_dir, "auth" }) catch
+    const auth_dir = std.fs.path.join(allocator, &.{ state_dir, "auth" }) catch
         return .{ .err = "out of memory" };
     const auth_file = std.fmt.allocPrint(allocator, "{s}.json", .{parts.slug}) catch
         return .{ .err = "out of memory" };
@@ -842,20 +1054,87 @@ pub fn resolve(
     return .{ .ok = .{
         .slug = parts.slug,
         .model_id = parts.model_id,
-        .model_spec = spec,
+        .model_spec = allocator.dupe(u8, trim(spec)) catch return .{ .err = "out of memory" },
         .protocol = provider.protocol,
         .base_url = base_url,
         .api_key = key.key,
         .api_key_source = key.source,
         .headers = headers,
         .context_window = context_window,
-        .max_steps = max_steps,
+        .max_steps = null,
         .max_retries = provider.max_retries,
         .retry_base_ms = provider.retry_base_ms,
         .retry_max_ms = provider.retry_max_ms,
-        .skills = skills_cfg,
-        .permissions = permissions_cfg,
     } };
+}
+
+pub fn resolve(
+    allocator: std.mem.Allocator,
+    env: test_support.Env,
+    fs: test_support.Fs,
+    model_arg: ?[]const u8,
+    max_steps: ?u64,
+) Result(ResolvedConfig) {
+    const paths = switch (resolve_paths(allocator, env)) {
+        .ok => |p| p,
+        .err => |e| return .{ .err = e },
+    };
+
+    const providers_path = std.fs.path.join(allocator, &.{ paths.config_dir, "providers.toml" }) catch
+        return .{ .err = "out of memory" };
+    const providers_text = switch (read_optional(allocator, fs, providers_path)) {
+        .ok => |v| v,
+        .err => |e| return .{ .err = e },
+    };
+    var providers: []const ProviderEntry = &[_]ProviderEntry{};
+    var skills_cfg = SkillsConfig{};
+    var subagents_cfg = SubagentConfig{};
+    if (providers_text) |text| {
+        providers = switch (parse_providers(allocator, text)) {
+            .ok => |p| p,
+            .err => |e| return .{ .err = e },
+        };
+        skills_cfg = switch (parse_skills(allocator, text)) {
+            .ok => |c| c,
+            .err => |e| return .{ .err = e },
+        };
+        subagents_cfg = switch (parse_subagents(allocator, text)) {
+            .ok => |c| c,
+            .err => |e| return .{ .err = e },
+        };
+    }
+
+    const permissions_cfg = switch (permissions_config.load(allocator, fs, paths.config_dir)) {
+        .ok => |c| c,
+        .err => |e| return .{ .err = e },
+    };
+
+    const model_path = std.fs.path.join(allocator, &.{ paths.state_dir, "model" }) catch
+        return .{ .err = "out of memory" };
+    const model_text = switch (read_optional(allocator, fs, model_path)) {
+        .ok => |v| v,
+        .err => |e| return .{ .err = e },
+    };
+    var state_model: ?[]const u8 = null;
+    if (model_text) |text| {
+        const trimmed = trim(text);
+        if (trimmed.len > 0) state_model = trimmed;
+    }
+
+    const spec = switch (select_model_spec(allocator, model_arg, state_model, providers)) {
+        .ok => |v| v,
+        .err => |e| return .{ .err = e },
+    };
+    var cfg = switch (resolveModel(allocator, providers, env, fs, paths.state_dir, spec)) {
+        .ok => |v| v,
+        .err => |e| return .{ .err = e },
+    };
+    cfg.max_steps = max_steps;
+    cfg.skills = skills_cfg;
+    cfg.permissions = permissions_cfg;
+    cfg.subagents = subagents_cfg;
+    cfg.providers = providers;
+    return .{ .ok = cfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -1700,4 +1979,149 @@ test "resolve loads permissions.toml from config dir and keeps faults non-fatal"
     try memfs.writeText("/home/rui/.config/haha/permissions.toml", "default = [\n");
     const bad = try unwrapErr(ResolvedConfig, resolve(arena, env, memfs.fs(), null, null));
     try expectContains(bad, "invalid permissions.toml:");
+}
+
+test "subagents config parses defaults and validates values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const defaults = try unwrapOk(SubagentConfig, parse_subagents(a, ""));
+    try std.testing.expectEqual(@as(u32, 8), defaults.max_concurrent);
+    try std.testing.expectEqual(@as(i64, 7), defaults.keep_days);
+    try std.testing.expect(defaults.live);
+    try std.testing.expectEqual(@as(u32, 3), defaults.live_lines);
+    try std.testing.expect(defaults.allow_background);
+    try std.testing.expect(!defaults.allow_model);
+    try std.testing.expect(defaults.allow_model_tier);
+    try std.testing.expect(defaults.default_tier == null);
+
+    const custom = try unwrapOk(SubagentConfig, parse_subagents(a,
+        \\[subagents]
+        \\max_concurrent = 2
+        \\keep_days = -1
+        \\live = false
+        \\live_lines = 12
+        \\allow_background = false
+        \\allow_model = true
+        \\allow_model_tier = false
+        \\default_tier = "weak"
+        \\
+    ));
+    try std.testing.expectEqual(@as(u32, 2), custom.max_concurrent);
+    try std.testing.expectEqual(@as(i64, -1), custom.keep_days);
+    try std.testing.expect(!custom.live);
+    try std.testing.expectEqual(@as(u32, 12), custom.live_lines);
+    try std.testing.expect(!custom.allow_background);
+    try std.testing.expect(custom.allow_model);
+    try std.testing.expect(!custom.allow_model_tier);
+    try std.testing.expectEqualStrings("weak", custom.default_tier.?);
+
+    const bad_concurrent = try unwrapErr(SubagentConfig, parse_subagents(a, "[subagents]\nmax_concurrent = 0\n"));
+    try expectContains(bad_concurrent, "max_concurrent");
+    const bad_keep = try unwrapErr(SubagentConfig, parse_subagents(a, "[subagents]\nkeep_days = -2\n"));
+    try expectContains(bad_keep, "keep_days");
+    const bad_lines = try unwrapErr(SubagentConfig, parse_subagents(a, "[subagents]\nlive_lines = 13\n"));
+    try expectContains(bad_lines, "live_lines");
+    const bad_tier = try unwrapErr(SubagentConfig, parse_subagents(a, "[subagents]\ndefault_tier = \"huge\"\n"));
+    try expectContains(bad_tier, "default_tier");
+    const bad_type = try unwrapErr(SubagentConfig, parse_subagents(a, "[subagents]\nlive = \"yes\"\n"));
+    try expectContains(bad_type, "live");
+}
+
+test "subagent tier resolution caps at parent and gates exact models" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const providers = try unwrapOk([]const ProviderEntry, parse_providers(a,
+        \\[p1]
+        \\protocol = "openai"
+        \\base_url = "https://one.test/v1"
+        \\api_key = "k"
+        \\default_model = "p1/med-m"
+        \\
+        \\[[p1.models]]
+        \\id = "strong-s"
+        \\tier = "strong"
+        \\
+        \\[[p1.models]]
+        \\id = "med-m"
+        \\tier = "medium"
+        \\
+        \\[[p1.models]]
+        \\id = "weak-w"
+        \\tier = "weak"
+        \\
+    ));
+    const cfg = SubagentConfig{};
+    const capped = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", cfg, "strong", null));
+    try std.testing.expectEqualStrings("p1/med-m", capped);
+    const weak = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", cfg, "weak", null));
+    try std.testing.expectEqualStrings("p1/weak-w", weak);
+    const unset = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", cfg, null, null));
+    try std.testing.expectEqualStrings("p1/med-m", unset);
+    const strong_parent = try unwrapOk([]const u8, resolveTier(a, providers, "p1/strong-s", cfg, "strong", null));
+    try std.testing.expectEqualStrings("p1/strong-s", strong_parent);
+    const invalid_tier = try unwrapErr([]const u8, resolveTier(a, providers, "p1/med-m", cfg, "huge", null));
+    try expectContains(invalid_tier, "invalid model_tier");
+    const gated = try unwrapErr([]const u8, resolveTier(a, providers, "p1/med-m", cfg, null, "p1/strong-s"));
+    try expectContains(gated, "allow_model");
+    const allow = SubagentConfig{ .allow_model = true };
+    const exact = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", allow, "weak", "p1/strong-s"));
+    try std.testing.expectEqualStrings("p1/strong-s", exact);
+    const unknown_model = try unwrapErr([]const u8, resolveTier(a, providers, "p1/med-m", allow, null, "p1/nope"));
+    try expectContains(unknown_model, "unknown model");
+    const unknown_provider = try unwrapErr([]const u8, resolveTier(a, providers, "p1/med-m", allow, null, "nope/model"));
+    try expectContains(unknown_provider, "not found");
+    const default_tier = SubagentConfig{ .default_tier = "strong" };
+    const defaulted = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", default_tier, null, null));
+    try std.testing.expectEqualStrings("p1/med-m", defaulted);
+    const ignored_tier = SubagentConfig{ .allow_model_tier = false };
+    const fallback = try unwrapOk([]const u8, resolveTier(a, providers, "p1/med-m", ignored_tier, "weak", null));
+    try std.testing.expectEqualStrings("p1/med-m", fallback);
+}
+
+test "subagent exact model accepts a padded provider default_model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const providers = try unwrapOk([]const ProviderEntry, parse_providers(a,
+        \\[p1]
+        \\protocol = "openai"
+        \\base_url = "https://one.test/v1"
+        \\api_key = "k"
+        \\default_model = " p1/m "
+        \\
+        \\[[p1.models]]
+        \\id = "weak-w"
+        \\tier = "weak"
+        \\
+    ));
+    const allow = SubagentConfig{ .allow_model = true };
+    const spec = try unwrapOk([]const u8, resolveTier(a, providers, "p1/weak-w", allow, null, "p1/m"));
+    try std.testing.expectEqualStrings("p1/m", spec);
+    const selected = try unwrapOk([]const u8, select_model_spec(a, null, null, providers));
+    try std.testing.expectEqualStrings("p1/m", selected);
+}
+
+test "resolve exposes providers and subagents config" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var memfs = test_support.MemFs.init(a);
+    try memfs.writeText("/home/rui/.config/haha/providers.toml",
+        \\[subagents]
+        \\max_concurrent = 3
+        \\
+        \\[p]
+        \\protocol = "openai"
+        \\base_url = "https://example.test/v1"
+        \\api_key = "k"
+        \\default_model = "p/m"
+        \\
+    );
+    var env_map = try test_support.EnvMap.fromPairs(a, &[_][2][]const u8{.{ "HOME", "/home/rui" }});
+    const cfg = try unwrapOk(ResolvedConfig, resolve(a, env_map.env(), memfs.fs(), null, null));
+    try std.testing.expectEqual(@as(u32, 3), cfg.subagents.max_concurrent);
+    try std.testing.expectEqual(@as(usize, 1), cfg.providers.len);
 }

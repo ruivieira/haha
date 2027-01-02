@@ -9,6 +9,7 @@ const textlib = @import("text.zig");
 pub const PermissionPrompt = struct {
     allocator: std.mem.Allocator,
     tool: []const u8,
+    label: []const u8 = "",
     scopes: []const []const u8,
     always_scopes: []const []const u8,
     /// Joined generalized allow scopes shown in full in the always-allow preview.
@@ -21,8 +22,19 @@ pub const PermissionPrompt = struct {
         tool: []const u8,
         scopes: []const []const u8,
     ) !PermissionPrompt {
+        return initWithLabel(allocator, tool, scopes, "");
+    }
+
+    pub fn initWithLabel(
+        allocator: std.mem.Allocator,
+        tool: []const u8,
+        scopes: []const []const u8,
+        label: []const u8,
+    ) !PermissionPrompt {
         const tool_copy = try allocator.dupe(u8, tool);
         errdefer allocator.free(tool_copy);
+        const label_copy = try allocator.dupe(u8, label);
+        errdefer allocator.free(label_copy);
         const scope_copy = try cloneScopes(allocator, scopes);
         errdefer freeScopes(allocator, scope_copy);
         const always = try generalizedScopes(allocator, tool, scopes);
@@ -37,6 +49,7 @@ pub const PermissionPrompt = struct {
         return .{
             .allocator = allocator,
             .tool = tool_copy,
+            .label = label_copy,
             .scopes = scope_copy,
             .always_scopes = always,
             .always_preview = always_preview,
@@ -45,6 +58,8 @@ pub const PermissionPrompt = struct {
 
     pub fn deinit(self: *PermissionPrompt) void {
         self.allocator.free(self.tool);
+        self.allocator.free(self.label);
+        self.label = "";
         freeScopes(self.allocator, self.scopes);
         freeScopes(self.allocator, self.always_scopes);
         self.allocator.free(self.always_preview);
@@ -225,10 +240,15 @@ fn appendWrappedRows(
 
 fn drawRow(box: vaxis.Window, row: u16, prompt: *const PermissionPrompt, item: Row, th: tui.Theme) void {
     switch (item.kind) {
-        .header => tui.printRow(box, row, &.{
-            .{ .text = prompt.tool, .style = th.accent },
-            .{ .text = " wants permission", .style = th.title },
-        }),
+        .header => {
+            var segs: std.ArrayList(vaxis.Segment) = .empty;
+            defer segs.deinit(prompt.allocator);
+            segs.append(prompt.allocator, .{ .text = prompt.tool, .style = th.accent }) catch {};
+            segs.append(prompt.allocator, .{ .text = " wants permission", .style = th.title }) catch {};
+            if (prompt.label.len > 0) segs.append(prompt.allocator, .{ .text = " · ", .style = th.quiet }) catch {};
+            if (prompt.label.len > 0) segs.append(prompt.allocator, .{ .text = prompt.label, .style = th.accent }) catch {};
+            tui.printRow(box, row, segs.items);
+        },
         .scope => tui.printRow(box, row, &.{
             .{ .text = if (item.first) SCOPE_PREFIX else SCOPE_CONT, .style = th.quiet },
             .{ .text = item.text, .style = th.text },

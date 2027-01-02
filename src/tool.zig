@@ -3,8 +3,11 @@
 //! prompt hints, and host-backed handlers.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("config.zig");
 const janet = @import("janet.zig");
 const permissions = @import("permissions.zig");
+const schema_mod = @import("schema.zig");
 const plan = @import("plan.zig");
 const provider = @import("provider.zig");
 const skills = @import("skills.zig");
@@ -14,12 +17,118 @@ const todo = @import("todo.zig");
 
 const shim = janet.shim;
 
+const is_posix_group = builtin.os.tag == .linux or builtin.os.tag == .macos;
+
+fn terminateChildTree(io: std.Io, child: *std.process.Child) void {
+    if (comptime is_posix_group) {
+        const pgid: ?std.posix.pid_t = if (child.id) |id| @intCast(id) else null;
+        if (pgid) |p| std.posix.kill(-p, .TERM) catch {};
+        child.kill(io);
+        if (pgid) |p| std.posix.kill(-p, .KILL) catch {};
+    } else {
+        child.kill(io);
+    }
+}
+
+fn statusToTerm(status: u32) std.process.Child.Term {
+    if (std.posix.W.IFEXITED(status)) return .{ .exited = std.posix.W.EXITSTATUS(status) };
+    if (std.posix.W.IFSIGNALED(status)) return .{ .signal = std.posix.W.TERMSIG(status) };
+    if (std.posix.W.IFSTOPPED(status)) return .{ .stopped = std.posix.W.STOPSIG(status) };
+    return .{ .unknown = status };
+}
+
+fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
+    if (child.stdin) |stdin| {
+        stdin.close(io);
+        child.stdin = null;
+    }
+    if (child.stdout) |stdout| {
+        stdout.close(io);
+        child.stdout = null;
+    }
+    if (child.stderr) |stderr| {
+        stderr.close(io);
+        child.stderr = null;
+    }
+}
+
+fn pollReapChild(child: *std.process.Child) ?std.process.Child.Term {
+    const pid = child.id orelse return null;
+    var status: if (builtin.link_libc) c_int else i32 = undefined;
+    const rc = std.posix.system.waitpid(@intCast(pid), &status, std.posix.W.NOHANG);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {
+            if (rc == 0) return null;
+            const status_i32: i32 = @intCast(status);
+            const term = statusToTerm(@bitCast(status_i32));
+            child.id = null;
+            return term;
+        },
+        else => return null,
+    }
+}
+
 pub const BASH_TOOL_NAME: []const u8 = "bash";
 pub const BASH_TIMEOUT_NS: u64 = 120_000_000_000;
 pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16_384;
 pub const MAX_USER_TOOL_BYTES: usize = 1024 * 1024;
 pub const MAX_PROMPT_HINT_BYTES: usize = 4096;
 pub const MAX_PROMPT_HINTS_TOTAL_BYTES: usize = 16 * 1024;
+
+/// Tool audience bitflags. Tools and prompt hints declare which audiences may
+/// see them; the registry's active audience filters definitions and lookup.
+pub const Audience = struct {
+    pub const main: u8 = 1;
+    pub const research_sub: u8 = 2;
+    pub const general_sub: u8 = 4;
+    pub const sub: u8 = research_sub | general_sub;
+    pub const model: u8 = main | research_sub | general_sub;
+    pub const all: u8 = model;
+
+    pub fn parseName(name: []const u8) ?u8 {
+        if (std.mem.eql(u8, name, "main")) return main;
+        if (std.mem.eql(u8, name, "research_sub")) return research_sub;
+        if (std.mem.eql(u8, name, "general_sub")) return general_sub;
+        if (std.mem.eql(u8, name, "sub")) return sub;
+        if (std.mem.eql(u8, name, "model")) return model;
+        if (std.mem.eql(u8, name, "all")) return all;
+        return null;
+    }
+};
+
+pub const StructuredCapture = struct {
+    allocator: std.mem.Allocator,
+    schema_json: []const u8,
+    value_json: ?[]const u8 = null,
+
+    pub fn init(allocator: std.mem.Allocator, schema_json: []const u8) StructuredCapture {
+        return .{ .allocator = allocator, .schema_json = schema_json };
+    }
+
+    pub fn deinit(self: *StructuredCapture) void {
+        if (self.value_json) |v| self.allocator.free(v);
+        self.value_json = null;
+    }
+
+    pub fn setInitialValue(self: *StructuredCapture, json: []const u8) void {
+        if (self.value_json) |v| self.allocator.free(v);
+        self.value_json = self.allocator.dupe(u8, json) catch null;
+    }
+};
+
+/// Host bridge to the chat's sub-agent task manager. The manager is owned by
+/// the session/UI runtime; tool.zig calls it without importing tasks.zig.
+pub const SubagentReply = union(enum) {
+    ok: []const u8,
+    err: []const u8,
+};
+
+pub const SubagentBridge = struct {
+    ctx: ?*anyopaque = null,
+    run_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply = null,
+    message_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply = null,
+    stop_fn: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, task_id: []const u8) SubagentReply = null,
+};
 
 pub const ToolOutcome = struct {
     text: []const u8,
@@ -33,6 +142,18 @@ pub const ToolCallInfo = struct {
     summary: []const u8,
 };
 
+/// Cooperative cancellation token checked at step, stream and tool
+/// boundaries (including inside `haha/run` child process polling).
+pub const CancelToken = struct {
+    ctx: ?*anyopaque = null,
+    is_cancelled: ?*const fn (ctx: ?*anyopaque) bool = null,
+
+    pub fn cancelled(self: CancelToken) bool {
+        if (self.is_cancelled) |f| return f(self.ctx);
+        return false;
+    }
+};
+
 pub const Options = struct {
     config_dir: ?[]const u8 = null,
     env: ?test_support.Env = null,
@@ -40,7 +161,10 @@ pub const Options = struct {
     output: ?test_support.Output = null,
     skills: ?*skills.Service = null,
     permissions: permissions.Config = .{},
+    shared_permissions: ?*permissions.Manager = null,
     yolo: bool = false,
+    audience: u8 = Audience.model,
+    subagent_options: config.SubagentConfig = .{},
 };
 
 const EmbeddedTool = struct {
@@ -70,6 +194,21 @@ const embedded_tools = [_]EmbeddedTool{
         .source_name = "<embedded>/plan_write.janet",
         .source = @embedFile("tool_engine/tools/plan_write.janet"),
     },
+    .{
+        .name = "task",
+        .source_name = "<embedded>/task.janet",
+        .source = @embedFile("tool_engine/tools/task.janet"),
+    },
+    .{
+        .name = "task_message",
+        .source_name = "<embedded>/task_message.janet",
+        .source = @embedFile("tool_engine/tools/task_message.janet"),
+    },
+    .{
+        .name = "task_stop",
+        .source_name = "<embedded>/task_stop.janet",
+        .source = @embedFile("tool_engine/tools/task_stop.janet"),
+    },
 };
 
 const RegisteredTool = struct {
@@ -84,6 +223,7 @@ const RegisteredTool = struct {
     examples_json: ?[]const u8,
     source: []const u8,
     builtin: bool,
+    audiences: u8 = Audience.model,
 };
 
 const ActiveContext = struct {
@@ -93,6 +233,12 @@ const ActiveContext = struct {
     cwd: []const u8,
     timeout_seconds: ?f64,
     plan_path: ?[]const u8 = null,
+    cancel_token: CancelToken = .{},
+    audience: u8 = Audience.model,
+    subagent_options: config.SubagentConfig = .{},
+    bridge: ?SubagentBridge = null,
+    structured_capture: ?*StructuredCapture = null,
+    structured_def_appended: bool = false,
 };
 
 const HostIndex = struct {
@@ -121,6 +267,10 @@ const HostIndex = struct {
     const skills_load: i32 = 22;
     const todo_update: i32 = 23;
     const plan_write: i32 = 24;
+    const subagent_options: i32 = 25;
+    const subagent_run: i32 = 26;
+    const subagent_message: i32 = 27;
+    const subagent_stop: i32 = 28;
 };
 
 const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
@@ -149,6 +299,10 @@ const host_functions = [_]struct { name: [:0]const u8, index: i32 }{
     .{ .name = "haha/skills/load", .index = HostIndex.skills_load },
     .{ .name = "haha/todo/update", .index = HostIndex.todo_update },
     .{ .name = "haha/plan/write", .index = HostIndex.plan_write },
+    .{ .name = "haha/subagent/options", .index = HostIndex.subagent_options },
+    .{ .name = "haha/subagent/run", .index = HostIndex.subagent_run },
+    .{ .name = "haha/subagent/message", .index = HostIndex.subagent_message },
+    .{ .name = "haha/subagent/stop", .index = HostIndex.subagent_stop },
 };
 
 pub const Registry = struct {
@@ -164,12 +318,19 @@ pub const Registry = struct {
     env: ?test_support.Env = null,
     output: ?test_support.Output = null,
     skills: ?*skills.Service = null,
-    permissions: permissions.Manager,
+    permissions: *permissions.Manager,
+    owns_permissions: bool = false,
     active: ?*ActiveContext = null,
     loading_builtin: bool = false,
     current_source: []const u8 = "",
     pending_todo: ?todo.List = null,
     plan_path: ?[]const u8 = null,
+    cancel_token: CancelToken = .{},
+    audience: u8 = Audience.model,
+    subagent_options: config.SubagentConfig = .{},
+    bridge: ?SubagentBridge = null,
+    structured_capture: ?*StructuredCapture = null,
+    structured_def_appended: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Registry {
         const runtime = try janet.Runtime.init(allocator);
@@ -178,8 +339,8 @@ pub const Registry = struct {
             .io = io,
             .runtime = runtime,
             .cwd = undefined,
-            // A valid empty manager so `deinit` stays safe on early init errors.
-            .permissions = .{ .allocator = allocator, .io = io },
+            .permissions = undefined,
+            .owns_permissions = false,
         };
         errdefer registry.deinit();
 
@@ -194,14 +355,26 @@ pub const Registry = struct {
         registry.env = options.env;
         registry.output = options.output;
         registry.skills = options.skills;
-        registry.permissions = try permissions.Manager.init(
-            allocator,
-            io,
-            options.permissions,
-            registry.cwd,
-            registry.config_dir,
-            options.yolo,
-        );
+        registry.audience = options.audience;
+        registry.subagent_options = options.subagent_options;
+        if (options.shared_permissions) |shared| {
+            registry.permissions = shared;
+            registry.owns_permissions = false;
+        } else {
+            const manager_ptr = allocator.create(permissions.Manager) catch return error.OutOfMemory;
+            errdefer allocator.destroy(manager_ptr);
+            const manager = try permissions.Manager.init(
+                allocator,
+                io,
+                options.permissions,
+                registry.cwd,
+                registry.config_dir,
+                options.yolo,
+            );
+            manager_ptr.* = manager;
+            registry.permissions = manager_ptr;
+            registry.owns_permissions = true;
+        }
         registry.installHostFunctions();
         registry.loadEmbedded() catch return error.EmbeddedToolLoadFailed;
         registry.loadUserTools();
@@ -219,7 +392,11 @@ pub const Registry = struct {
         self.tools.clearRetainingCapacity();
         self.hints.clearRetainingCapacity();
         self.plan_path = null;
-        self.permissions.deinit();
+        if (self.owns_permissions) {
+            self.permissions.deinit();
+            self.allocator.destroy(self.permissions);
+            self.owns_permissions = false;
+        }
         self.runtime.deinit();
     }
 
@@ -228,6 +405,8 @@ pub const Registry = struct {
     }
 
     fn installHostFunctions(self: *Registry) void {
+        self.runtime.enter();
+        defer self.runtime.exit();
         for (host_functions) |entry| {
             shim.jshim_env_set_host(self.runtime.env, entry.name.ptr, entry.index);
         }
@@ -345,7 +524,7 @@ pub const Registry = struct {
             if (tool.header) |header| self.runtime.unroot(header);
             if (tool.scope) |scope| self.runtime.unroot(scope);
             self.runtime.unroot(tool.handler);
-            _ = self.tool_defs.pop();
+            if ((tool.audiences & self.audience) != 0) _ = self.tool_defs.pop();
         }
         while (self.hints.items.len > hint_count) {
             _ = self.hints.pop();
@@ -382,24 +561,103 @@ pub const Registry = struct {
         self.plan_path = path;
     }
 
+    pub fn setCancelToken(self: *Registry, token: CancelToken) void {
+        self.cancel_token = token;
+    }
+
+    fn activeCancelToken(self: *Registry) CancelToken {
+        if (self.active) |active| return active.cancel_token;
+        return self.cancel_token;
+    }
+
     pub fn planPath(self: *const Registry) ?[]const u8 {
         return self.plan_path;
     }
 
+    /// Interrupt this registry's Janet VM from any thread.
+    pub fn interrupt(self: *Registry) void {
+        self.runtime.interrupt();
+    }
+
+    /// Interrupt only an eval/call that is currently executing in Janet.
+    pub fn interruptActive(self: *Registry) void {
+        self.runtime.interruptActive();
+    }
+
     pub fn isBuiltin(self: *Registry, name: []const u8) bool {
+        if (self.findStructuredTool(name)) return true;
         if (self.findTool(name)) |tool| return tool.builtin;
         return false;
     }
 
     fn findTool(self: *Registry, name: []const u8) ?*RegisteredTool {
         for (self.tools.items) |*tool| {
+            if (std.mem.eql(u8, tool.name, name) and (tool.audiences & self.audience) != 0) return tool;
+        }
+        return null;
+    }
+
+    fn findToolAny(self: *Registry, name: []const u8) ?*RegisteredTool {
+        for (self.tools.items) |*tool| {
             if (std.mem.eql(u8, tool.name, name)) return tool;
         }
         return null;
     }
 
+    pub fn setAudience(self: *Registry, audience: u8) void {
+        self.audience = audience;
+    }
+
+    pub fn setSubagentBridge(self: *Registry, bridge: ?SubagentBridge) void {
+        self.bridge = bridge;
+    }
+
+    pub fn setSubagentOptions(self: *Registry, options: config.SubagentConfig) void {
+        self.subagent_options = options;
+    }
+
+    pub fn setStructuredOutput(self: *Registry, capture: *StructuredCapture) void {
+        self.structured_capture = capture;
+        if (!self.structured_def_appended) {
+            self.tool_defs.append(self.allocator, .{
+                .kind = "function",
+                .function = .{
+                    .name = "structured_output",
+                    .description = "Record the final structured result for this sub-agent task. The arguments must match the required output schema.",
+                    .parameters_json = capture.schema_json,
+                },
+            }) catch {};
+            self.structured_def_appended = self.tool_defs.items.len > 0 and
+                std.mem.eql(u8, self.tool_defs.items[self.tool_defs.items.len - 1].function.name, "structured_output");
+        }
+    }
+
+    pub fn clearStructuredOutput(self: *Registry) void {
+        self.structured_capture = null;
+        if (self.structured_def_appended) {
+            if (self.tool_defs.items.len > 0 and
+                std.mem.eql(u8, self.tool_defs.items[self.tool_defs.items.len - 1].function.name, "structured_output"))
+            {
+                _ = self.tool_defs.pop();
+            }
+            self.structured_def_appended = false;
+        }
+    }
+
+    fn findStructuredTool(self: *Registry, name: []const u8) bool {
+        return self.structured_capture != null and std.mem.eql(u8, name, "structured_output");
+    }
+
     pub fn callInfo(self: *Registry, allocator: std.mem.Allocator, call: provider.ToolCall) !ToolCallInfo {
+        self.runtime.enter();
+        defer self.runtime.exit();
         const name = call.function.name;
+        if (self.findStructuredTool(name)) {
+            return .{
+                .name = try allocator.dupe(u8, name),
+                .summary = try allocator.dupe(u8, call.function.arguments),
+            };
+        }
         if (self.findTool(name)) |tool| {
             if (tool.header) |header| {
                 if (self.headerSummary(allocator, tool, header, call.function.arguments)) |summary| {
@@ -433,6 +691,7 @@ pub const Registry = struct {
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
             .plan_path = self.plan_path,
+            .cancel_token = self.cancel_token,
         };
         self.active = &active;
         defer self.active = previous_active;
@@ -462,7 +721,14 @@ pub const Registry = struct {
         allocator: std.mem.Allocator,
         call: provider.ToolCall,
     ) !?permissions.CallScopes {
-        const tool = self.findTool(call.function.name) orelse return null;
+        self.runtime.enter();
+        defer self.runtime.exit();
+        const name = call.function.name;
+        if (self.findStructuredTool(name)) {
+            return try permissions.normalizeCallScopes(allocator, name, &.{});
+        }
+        if (self.plan_path != null and isSubagentToolName(name)) return null;
+        const tool = self.findTool(name) orelse return null;
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, call.function.arguments, .{}) catch return null;
         const scope_fn = tool.scope orelse {
             // No scope hook: the call is a whole-tool call.
@@ -478,6 +744,7 @@ pub const Registry = struct {
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
             .plan_path = self.plan_path,
+            .cancel_token = self.cancel_token,
         };
         self.active = &active;
         defer self.active = previous_active;
@@ -520,9 +787,17 @@ pub const Registry = struct {
     }
 
     pub fn execute(self: *Registry, allocator: std.mem.Allocator, io: std.Io, call: provider.ToolCall) !ToolOutcome {
+        self.runtime.enter();
+        defer self.runtime.exit();
         self.clearPendingTodo();
         errdefer self.clearPendingTodo();
         const name = call.function.name;
+        if (self.plan_path != null and isSubagentToolName(name)) {
+            return errorOutcome(allocator, "subagents are not available in plan mode");
+        }
+        if (self.findStructuredTool(name)) {
+            return self.executeStructuredOutput(allocator, call);
+        }
         const tool = self.findTool(name) orelse {
             const message = try std.fmt.allocPrint(allocator, "unknown tool '{s}'", .{name});
             return errorOutcome(allocator, message);
@@ -545,6 +820,7 @@ pub const Registry = struct {
             .cwd = self.cwd,
             .timeout_seconds = tool.timeout_seconds,
             .plan_path = self.plan_path,
+            .cancel_token = self.cancel_token,
         };
         const previous_active = self.active;
         self.active = &active;
@@ -594,6 +870,10 @@ pub const Registry = struct {
             HostIndex.skills_load => self.hostSkillsLoad(args, errbuf),
             HostIndex.todo_update => self.hostTodoUpdate(args, errbuf),
             HostIndex.plan_write => self.hostPlanWrite(args, errbuf),
+            HostIndex.subagent_options => self.hostSubagentOptions(args, errbuf),
+            HostIndex.subagent_run => self.hostSubagentRun(args, errbuf),
+            HostIndex.subagent_message => self.hostSubagentMessage(args, errbuf),
+            HostIndex.subagent_stop => self.hostSubagentStop(args, errbuf),
             else => blk: {
                 setErr(errbuf, "unknown host function index {d}", .{index});
                 break :blk null;
@@ -624,6 +904,10 @@ pub const Registry = struct {
         const name = janet.bytes(name_val);
         if (!validToolName(name)) {
             setErr(errbuf, "invalid tool name '{s}'", .{name});
+            return null;
+        }
+        if (std.mem.eql(u8, name, "structured_output")) {
+            setErr(errbuf, "tool name 'structured_output' is reserved for structured output capture", .{});
             return null;
         }
 
@@ -691,9 +975,14 @@ pub const Registry = struct {
             timeout_seconds = secs;
         }
 
-        if (self.findTool(name) != null) {
+        if (self.findToolAny(name) != null) {
             setErr(errbuf, "duplicate tool '{s}'", .{name});
             return null;
+        }
+
+        var audiences: u8 = Audience.model;
+        if (getField(spec, "audiences")) |av| {
+            audiences = parseAudiences(av, errbuf) orelse return null;
         }
 
         // Schema from :schema, or a nigiri-style top-level :properties array.
@@ -801,15 +1090,21 @@ pub const Registry = struct {
             .examples_json = examples_json,
             .source = source_copy,
             .builtin = self.loading_builtin,
+            .audiences = audiences,
         });
-        self.tool_defs.appendAssumeCapacity(.{
-            .kind = kind_copy,
-            .function = .{
-                .name = name_copy,
-                .description = description_copy,
-                .parameters_json = schema_json,
-            },
-        });
+        if ((audiences & self.audience) != 0) {
+            self.tool_defs.appendAssumeCapacity(.{
+                .kind = kind_copy,
+                .function = .{
+                    .name = name_copy,
+                    .description = description_copy,
+                    .parameters_json = schema_json,
+                },
+            });
+        } else {
+            // Reserve capacity was accounted for; drop the unused slot.
+            self.tool_defs.items.len = self.tool_defs.items.len;
+        }
         return shim.jshim_nil();
     }
 
@@ -821,10 +1116,14 @@ pub const Registry = struct {
         const arg = args[0];
         var slot: []const u8 = "tool_usage";
         var content: []const u8 = "";
+        var hint_audiences: u8 = Audience.model;
         const arg_type = janet.typeOf(arg);
         if (arg_type == janet.T_STRING or arg_type == janet.T_SYMBOL or arg_type == janet.T_KEYWORD or arg_type == janet.T_BUFFER) {
             content = janet.bytes(arg);
         } else if (arg_type == janet.T_TABLE or arg_type == janet.T_STRUCT) {
+            if (getField(arg, "audiences")) |av| {
+                hint_audiences = parseAudiences(av, errbuf) orelse return null;
+            }
             if (getField(arg, "slot")) |slot_val| {
                 const st = janet.typeOf(slot_val);
                 if (st == janet.T_STRING or st == janet.T_SYMBOL or st == janet.T_KEYWORD) {
@@ -853,6 +1152,7 @@ pub const Registry = struct {
             return shim.jshim_nil();
         }
         if (content.len == 0) return shim.jshim_nil();
+        if ((hint_audiences & self.audience) == 0) return shim.jshim_nil();
         if (content.len > MAX_PROMPT_HINT_BYTES) {
             setErr(errbuf, "prompt hint exceeds {d} bytes", .{MAX_PROMPT_HINT_BYTES});
             return null;
@@ -942,41 +1242,147 @@ pub const Registry = struct {
         const allocator = self.allocatorFor();
         const io = self.ioFor();
         const argv = [_][]const u8{ "/bin/sh", "-c", command };
-        const timeout: std.Io.Timeout = .{ .duration = .{
-            .raw = .fromNanoseconds(@intCast(timeout_ns)),
-            .clock = .awake,
-        } };
         const cwd_opt: std.process.Child.Cwd = if (cwd_path) |path|
             .{ .path = path }
         else
             .inherit;
+        const token = self.activeCancelToken();
 
         var timed_out = false;
+        var cancelled = false;
         var stdout_slice: []const u8 = "";
         var stderr_slice: []const u8 = "";
         var status_val: janet.Value = shim.jshim_nil();
         var signal_val: janet.Value = shim.jshim_nil();
         var stopped = false;
 
-        const run_result = std.process.run(allocator, io, .{
+        var child = std.process.spawn(io, .{
             .argv = &argv,
-            .timeout = timeout,
             .cwd = cwd_opt,
-        }) catch |err| switch (err) {
-            error.Timeout => blk: {
-                timed_out = true;
-                break :blk null;
-            },
-            else => {
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = if (comptime is_posix_group) 0 else null,
+        }) catch |err| {
+            setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+            return null;
+        };
+        var child_alive = true;
+        defer closeChildPipes(io, &child);
+        defer if (child_alive) terminateChildTree(io, &child);
+
+        var mr_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: std.Io.File.MultiReader = undefined;
+        mr.init(allocator, io, mr_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer mr.deinit();
+
+        const start_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        const deadline_ns: ?i96 = if (timeout_ns == std.math.maxInt(u64))
+            null
+        else
+            start_ns + @as(i96, @intCast(timeout_ns));
+        var streams_done = false;
+        while (!streams_done) {
+            if (token.cancelled()) {
+                cancelled = true;
+                terminateChildTree(io, &child);
+                child_alive = false;
+                break;
+            }
+            var step_ns: u64 = 20_000_000;
+            if (deadline_ns) |deadline| {
+                const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+                if (now_ns >= deadline) {
+                    timed_out = true;
+                    terminateChildTree(io, &child);
+                    child_alive = false;
+                    break;
+                }
+                const remaining: i96 = deadline - now_ns;
+                const remaining_u: u64 = @intCast(@min(remaining, @as(i96, std.math.maxInt(u64))));
+                if (remaining_u < step_ns) step_ns = remaining_u;
+                if (step_ns == 0) step_ns = 1;
+            }
+            const step_timeout: std.Io.Timeout = .{ .duration = .{
+                .raw = .fromNanoseconds(@intCast(step_ns)),
+                .clock = .awake,
+            } };
+            mr.fill(64, step_timeout) catch |err| switch (err) {
+                error.EndOfStream => streams_done = true,
+                error.Timeout => {},
+                error.Canceled => {
+                    cancelled = true;
+                    terminateChildTree(io, &child);
+                    child_alive = false;
+                    break;
+                },
+                else => {
+                    terminateChildTree(io, &child);
+                    child_alive = false;
+                    setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+                    return null;
+                },
+            };
+        }
+
+        if (streams_done) {
+            mr.checkAnyError() catch |err| {
+                if (child_alive) {
+                    terminateChildTree(io, &child);
+                    child_alive = false;
+                }
                 setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
                 return null;
-            },
-        };
+            };
+        }
 
-        if (run_result) |result| {
-            stdout_slice = result.stdout;
-            stderr_slice = result.stderr;
-            switch (result.term) {
+        var waited_term: ?std.process.Child.Term = null;
+        if (!cancelled and !timed_out) {
+            if (comptime is_posix_group) {
+                while (true) {
+                    if (token.cancelled()) {
+                        cancelled = true;
+                        terminateChildTree(io, &child);
+                        child_alive = false;
+                        break;
+                    }
+                    if (deadline_ns) |deadline| {
+                        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+                        if (now_ns >= deadline) {
+                            timed_out = true;
+                            terminateChildTree(io, &child);
+                            child_alive = false;
+                            break;
+                        }
+                    }
+                    if (streams_done) {
+                        if (pollReapChild(&child)) |term| {
+                            waited_term = term;
+                            child_alive = false;
+                            break;
+                        }
+                    }
+                    var step_ns: u64 = 20_000_000;
+                    if (deadline_ns) |deadline| {
+                        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+                        if (now_ns >= deadline) continue;
+                        const remaining: i96 = deadline - now_ns;
+                        const remaining_u: u64 = @intCast(@min(remaining, @as(i96, std.math.maxInt(u64))));
+                        if (remaining_u < step_ns) step_ns = remaining_u;
+                        if (step_ns == 0) step_ns = 1;
+                    }
+                    std.Io.sleep(io, std.Io.Duration.fromNanoseconds(@intCast(step_ns)), .awake) catch {};
+                }
+            } else {
+                const waited = child.wait(io) catch |err| {
+                    child_alive = false;
+                    setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+                    return null;
+                };
+                child_alive = false;
+                waited_term = waited;
+            }
+            if (waited_term) |term| switch (term) {
                 .exited => |code| {
                     status_val = janet.number(@floatFromInt(code));
                 },
@@ -988,8 +1394,26 @@ pub const Registry = struct {
                     stopped = true;
                 },
                 .unknown => {},
-            }
+            };
         }
+
+        stdout_slice = mr.toOwnedSlice(0) catch |err| {
+            if (child_alive) {
+                terminateChildTree(io, &child);
+                child_alive = false;
+            }
+            setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+            return null;
+        };
+        stderr_slice = mr.toOwnedSlice(1) catch |err| {
+            allocator.free(stdout_slice);
+            if (child_alive) {
+                terminateChildTree(io, &child);
+                child_alive = false;
+            }
+            setErr(errbuf, "failed to run command: {s}", .{@errorName(err)});
+            return null;
+        };
 
         const combined = std.mem.concat(allocator, u8, &.{ stdout_slice, stderr_slice }) catch {
             setErr(errbuf, "out of memory", .{});
@@ -1002,6 +1426,7 @@ pub const Registry = struct {
             .{ .key = "signal", .value = signal_val },
             .{ .key = "stopped", .value = janet.boolean(stopped) },
             .{ .key = "timed-out", .value = janet.boolean(timed_out) },
+            .{ .key = "cancelled", .value = janet.boolean(cancelled) },
             .{ .key = "stdout", .value = janet.string(stdout_slice) },
             .{ .key = "stderr", .value = janet.string(stderr_slice) },
             .{ .key = "output", .value = janet.string(combined) },
@@ -1324,6 +1749,147 @@ pub const Registry = struct {
             return null;
         };
         return janet.string(text);
+    }
+
+    fn executeStructuredOutput(self: *Registry, allocator: std.mem.Allocator, call: provider.ToolCall) !ToolOutcome {
+        const capture = self.structured_capture orelse {
+            return errorOutcome(allocator, "structured_output is not available");
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, call.function.arguments, .{}) catch |err| {
+            const message = try std.fmt.allocPrint(allocator, "invalid arguments for structured_output: {s}", .{@errorName(err)});
+            return errorOutcome(allocator, limitErrorLines(allocator, message, 3));
+        };
+        const validation = schema_mod.parseAndValidate(allocator, capture.schema_json, parsed.value);
+        switch (validation) {
+            .ok => {
+                const encoded = janet.encodeCanonicalJson(allocator, parsed.value) catch {
+                    return errorOutcome(allocator, "out of memory");
+                };
+                capture.value_json = try allocator.dupe(u8, encoded);
+                return .{
+                    .text = "Structured output recorded.",
+                    .output = "Structured output recorded.",
+                    .annotation = "",
+                    .is_error = false,
+                };
+            },
+            .invalid => |reason| {
+                const message = try std.fmt.allocPrint(allocator, "output does not match output_schema: {s}", .{reason});
+                return errorOutcome(allocator, limitErrorLines(allocator, message, 3));
+            },
+            .schema => |reason| {
+                const message = try std.fmt.allocPrint(allocator, "invalid output_schema: {s}", .{reason});
+                return errorOutcome(allocator, limitErrorLines(allocator, message, 3));
+            },
+        }
+    }
+
+    fn hostSubagentOptions(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        _ = args;
+        const cfg = self.subagent_options;
+        const lock = shim.jshim_gclock();
+        defer shim.jshim_gcunlock(lock);
+        const fields = [_]Field{
+            .{ .key = "allow-background", .value = janet.boolean(cfg.allow_background) },
+            .{ .key = "allow-model", .value = janet.boolean(cfg.allow_model) },
+            .{ .key = "allow-model-tier", .value = janet.boolean(cfg.allow_model_tier) },
+            .{ .key = "default-tier", .value = if (cfg.default_tier) |t| janet.string(t) else shim.jshim_nil() },
+            .{ .key = "live", .value = janet.boolean(cfg.live) },
+            .{ .key = "live-lines", .value = janet.number(@floatFromInt(cfg.live_lines)) },
+            .{ .key = "max-concurrent", .value = janet.number(@floatFromInt(cfg.max_concurrent)) },
+        };
+        return makeStructRaw(self.allocatorFor(), &fields) catch {
+            setErr(errbuf, "out of memory", .{});
+            return null;
+        };
+    }
+
+    fn hostSubagentRun(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        const bridge = self.bridge orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        const run_fn = bridge.run_fn orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        if (args.len < 1) {
+            setErr(errbuf, "haha/subagent/run expects a request object", .{});
+            return null;
+        }
+        const allocator = self.allocatorFor();
+        const request_json = janet.janetToCanonicalJson(allocator, args[0]) catch {
+            setErr(errbuf, "failed to encode subagent request", .{});
+            return null;
+        };
+        return self.subagentReplyToJanet(bridge.ctx, run_fn(bridge.ctx, allocator, request_json), allocator, errbuf);
+    }
+
+    fn hostSubagentMessage(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        const bridge = self.bridge orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        const message_fn = bridge.message_fn orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        if (args.len < 1) {
+            setErr(errbuf, "haha/subagent/message expects a request object", .{});
+            return null;
+        }
+        const allocator = self.allocatorFor();
+        const request_json = janet.janetToCanonicalJson(allocator, args[0]) catch {
+            setErr(errbuf, "failed to encode subagent message", .{});
+            return null;
+        };
+        return self.subagentReplyToJanet(bridge.ctx, message_fn(bridge.ctx, allocator, request_json), allocator, errbuf);
+    }
+
+    fn hostSubagentStop(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
+        const bridge = self.bridge orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        const stop_fn = bridge.stop_fn orelse {
+            setErr(errbuf, "subagents are not available in this session", .{});
+            return null;
+        };
+        if (args.len < 1 or janet.typeOf(args[0]) != janet.T_STRING) {
+            setErr(errbuf, "haha/subagent/stop expects a task id string", .{});
+            return null;
+        }
+        const allocator = self.allocatorFor();
+        const reply = stop_fn(bridge.ctx, allocator, janet.bytes(args[0]));
+        return self.subagentReplyToJanet(bridge.ctx, reply, allocator, errbuf);
+    }
+
+    fn subagentReplyToJanet(
+        self: *Registry,
+        ctx: ?*anyopaque,
+        reply: SubagentReply,
+        allocator: std.mem.Allocator,
+        errbuf: []u8,
+    ) ?janet.Value {
+        _ = ctx;
+        _ = self;
+        switch (reply) {
+            .err => |message| {
+                setErr(errbuf, "{s}", .{message});
+                return null;
+            },
+            .ok => |json| {
+                const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch {
+                    setErr(errbuf, "failed to decode subagent reply", .{});
+                    return null;
+                };
+                defer parsed.deinit();
+                return janet.jsonToJanet(allocator, parsed.value) catch {
+                    setErr(errbuf, "failed to convert subagent reply", .{});
+                    return null;
+                };
+            },
+        }
     }
 
     fn hostEnvCwd(self: *Registry, args: []const janet.Value, errbuf: []u8) ?janet.Value {
@@ -1846,6 +2412,64 @@ fn outcomeFromJanet(registry: *Registry, allocator: std.mem.Allocator, value: ja
     };
 }
 
+fn parseAudiences(value: janet.Value, errbuf: []u8) ?u8 {
+    const t = janet.typeOf(value);
+    if (t == janet.T_STRING or t == janet.T_SYMBOL or t == janet.T_KEYWORD) {
+        const name = janet.bytes(value);
+        return Audience.parseName(name) orelse {
+            setErr(errbuf, "invalid audience '{s}'", .{name});
+            return null;
+        };
+    }
+    if (t == janet.T_ARRAY or t == janet.T_TUPLE) {
+        const len_i = shim.jshim_len(value);
+        const len: usize = if (len_i > 0) @intCast(len_i) else 0;
+        if (len == 0) {
+            setErr(errbuf, "audience list must not be empty", .{});
+            return null;
+        }
+        var bits: u8 = 0;
+        for (0..len) |i| {
+            const item = shim.jshim_getindex(value, @intCast(i));
+            const it = janet.typeOf(item);
+            if (it != janet.T_STRING and it != janet.T_SYMBOL and it != janet.T_KEYWORD) {
+                setErr(errbuf, "audience entries must be strings", .{});
+                return null;
+            }
+            const name = janet.bytes(item);
+            const parsed = Audience.parseName(name) orelse {
+                setErr(errbuf, "invalid audience '{s}'", .{name});
+                return null;
+            };
+            bits |= parsed;
+        }
+        return bits;
+    }
+    setErr(errbuf, "audiences must be a string or array of strings", .{});
+    return null;
+}
+
+fn isSubagentToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "task") or
+        std.mem.eql(u8, name, "task_message") or
+        std.mem.eql(u8, name, "task_stop");
+}
+
+pub fn limitErrorLines(allocator: std.mem.Allocator, message: []const u8, max_lines: usize) []const u8 {
+    var line_count: usize = 1;
+    var i: usize = 0;
+    while (i < message.len) : (i += 1) {
+        if (message[i] == '\n') {
+            if (line_count >= max_lines) {
+                const clipped = std.fmt.allocPrint(allocator, "{s}\n... (more validation errors omitted)", .{message[0..i]}) catch return message;
+                return clipped;
+            }
+            line_count += 1;
+        }
+    }
+    return message;
+}
+
 fn combineOutputAnnotation(allocator: std.mem.Allocator, output: []const u8, annotation: []const u8) ![]u8 {
     if (annotation.len == 0) return allocator.dupe(u8, output);
     if (output.len == 0) return allocator.dupe(u8, annotation);
@@ -1921,7 +2545,7 @@ test "tool definitions describe the embedded bash function schema" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 4), defs.len);
+    try std.testing.expectEqual(@as(usize, 7), defs.len);
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
     try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
     const def = defs[0];
@@ -2218,7 +2842,7 @@ test "tool execution returns an error when janet is interrupted" {
     var outcome: ?ToolOutcome = null;
     var failed = false;
     const thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg, arena, &outcome, &failed });
-    janet.interrupt();
+    reg.runtime.interrupt();
     thread.join();
 
     try std.testing.expect(!failed);
@@ -2244,6 +2868,16 @@ test "tool registration rejects duplicates and invalid schemas" {
         .err => |message| try expectContains(message, "duplicate tool 'dup'"),
     }
     try std.testing.expect(reg.findTool("dup") == null);
+
+    const reserved_src =
+        \\(haha/register-tool {:name "structured_output" :description "Shadow" :schema {:type "object"} :handler (fn [input] "x")})
+        \\
+    ;
+    switch (evalInline(&reg, reserved_src)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |message| try expectContains(message, "reserved"),
+    }
+    try std.testing.expect(reg.findTool("structured_output") == null);
 
     const invalid_sources = [_][]const u8{
         "(haha/register-tool {:name \"bad\" :description \"x\" :schema {:type \"string\"} :handler (fn [input] \"a\")})",
@@ -2431,7 +3065,7 @@ test "user tools directory loads valid tools and skips missing directories" {
     {
         var reg = try Registry.init(arena, std.testing.io, .{ .config_dir = root });
         defer reg.deinit();
-        try std.testing.expectEqual(@as(usize, 4), reg.definitions(arena).len);
+        try std.testing.expectEqual(@as(usize, 7), reg.definitions(arena).len);
     }
 
     try tmp.dir.createDirPath(std.testing.io, "tools");
@@ -2453,7 +3087,7 @@ test "user tools directory loads valid tools and skips missing directories" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("bash") != null);
     try std.testing.expect(reg.findTool("skill") != null);
     try std.testing.expect(reg.findTool("valid") != null);
@@ -2498,7 +3132,7 @@ test "user tools directory warns and rolls back syntax and runtime errors" {
         .output = cap.output(),
     });
     defer reg.deinit();
-    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
     try std.testing.expect(reg.findTool("valid") != null);
     try std.testing.expect(reg.findTool("broken") == null);
     try std.testing.expect(reg.findTool("partial") == null);
@@ -2556,7 +3190,7 @@ test "user tools directory warns on duplicate tools and preserves the winner" {
         bash.description,
     );
     try std.testing.expect(reg.findTool("other") == null);
-    try std.testing.expectEqual(@as(usize, 5), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 8), reg.definitions(arena).len);
     const warnings = cap.stderrText();
     try expectContains(warnings, "duplicate tool 'winner'");
     try expectContains(warnings, "b_second.janet");
@@ -2598,7 +3232,7 @@ test "embedded skill tool definition and schema vary by preset" {
         var reg = try Registry.init(arena, std.testing.io, .{ .skills = &service });
         defer reg.deinit();
         const defs = reg.definitions(arena);
-        try std.testing.expectEqual(@as(usize, 4), defs.len);
+        try std.testing.expectEqual(@as(usize, 7), defs.len);
         try std.testing.expectEqualStrings("bash", defs[0].function.name);
         try std.testing.expectEqualStrings("skill", defs[1].function.name);
         try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
@@ -2700,7 +3334,7 @@ test "registry without skills service exposes empty catalog defaults" {
     var reg = try Registry.init(arena, std.testing.io, .{});
     defer reg.deinit();
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 4), defs.len);
+    try std.testing.expectEqual(@as(usize, 7), defs.len);
     try expectContains(defs[1].function.description, "No skills available.");
     try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
     try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
@@ -2741,7 +3375,7 @@ test "embedded todo_write tool definition schema description and prompt hint" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 4), defs.len);
+    try std.testing.expectEqual(@as(usize, 7), defs.len);
     const def = defs[2];
     try std.testing.expectEqualStrings("todo_write", def.function.name);
     try expectContains(def.function.description, "Create or update a structured todo list to track tasks.");
@@ -3158,7 +3792,7 @@ test "embedded plan_write tool definition header and host errors" {
     defer reg.deinit();
 
     const defs = reg.definitions(arena);
-    try std.testing.expectEqual(@as(usize, 4), defs.len);
+    try std.testing.expectEqual(@as(usize, 7), defs.len);
     const def = defs[3];
     try std.testing.expectEqualStrings("plan_write", def.function.name);
     try expectContains(def.function.description, "plan mode");
@@ -3299,4 +3933,449 @@ test "plan_write writes the active plan file and host fs guard blocks other muta
     reg.setPlanPath(null);
     const allowed_other = try reg.execute(arena, io, testCall("fs_probe", blocked_args));
     try std.testing.expect(!allowed_other.is_error);
+}
+
+test "registry host installation keeps Janet GC blocks in the runtime snapshot" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{});
+    defer reg.deinit();
+    const before_install = @import("janet.zig").gcBlockCount();
+    reg.installHostFunctions();
+    const after_install = @import("janet.zig").gcBlockCount();
+    try std.testing.expect(after_install >= before_install);
+    switch (reg.runtime.eval("(+ 1 2)", "test.janet")) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    const after_eval = @import("janet.zig").gcBlockCount();
+    try std.testing.expect(after_eval >= after_install);
+}
+
+test "registries run concurrently on separate threads with thread-local Janet VMs" {
+    const Worker = struct {
+        fn run(ok: *std.atomic.Value(usize)) void {
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            var reg = Registry.init(a, std.testing.io, .{ .yolo = true, .cwd = "/" }) catch return;
+            defer reg.deinit();
+            reg.bindHost();
+            const src =
+                \\(haha/register-tool
+                \\  {:name "echo_thread"
+                \\   :description "echo"
+                \\   :schema {:type "object" :properties {:text {:type "string"}} :required ["text"]}
+                \\   :handler (fn [input] (string "echo:" (get input :text)))})
+                \\
+            ;
+            switch (reg.runtime.eval(src, "<thread-test>")) {
+                .ok => {},
+                .err => return,
+            }
+            var i: usize = 0;
+            while (i < 20) : (i += 1) {
+                const args = std.fmt.allocPrint(a, "{{\"text\":\"{d}\"}}", .{i}) catch return;
+                const outcome = reg.execute(a, std.testing.io, testCall("echo_thread", args)) catch return;
+                if (outcome.is_error) return;
+                if (!std.mem.startsWith(u8, outcome.text, "echo:")) return;
+            }
+            _ = ok.fetchAdd(1, .monotonic);
+        }
+    };
+    var ok = std.atomic.Value(usize).init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{&ok});
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, 4), ok.load(.monotonic));
+}
+
+test "embedded tools register in deterministic order with task tools main-only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main });
+    defer reg.deinit();
+    const defs = reg.definitions(arena);
+    try std.testing.expectEqual(@as(usize, 7), defs.len);
+    try std.testing.expectEqualStrings("bash", defs[0].function.name);
+    try std.testing.expectEqualStrings("skill", defs[1].function.name);
+    try std.testing.expectEqualStrings("todo_write", defs[2].function.name);
+    try std.testing.expectEqualStrings("plan_write", defs[3].function.name);
+    try std.testing.expectEqualStrings("task", defs[4].function.name);
+    try std.testing.expectEqualStrings("task_message", defs[5].function.name);
+    try std.testing.expectEqualStrings("task_stop", defs[6].function.name);
+}
+
+test "tool audiences filter definitions, calls, hints and reject invalid values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main, .yolo = true });
+    defer reg.deinit();
+    const src =
+        \\(haha/register-tool
+        \\  {:name "sub_only"
+        \\   :description "sub only"
+        \\   :audiences ["research_sub"]
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "main_only"
+        \\   :description "main only"
+        \\   :audiences "main"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-tool
+        \\  {:name "sub_tool"
+        \\   :description "sub tool"
+        \\   :audiences ["research_sub"]
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+        \\(haha/register-prompt-hint {:content "main hint" :audiences "main"})
+        \\(haha/register-prompt-hint {:content "sub hint" :audiences ["research_sub"]})
+        \\
+    ;
+    switch (evalInline(&reg, src)) {
+        .ok => {},
+        .err => |msg| {
+            std.debug.print("audience eval err: {s}\n", .{msg});
+            return error.TestUnexpectedResult;
+        },
+    }
+    var main_defs: usize = 0;
+    for (reg.definitions(arena)) |def| {
+        if (std.mem.startsWith(u8, def.function.name, "sub")) main_defs += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 7 + 1), reg.definitions(arena).len);
+    try std.testing.expectEqual(@as(usize, 0), main_defs);
+    try std.testing.expect(reg.findTool("sub_only") == null);
+    try std.testing.expect(reg.findTool("sub_tool") == null);
+    try std.testing.expect(reg.findTool("main_only") != null);
+    const hidden = try reg.execute(arena, std.testing.io, testCall("sub_only", "{}"));
+    try std.testing.expect(hidden.is_error);
+    try expectContains(hidden.text, "unknown tool 'sub_only'");
+    var main_hint = false;
+    var sub_hint = false;
+    for (reg.promptHints()) |h| {
+        if (std.mem.eql(u8, h, "main hint")) main_hint = true;
+        if (std.mem.eql(u8, h, "sub hint")) sub_hint = true;
+    }
+    try std.testing.expect(main_hint);
+    try std.testing.expect(!sub_hint);
+
+    // Invalid audiences fail registration and roll back the file.
+    const bad =
+        \\(haha/register-tool
+        \\  {:name "bad_audience"
+        \\   :description "bad"
+        \\   :audiences "nope"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input] "ok")})
+        \\
+    ;
+    switch (evalInline(&reg, bad)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |msg| try expectContains(msg, "invalid audience"),
+    }
+    try std.testing.expect(reg.findToolAny("bad_audience") == null);
+
+    // Research sub-agents see model tools and research tools, never main tools.
+    var sub = try Registry.init(arena, std.testing.io, .{ .audience = Audience.research_sub, .yolo = true });
+    defer sub.deinit();
+    try std.testing.expect(sub.findTool("bash") != null);
+    try std.testing.expect(sub.findTool("plan_write") == null);
+    try std.testing.expect(sub.findTool("task") == null);
+    for (sub.definitions(arena)) |def| {
+        try std.testing.expect(!std.mem.eql(u8, def.function.name, "plan_write"));
+        try std.testing.expect(!std.mem.eql(u8, def.function.name, "task"));
+    }
+}
+
+test "task tool schema follows subagent options and plan mode blocks subagents" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{
+        .audience = Audience.main,
+        .yolo = true,
+        .subagent_options = .{ .allow_background = false, .allow_model = false, .allow_model_tier = false },
+    });
+    defer reg.deinit();
+    var task_schema: ?[]const u8 = null;
+    for (reg.definitions(arena)) |def| {
+        if (std.mem.eql(u8, def.function.name, "task")) task_schema = def.function.parameters_json;
+    }
+    const schema = task_schema orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"background\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"model_tier\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"model\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"resume\"") != null);
+
+    reg.setSubagentOptions(.{ .allow_background = true, .allow_model = true, .allow_model_tier = true });
+    reg.setPlanPath("/tmp/plan.md");
+    defer reg.setPlanPath(null);
+    const scopes = try reg.callScopes(arena, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(scopes == null);
+    const outcome = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(outcome.is_error);
+    try expectContains(outcome.text, "subagents are not available in plan mode");
+}
+
+test "structured output local tool validates captures and reports short schema errors" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.research_sub });
+    defer reg.deinit();
+    const schema_text = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"],\"additionalProperties\":false}";
+    var capture = StructuredCapture.init(arena, schema_text);
+    reg.setStructuredOutput(&capture);
+    defer reg.clearStructuredOutput();
+    var has_structured = false;
+    for (reg.definitions(arena)) |def| {
+        if (std.mem.eql(u8, def.function.name, "structured_output")) has_structured = true;
+    }
+    try std.testing.expect(has_structured);
+    const bad = try reg.execute(arena, std.testing.io, testCall("structured_output", "{\"value\":\"x\",\"extra\":1}"));
+    try std.testing.expect(bad.is_error);
+    try expectContains(bad.text, "does not match output_schema");
+    var lines: usize = 1;
+    for (bad.text) |c| {
+        if (c == '\n') lines += 1;
+    }
+    try std.testing.expect(lines <= 4);
+    try std.testing.expect(capture.value_json == null);
+    const good = try reg.execute(arena, std.testing.io, testCall("structured_output", "{\"value\":5}"));
+    try std.testing.expect(!good.is_error);
+    try std.testing.expectEqualStrings("{\"value\":5}", capture.value_json.?);
+    reg.clearStructuredOutput();
+    var still_present = false;
+    for (reg.definitions(arena)) |def| {
+        if (std.mem.eql(u8, def.function.name, "structured_output")) still_present = true;
+    }
+    try std.testing.expect(!still_present);
+}
+
+test "task tool omits subagent_type when resuming and defaults new tasks to research" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main, .yolo = true });
+    defer reg.deinit();
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        last: []const u8 = "",
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.last = self.allocator.dupe(u8, request_json) catch "";
+            const reply = allocator.dupe(u8, "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\"}") catch
+                return .{ .err = "out of memory" };
+            return .{ .ok = reply };
+        }
+    };
+    var capture = Capture{ .allocator = arena };
+    reg.setSubagentBridge(.{ .ctx = &capture, .run_fn = Capture.run });
+
+    const resumed = try reg.execute(arena, std.testing.io, testCall("task", "{\"resume\":\"t-1\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!resumed.is_error);
+    try expectContains(capture.last, "\"resume\":\"t-1\"");
+    try std.testing.expect(std.mem.indexOf(u8, capture.last, "subagent_type") == null);
+
+    const fresh = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!fresh.is_error);
+    try expectContains(capture.last, "\"subagent_type\":\"research\"");
+}
+
+test "task tool appends the resume hint only for resumable error results" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main, .yolo = true });
+    defer reg.deinit();
+    const Fake = struct {
+        body: []const u8 = "",
+        fn run(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) SubagentReply {
+            _ = request_json;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const reply = allocator.dupe(u8, self.body) catch return .{ .err = "out of memory" };
+            return .{ .ok = reply };
+        }
+    };
+    var fake = Fake{};
+    reg.setSubagentBridge(.{ .ctx = &fake, .run_fn = Fake.run });
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\",\"resumable\":true}";
+    const resumable = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(resumable.is_error);
+    try expectContains(resumable.text, "Resume this task with the task tool using resume: \"t-1\"");
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\",\"resumable\":false}";
+    const explicit_false = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(explicit_false.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, explicit_false.text, "Resume this task") == null);
+
+    fake.body = "{\"text\":\"failed\",\"is-error\":true,\"task-id\":\"t-1\"}";
+    const missing_flag = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(missing_flag.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, missing_flag.text, "Resume this task") == null);
+
+    fake.body = "{\"text\":\"ok\",\"is-error\":false,\"task-id\":\"t-1\",\"resumable\":true}";
+    const success = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(!success.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, success.text, "Resume this task") == null);
+}
+
+test "task tool without host bridge reports unavailable and task_message/stop are built-in allows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reg = try Registry.init(arena, std.testing.io, .{ .audience = Audience.main });
+    defer reg.deinit();
+    const outcome = try reg.execute(arena, std.testing.io, testCall("task", "{\"description\":\"d\",\"prompt\":\"p\"}"));
+    try std.testing.expect(outcome.is_error);
+    try expectContains(outcome.text, "subagents are not available in this session");
+    const msg_scopes = try permissions.normalizeCallScopes(arena, "task_message", &.{});
+    try std.testing.expect(reg.permissions.check("task_message", msg_scopes) == .allowed);
+    const task_scopes = try permissions.normalizeCallScopes(arena, "task", &.{});
+    try std.testing.expect(reg.permissions.check("task", task_scopes) == .needs_prompt);
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| {
+        return true;
+    } else |_| {
+        return false;
+    }
+}
+
+test "host run kills the process group on cancellation and timeout" {
+    if (!is_posix_group) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempPath(arena, &tmp);
+    const io = std.testing.io;
+
+    // Cancel: nested shell would touch the file after 0.3s unless the group dies.
+    const cancelled_path = try std.fs.path.join(arena, &.{ root, "cancelled.txt" });
+    const cancel_cmd = try std.fmt.allocPrint(arena, "sh -c 'sleep 0.3; touch {s}'; echo done", .{cancelled_path});
+    var cancelled_flag = std.atomic.Value(bool).init(false);
+    const CancelCtx = struct {
+        flag: *std.atomic.Value(bool),
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.flag.load(.acquire);
+        }
+    };
+    var cancel_ctx = CancelCtx{ .flag = &cancelled_flag };
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+    reg.setCancelToken(.{ .ctx = &cancel_ctx, .is_cancelled = CancelCtx.cancelled });
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, cmd: []const u8, out: *?ToolOutcome) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("bash", cmd)) catch null;
+        }
+    };
+    const cancel_json = try std.fmt.allocPrint(arena, "{{\"command\":\"{s}\"}}", .{cancel_cmd});
+    var cancel_outcome: ?ToolOutcome = null;
+    const cancel_thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg, arena, cancel_json, &cancel_outcome });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    cancelled_flag.store(true, .release);
+    cancel_thread.join();
+    cancelled_flag.store(false, .release);
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .awake) catch {};
+    try std.testing.expect(!fileExists(io, cancelled_path));
+
+    // Timeout through a user tool with a short :timeout.
+    const timeout_path = try std.fs.path.join(arena, &.{ root, "timeout.txt" });
+    const source = try std.fmt.allocPrint(arena,
+        \\(haha/register-tool
+        \\  {{:name "tmo"
+        \\   :description "Timeout probe"
+        \\   :schema {{:type "object"}}
+        \\   :handler (fn [input]
+        \\     (def res (haha/run "sh -c 'sleep 0.3; touch {s}'; echo done" {{:timeout 0.05}}))
+        \\     {{:text (haha/json/encode res) :output "out"}})}})
+        \\
+    , .{timeout_path});
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("timeout probe source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const tmo = try reg.execute(arena, io, testCall("tmo", "{}"));
+    try expectContains(tmo.text, "\"timed-out\":true");
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .awake) catch {};
+    try std.testing.expect(!fileExists(io, timeout_path));
+}
+
+test "host run keeps checking timeout and cancel after output pipes close" {
+    if (!is_posix_group) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    // Timeout after stdout/stderr close immediately.
+    var reg = try Registry.init(arena, io, .{});
+    defer reg.deinit();
+    const source =
+        \\(haha/register-tool
+        \\  {:name "closed-pipes-timeout"
+        \\   :description "Timeout after pipes close"
+        \\   :schema {:type "object"}
+        \\   :handler (fn [input]
+        \\     (def res (haha/run "exec 1>&- 2>&-; sleep 2" {:timeout 0.05}))
+        \\     {:text (haha/json/encode res) :output "out"})})
+        \\
+    ;
+    switch (evalInline(&reg, source)) {
+        .ok => {},
+        .err => |message| {
+            std.debug.print("closed-pipes-timeout source error: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const start_t = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const tmo = try reg.execute(arena, io, testCall("closed-pipes-timeout", "{}"));
+    const end_t = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectContains(tmo.text, "\"timed-out\":true");
+    try std.testing.expect(end_t - start_t < 1_000_000_000);
+
+    // Cancel after stdout/stderr close immediately.
+    var cancelled_flag = std.atomic.Value(bool).init(false);
+    const CancelCtx = struct {
+        flag: *std.atomic.Value(bool),
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.flag.load(.acquire);
+        }
+    };
+    var cancel_ctx = CancelCtx{ .flag = &cancelled_flag };
+    var reg2 = try Registry.init(arena, io, .{});
+    defer reg2.deinit();
+    reg2.setCancelToken(.{ .ctx = &cancel_ctx, .is_cancelled = CancelCtx.cancelled });
+    const Worker = struct {
+        fn run(registry: *Registry, allocator: std.mem.Allocator, out: *?ToolOutcome, elapsed: *i96, start: i96) void {
+            out.* = registry.execute(allocator, std.testing.io, testCall("bash", "{\"command\":\"exec 1>&- 2>&-; sleep 2\"}")) catch null;
+            elapsed.* = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - start;
+        }
+    };
+    var cancel_outcome: ?ToolOutcome = null;
+    var elapsed: i96 = 0;
+    const start_c = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &reg2, arena, &cancel_outcome, &elapsed, start_c });
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    cancelled_flag.store(true, .release);
+    thread.join();
+    const out = cancel_outcome orelse return error.TestUnexpectedResult;
+    try std.testing.expect(out.is_error);
+    try expectContains(out.text, "Cancelled");
+    try std.testing.expect(elapsed < 1_000_000_000);
 }

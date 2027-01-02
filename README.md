@@ -52,12 +52,13 @@ haha --help | -h
 - `/compact` — compact the conversation history now, replacing older history with a model-written summary; works in line mode and the TUI
 - `/yolo` — toggle yolo mode: prompt-based permission checks are skipped, but deny rules still apply and `allow always` rules can still be saved
 - `/permissions` — show the active permission policy: default effect, yolo state, built-in/config/session rules, and any `permissions.toml` faults
+- `/tasks` — in the TUI open the task picker (saved checkpoints included); in line mode print a snapshot of running, queued, finished, and saved sub-agent tasks
 - `/plan` — toggle build/plan mode; entering plan mode allocates a unique plan file under `<state-dir>/plans/` and prints `plan mode on (<path>)` in line mode (TUI toggles also show the `plan ·` hint prefix)
 - `/exit`, `/quit` — leave the chat loop
 
 ### Agent tool loop
 
-The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash`, `skill`, `todo_write`, and `plan_write` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
+The tool loop is always active; there is no `--agent` flag. Every request carries a concise system prompt and the registered OpenAI-compatible function tools: the embedded `bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, and `task_stop` tools plus any user tools loaded from the global configuration directory. The model can call tools, see their results, and continue until it answers without tool calls. There is no default step limit; pass `--max-steps N` to cap model calls per turn. An endpoint that rejects `tools` surfaces its normal provider error.
 
 `bash` is implemented as an embedded Janet tool (`src/tool_engine/tools/bash.janet`). Commands run via `/bin/sh -c` in the current working directory with a fixed 120-second timeout. stdout and stderr are combined and capped at 16 KiB, keeping the beginning and end around an omission marker. Non-zero exits, signals, timeouts, spawn failures, malformed calls, and unknown tool names become error tool results, and the loop continues so the model can recover. If `--max-steps` is reached, haha finishes the last allowed tool calls, stops the turn without an error, keeps the conversation history so the next message can continue, and reports `agent stopped after N steps (max-steps limit)`.
 
@@ -79,7 +80,7 @@ Provider errors are shown in the transcript in the TUI or printed to stderr in l
 
 ## Janet tools
 
-Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`, `todo_write`, `plan_write`), followed by user tools from the global configuration directory:
+Tools are defined in Janet and evaluated by an embedded Janet runtime. Embedded tools are loaded first in a fixed order (`bash`, `skill`, `todo_write`, `plan_write`, `task`, `task_message`, `task_stop`), followed by user tools from the global configuration directory:
 
 - `<config-dir>/tools/*.janet`, where `<config-dir>` follows the XDG config rules below (`$XDG_CONFIG_HOME/haha` or `~/.config/haha`).
 - Only top-level regular `*.janet` files are read, sorted lexicographically. A missing `tools` directory is fine; files larger than 1 MiB are rejected.
@@ -112,6 +113,7 @@ User tools execute in-process with the full privileges of the user running `haha
 | `:handler` | Required function `(fn [input] ...)`, called synchronously with the parsed arguments. |
 | `:header` | Optional function `(fn [input] summary-string)` that produces the call header summary used in line mode and the TUI. Returning `nil` falls back to the raw argument summary. |
 | `:scope` | Optional function `(fn [input] ...)` that reports the permission scope of a call, used to match `permissions.toml` rules and to label the approval prompt. It returns a single scope string (or keyword/symbol), an array or tuple of scope strings, or `nil` to treat the call as a whole-tool call. The embedded `bash` tool returns `(get input :command)` so shell commands are scoped and split into segments; tools without `:scope` are always whole-tool calls. A scope function that raises or returns anything else forces an approval prompt. |
+| `:audiences` | Optional tool audience restriction: `"main"`, `"research_sub"`, `"general_sub"`, `"sub"` (both sub-agent audiences), `"model"` (default, all model audiences), `"all"`, or an array of names. Tools hidden from the active audience are neither advertised nor callable by name. |
 | `:kind` | Optional tool kind string; defaults to `"function"`. |
 | `:timeout` | Optional positive timeout in seconds, exposed to handlers through `haha/context`. |
 | `:examples` | Optional metadata stored with the tool. |
@@ -133,7 +135,7 @@ Tools can register additional system prompt text:
 (haha/register-prompt-hint {:slot "system" :content "Always explain failing commands."})
 ```
 
-Hints are appended to the session system prompt in registration order. Supported slots are `tool_usage` (the default for a bare string) and `system`; other slots are ignored. Each hint is capped at 4 KiB and all registered hints at 16 KiB.
+Hints are appended to the session system prompt in registration order. Supported slots are `tool_usage` (the default for a bare string) and `system`; other slots are ignored. Prompt hints also accept an optional `:audiences` field (same values as tools, default `"model"`) and are filtered by the active audience, so main-only hints do not leak into sub-agent prompts. Each hint is capped at 4 KiB and all registered hints at 16 KiB.
 
 ### Host API
 
@@ -148,18 +150,47 @@ Host functions are exposed as `haha/...` globals:
 - `haha/todo/update` takes the tool input object (`{:todos [...]}`), validates and stores the todo list, and returns `{:text summary :output body}` (or raises an error describing invalid input); the embedded `todo_write` tool wraps it.
 - `haha/plan/write` takes the complete plan content string and writes it to the active plan file while plan mode is active (creating parent directories), raising an error in build mode; the embedded `plan_write` tool wraps it.
 - In plan mode, `haha/fs/write-file` and `haha/fs/append-file` only allow the active plan path (canonical comparison resolving `..` and symlinks), `haha/fs/mkdir`/`remove`/`rename` are blocked with `write restricted to plan file in plan mode`, and read/stat/list/exists remain unrestricted.
+- `haha/subagent/options` returns the effective `[subagents]` options used by the embedded `task` tool to build its schema conditionally (`:allow-background`, `:allow-model`, `:allow-model-tier`, `:default-tier`, `:live`, `:live-lines`, `:max-concurrent`).
+- `haha/subagent/run`, `haha/subagent/message`, and `haha/subagent/stop` bridge to the per-chat task manager for spawning/resuming, steering, and cancelling sub-agents.
 - `haha/register-tool`, `haha/register-prompt-hint`, and `haha/context`.
 
 For safety, `os/exit` is disabled inside tools so a tool cannot terminate `haha`, and `os/execute`, `os/shell`, and `os/spawn` are disabled in favor of `haha/run` (which provides timeout and working-directory control).
 
 ### Limitations
 
-- Tool handlers run synchronously in the agent loop; async/background execution and streaming tool progress are not supported. Leaving the chat UI interrupts a running Janet handler; `haha/run` enforces command timeouts.
+- Tool handlers run synchronously in the agent loop except for the `task` sub-agent tool (`background` mode); generic background bash/batch/workflows and streaming tool progress are not supported. Live sub-agent rows are compact summaries appended to the parent transcript tail (per-task headers are followed by at most `live_lines` activity rows) rather than full streaming task transcripts, which remain in the task tabs. Leaving the chat UI interrupts a running Janet handler; `haha/run` enforces command timeouts and cooperative cancellation kills the command's process group on POSIX (Linux/macOS); on Windows only the direct child process is killed. Each sub-agent has its own Janet runtime on its own thread; leaving the chat stops all tasks.
+- Sub-agents run in the same workspace with the same permissions. The research sub-agent audience excludes mutating control tools (`plan_write`, `task*`) but keeps `bash` because `bash` is haha's only file/search tool: a research sub-agent can still run shell commands and is not a hard read-only sandbox. In plan mode sub-agent tools are unavailable. Task checkpoints are scoped to a persistent per-workspace chat id derived from the working directory, so restarts in the same workspace keep listing and resuming its checkpoints; concurrent chats launched in the same workspace share checkpoint files, but each chat has its own task manager, so live tasks are not shared or controllable across chats. Checkpoints from dead workspaces are cleaned up according to `keep_days`.
 - Only the global config tools directory is loaded; project-local tools are not discovered.
 - Project-level permission rules, project trust, deny-with-guidance, a permissions picker, and per-host-API capability permissions are future work. User tools and host APIs currently share the process privileges of the user running `haha`; the permission prompt only gates whether a registered tool call runs.
 - Rich interactive tool buffers, click hooks, and persisted-session restore callbacks are not implemented; tool blocks remain text-based with a header hook and result annotation.
 - There are no runtime plugin slot hooks for skills (catalog/render/select); skill policies are replaceable in Zig, not at runtime from user tools, and no builtin skill content is bundled yet.
 
+
+## Sub-agents and background tasks
+
+The embedded `task` tool spawns sub-agents with their own conversation history and tool registry. It accepts `description`, `prompt`, `subagent_type` (`research`, the default, or `general`), optional `output_schema`, and — when enabled — `model_tier` (`strong`/`medium`/`weak`), exact `model`, and `background`. New tasks require a non-empty description and prompt; `resume` takes a saved task id with only `prompt`, `description`, and `background` allowed alongside it.
+
+- **Audiences:** parent tools and prompt hints use the `main` audience; research and general sub-agents use their own audiences. `plan_write`, `task`, `task_message`, and `task_stop` are main-only; `bash`, `skill`, `todo_write`, and user tools default to all model audiences. Sub-agents get a dedicated system prompt for their role plus the loaded instruction files and audience-filtered prompt hints.
+- **Structured output:** with `output_schema` (a JSON-Schema object root), a session-local `structured_output` tool is injected; its arguments are validated by a built-in JSON-Schema subset validator. Invalid calls return bounded inline errors (at most three lines), and the sub-agent gets up to two nudges before failing with `subagent finished without calling structured_output`. Valid output is returned as the validated JSON string.
+- **Lifecycle:** foreground `task` calls block the parent tool until the sub-agent finishes and return its result and stats. Background calls (or a foreground task moved with `Ctrl+B`) return a receipt immediately and deliver the finished/failed result to the chat as a message (injected into an active turn after the current tool round, or starting a new turn when idle). `task_message` queues steering messages (`interrupt` stops the current stream/tool call and delivers the message immediately); `task_stop` requests cancellation. Results end with a `Stats: N turns, M tool calls, K failed tool calls` line.
+- **Checkpoints and resume:** conversation checkpoints are saved atomically after each round under `<state-dir>/tasks/<workspace-chat-id>/<task-id>.json` (the chat id is derived persistently from the workspace working directory, so restarts keep listing and resuming them; concurrent chats in the same workspace share checkpoint files, though live task state and controls are per chat) and include history, stats, model/type, schema, and structured value. Success and intentional stop remove the checkpoint; failures, interruptions, cancellations, and manager shutdown (process exit or failure-driven teardown, which is not a user stop and delivers a failed completion) preserve it for `resume`. `[subagents] keep_days` expires old checkpoints (default 7 days; `-1` keeps them forever). Resume is scoped to the same workspace chat id and owner, claims the id in-process, and rejects running or unknown tasks with clear errors.
+- **Line mode:** foreground tasks run as normal tool calls; background results are drained between input lines and after input ends (running a new turn for each result); `/tasks` prints a snapshot; permission prompts stay unattended and are denied unless allowed by a rule or yolo.
+- **Live rows:** with `live = true` (the default), the parent transcript tail shows a live region for each running or queued task: a `task> <id> <description> · <status>` header plus up to `live_lines` (default 3, clamped to 1..12) most recent activity rows summarized like the task tab (`tool> name summary`, `tool!> ...` on error, `assistant> ...`, `thinking> ...`, `· notice`). The rows update as task events arrive and disappear when the task finishes; `live = false` disables them. Live rows are not focusable blocks.
+- **Configuration:** add a `[subagents]` table to `providers.toml`:
+
+```toml
+[subagents]
+max_concurrent = 8      # concurrent running tasks, minimum 1
+keep_days = 7           # checkpoint expiry in days, -1 keeps forever
+live = true             # live sub-agent rows in the parent transcript
+live_lines = 3          # live activity rows per task, 1..12
+allow_background = true # allow background: true and Ctrl+B detach
+allow_model = false     # allow exact model: "provider/model"
+allow_model_tier = true # allow model_tier selection
+default_tier = "medium" # optional strong/medium/weak when model_tier is unset
+```
+
+Model tiers resolve `strong > medium > weak`, cap the requested tier at the parent model's tier when known from `providers.toml`, and fall back to the parent model when no tier is requested. Exact `model` selection overrides tiers and requires `allow_model = true`; unknown providers/models/tiers are clear errors.
 
 ## TUI
 
@@ -182,6 +213,13 @@ Prompt history is kept in memory only for the current run and is not written to 
 | `PageUp`/`PageDown` | Scroll the transcript; new replies follow the tail again. |
 | `Tab`/`Shift+Tab` | Cycle focus through tool and thinking blocks (the focused block header is highlighted). |
 | `Ctrl+O` | Expand/collapse the focused block, or the latest block when none is focused. |
+| `Ctrl+X` / `/tasks` | Toggle the task picker (running tasks first, saved checkpoints included). |
+| `Ctrl+B` | Move the active foreground sub-agent task to the background; shows a notice when nothing can move. |
+| `Ctrl+R` | In the task picker, toggle the running/queued-only filter. |
+| `Enter` | In the task picker, open the selected task transcript tab; in a running task tab, the prompt line queues a steering message. |
+| `Ctrl+S` | In the task picker or task tab, request cancellation of the selected task. |
+| `Ctrl+D` | In the task picker or task tab, delete a finished or saved task/checkpoint. |
+| `Esc` | In the task picker/tab, close it; otherwise clear input or cancel and leave. |
 | `y` | Permission panel: allow this call once. |
 | `s` | Permission panel: allow this call and matching calls for this session (generalized to `command *` for bash). |
 | `a` | Permission panel: always allow (saved to `permissions.toml`, or session-only if the config cannot be saved). |

@@ -35,5 +35,6 @@
   {:name "plan_write"
    :description description
    :schema schema
+   :audiences "main"
    :handler handler
    :header header})

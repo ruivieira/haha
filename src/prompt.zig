@@ -295,8 +295,8 @@ fn recallNext(s: *PromptState) !void {
     }
 }
 
-fn submit(s: *PromptState) !tui.Action {
-    if (s.locked) {
+fn submitWithLock(s: *PromptState, allow_locked: bool) !tui.Action {
+    if (s.locked and !allow_locked) {
         return .None;
     }
     const trimmed = std.mem.trim(u8, s.input.text(), " \t\r\n");
@@ -314,6 +314,16 @@ fn submit(s: *PromptState) !tui.Action {
     s.history_index = null;
     s.clearDraft();
     return .Redraw;
+}
+
+fn submit(s: *PromptState) !tui.Action {
+    return submitWithLock(s, false);
+}
+
+/// Submit the prompt even while the parent turn holds the lock (task tabs
+/// steer their own sub-agent).
+pub fn submitUnlocked(s: *PromptState) tui.Action {
+    return submitWithLock(s, true) catch .None;
 }
 
 fn cancel(s: *PromptState) tui.Action {

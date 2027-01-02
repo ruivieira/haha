@@ -4,6 +4,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("agent.zig");
     _ = @import("chat.zig");
+    _ = @import("checkpoint.zig");
     _ = @import("chat_ui.zig");
     _ = @import("config.zig");
     _ = @import("context.zig");
@@ -19,10 +20,14 @@ test {
     _ = @import("plan_ui.zig");
     _ = @import("prompt.zig");
     _ = @import("provider.zig");
+    _ = @import("schema.zig");
     _ = @import("session.zig");
+    _ = @import("subagent.zig");
     _ = @import("skills.zig");
     _ = @import("syntax.zig");
     _ = @import("template.zig");
+    _ = @import("task_ui.zig");
+    _ = @import("tasks.zig");
     _ = @import("test_support.zig");
     _ = @import("text.zig");
     _ = @import("todo.zig");
