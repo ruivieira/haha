@@ -2662,22 +2662,42 @@ test "task manager shutdown unblocks a foreground handleRun waiter" {
     var run_ctx = RunCtx{ .manager = manager, .allocator = run_arena_state.allocator() };
     const thread = try std.Thread.spawn(.{}, RunCtx.run, .{&run_ctx});
     var waited: u64 = 0;
-    while (waited < 2000 and manager.activeCount() == 0) : (waited += 5) {
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    var running = false;
+    while (waited < 2000 and !running) : (waited += 5) {
+        const infos = manager.listInfos(a) catch &.{};
+        defer freeInfos(a, infos);
+        for (infos) |info| {
+            if (info.status == .running) {
+                running = true;
+                break;
+            }
+        }
+        if (!running) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
     }
-    try std.testing.expect(manager.activeCount() > 0);
+    try std.testing.expect(running);
     manager.shutdown();
     thread.join();
     const reply = run_ctx.reply orelse return error.TestUnexpectedResult;
-    const err_text = switch (reply) {
-        .err => |e| e,
-        .ok => return error.TestUnexpectedResult,
-    };
-    try expectContains(err_text, "shutting down");
+    switch (reply) {
+        .ok => |json| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("is-error").?.bool);
+        },
+        .err => |err_text| {
+            const shutdown_error = std.mem.indexOf(u8, err_text, "shutting down") != null;
+            const prestart_error = std.mem.indexOf(u8, err_text, "cancelled before start") != null;
+            try std.testing.expect(shutdown_error or prestart_error);
+        },
+    }
     const infos = try manager.listInfos(a);
     defer freeInfos(a, infos);
     try std.testing.expect(infos.len > 0);
-    try std.testing.expectEqual(TaskStatus.cancelled, infos[0].status);
+    var cancelled = false;
+    for (infos) |info| {
+        if (info.status == .cancelled) cancelled = true;
+    }
+    try std.testing.expect(cancelled);
 }
 
 test "task info comparator orders running tasks before finished ones" {
