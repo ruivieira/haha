@@ -561,15 +561,13 @@ pub fn handleEventWithPermission(
         switch (ev) {
             .key_press => |key| {
                 if (key.matches('c', .{ .ctrl = true })) {
-                    if (quitNeedsConfirm(s)) {
-                        s.quit = false;
-                        s.quit_armed = true;
-                        s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
-                        return .Redraw;
+                    // Let gateQuit own the confirmation decision; only tear down
+                    // the prompt if this press is actually going to quit.
+                    if (!quitNeedsConfirm(s)) {
+                        if (perm) |p| p.cancel();
+                        s.clearPermission();
+                        s.quit = true;
                     }
-                    if (perm) |p| p.cancel();
-                    s.clearPermission();
-                    s.quit = true;
                     return .Quit;
                 }
                 const scroll_delta: i32 = if (key.matches(vaxis.Key.up, .{}))
@@ -1029,6 +1027,7 @@ pub fn gateQuit(s: *ui.UiState, act: tui.Action) tui.Action {
         s.onNotice("tasks are running; press Esc or Ctrl+C again to quit and stop them");
         return .Redraw;
     }
+    s.quit = true;
     return .Quit;
 }
 
@@ -2455,16 +2454,25 @@ test "chat ui permission ctrl-c gates quit while tasks are running" {
     _ = ui.onMsg(&s, .{ .PermissionRequest = .{ .tool = "bash", .scopes = &scopes } });
     try std.testing.expect(s.permissionPending());
 
-    try std.testing.expectEqual(tui.Action.Redraw, handleEventWithPermission(&s, keyEvent('c', .{ .ctrl = true }), &ch, &perm));
+    const ctrl_c = keyEvent('c', .{ .ctrl = true });
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
     try std.testing.expect(s.permissionPending());
     try std.testing.expect(!perm.isCancelled());
     try std.testing.expect(s.quit_armed);
     try std.testing.expect(!s.quit);
 
-    try std.testing.expectEqual(tui.Action.Quit, handleEventWithPermission(&s, keyEvent('c', .{ .ctrl = true }), &ch, &perm));
-    try std.testing.expect(s.quit);
+    // Answering the permission prompt keeps the task running and clears the
+    // armed confirmation; another Ctrl+C asks again before quitting.
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, keyEvent('y', .{}), &ch, &perm)));
     try std.testing.expect(!s.permissionPending());
-    try std.testing.expect(perm.isCancelled());
+    try std.testing.expectEqual(permissions.Answer.allow_once, perm.wait().?);
+    try std.testing.expect(!s.quit_armed);
+    try std.testing.expectEqual(tui.Action.Redraw, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
+    try std.testing.expect(s.quit_armed);
+    try std.testing.expect(!s.quit);
+
+    try std.testing.expectEqual(tui.Action.Quit, gateQuit(&s, handleEventWithPermission(&s, ctrl_c, &ch, &perm)));
+    try std.testing.expect(s.quit);
 }
 
 test "chat ui slash yolo and permissions use the manager" {
