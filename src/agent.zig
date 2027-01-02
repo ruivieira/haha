@@ -91,9 +91,8 @@ pub const TurnControl = struct {
 
     fn fireCancelHook(self: *TurnControl) void {
         self.mutex.lockUncancelable(self.io);
-        const hook = self.cancel_hook;
-        self.mutex.unlock(self.io);
-        if (hook) |h| {
+        defer self.mutex.unlock(self.io);
+        if (self.cancel_hook) |h| {
             if (h.call) |f| f(h.ctx);
         }
     }
