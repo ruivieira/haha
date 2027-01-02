@@ -485,7 +485,7 @@ fn applyReply(
             if (ctl.isCancelled()) return .{ .err = .Cancelled };
             if (interrupted_tools or ctl.interruptRequested()) {
                 interrupted_tools = true;
-                const synthetic = "Interrupted by a new message before this tool ran.";
+                const synthetic = INTERRUPTED_TOOL_REASON;
                 switch (appendSyntheticToolResult(allocator, history, call, synthetic)) {
                     .ok => {},
                     .err => |e| return .{ .err = e },
@@ -618,16 +618,37 @@ fn applyReply(
     return .{ .ok = .Continue };
 }
 
+const INTERRUPTED_TOOL_REASON: []const u8 = "Interrupted by a new message before this tool ran.";
+
+const PendingStreamTool = struct {
+    id: []u8,
+    name: []u8,
+};
+
 const StreamCtx = struct {
     allocator: std.mem.Allocator,
     on_event: EventCallback,
     control: ?*TurnControl = null,
     oom: bool = false,
     streamed: bool = false,
+    /// Tool calls announced by the current provider stream that have not been
+    /// handled by `applyReply` yet.
+    pending_tools: std.ArrayList(PendingStreamTool) = .empty,
 
     fn stopped(self: *const StreamCtx) bool {
         if (self.control) |ctl| return ctl.isCancelled() or ctl.interruptRequested();
         return false;
+    }
+
+    /// Drop the announced tool calls once the stream completed and handed them
+    /// to `applyReply`.
+    fn clearPending(self: *StreamCtx) void {
+        for (self.pending_tools.items) |pending| {
+            self.allocator.free(pending.id);
+            self.allocator.free(pending.name);
+        }
+        self.pending_tools.deinit(self.allocator);
+        self.pending_tools = .empty;
     }
 
     fn call(raw: ?*anyopaque, kind: provider.StreamDelta, text: []const u8) bool {
@@ -647,15 +668,27 @@ const StreamCtx = struct {
 
     fn onToolStart(raw: ?*anyopaque, id: []const u8, name: []const u8) bool {
         const self: *StreamCtx = @ptrCast(@alignCast(raw.?));
-        if (self.stopped()) return false;
         const id_copy = self.allocator.dupe(u8, id) catch {
             self.oom = true;
             return false;
         };
         const name_copy = self.allocator.dupe(u8, name) catch {
             self.oom = true;
+            self.allocator.free(id_copy);
             return false;
         };
+        // Record the announcement before the stop check: a stream abandoned
+        // mid-way still has to retire every call it announced.
+        self.pending_tools.append(self.allocator, .{
+            .id = id_copy,
+            .name = name_copy,
+        }) catch {
+            self.oom = true;
+            self.allocator.free(id_copy);
+            self.allocator.free(name_copy);
+            return false;
+        };
+        if (self.stopped()) return false;
         self.streamed = true;
         return self.on_event.call(self.on_event.ctx, .{ .ToolPending = .{
             .id = id_copy,
@@ -663,6 +696,21 @@ const StreamCtx = struct {
         } });
     }
 };
+
+/// Retire tool calls announced by a stream that is being discarded so listeners
+/// do not keep them pending forever. Emits `ToolSkipped` only; no call/result
+/// events are produced for calls that never ran.
+fn skipPendingStreamTools(stream_ctx: *StreamCtx, on_event: EventCallback) Result(void) {
+    for (stream_ctx.pending_tools.items) |pending| {
+        if (!on_event.call(on_event.ctx, .{ .ToolSkipped = .{
+            .id = pending.id,
+            .name = pending.name,
+            .reason = INTERRUPTED_TOOL_REASON,
+        } })) return .{ .err = .Cancelled };
+    }
+    stream_ctx.clearPending();
+    return .{ .ok = {} };
+}
 
 fn retryDelayMs(cfg: config.ResolvedConfig, retry_number: u32) u64 {
     if (cfg.retry_base_ms == 0 or cfg.retry_max_ms == 0) return 0;
@@ -766,6 +814,7 @@ pub fn runTurn(
         while (reply_slot == null) {
             const wire = wireMessages(allocator, history.items, system_prompt) catch return .{ .err = oomError() };
             var stream_ctx = StreamCtx{ .allocator = allocator, .on_event = on_event, .control = on_event.control };
+            defer stream_ctx.clearPending();
             const attempt = provider.streamChatWithToolsPartsHooks(
                 allocator,
                 cfg,
@@ -775,13 +824,20 @@ pub fn runTurn(
                 .{ .ctx = &stream_ctx, .call = StreamCtx.onToolStart },
             );
             switch (attempt) {
-                .ok => |reply| reply_slot = reply,
+                .ok => |reply| {
+                    stream_ctx.clearPending();
+                    reply_slot = reply;
+                },
                 .err => |err| {
                     if (stream_ctx.oom) return .{ .err = oomError() };
                     if (isStreamStopped(err)) {
                         if (on_event.control) |ctl| {
                             if (ctl.isCancelled()) return .{ .err = .Cancelled };
                             if (ctl.interruptRequested() or ctl.hasMessages()) {
+                                switch (skipPendingStreamTools(&stream_ctx, on_event)) {
+                                    .ok => {},
+                                    .err => |e| return .{ .err = e },
+                                }
                                 restart = true;
                                 continue :outer;
                             }
@@ -2695,6 +2751,96 @@ test "agent run_turn emits ToolSkipped for an interrupted sibling tool call" {
         if (std.mem.startsWith(u8, ev, "result:c2:")) c2_results += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), c2_results);
+}
+
+const SteerPendingCtx = struct {
+    allocator: std.mem.Allocator,
+    control: *TurnControl,
+    events: std.ArrayList([]const u8) = .empty,
+
+    fn push(self: *SteerPendingCtx, comptime fmt: []const u8, args: anytype) bool {
+        const text = std.fmt.allocPrint(self.allocator, fmt, args) catch return false;
+        self.events.append(self.allocator, text) catch return false;
+        return true;
+    }
+
+    fn onEvent(self: *SteerPendingCtx, ev: Event) bool {
+        switch (ev) {
+            .ToolPending => |e| {
+                if (!self.push("pending:{s}:{s}", .{ e.id, e.name })) return false;
+                if (std.mem.eql(u8, e.id, "c1")) self.control.pushMessage("steer", true) catch {};
+                return true;
+            },
+            .ToolCall => |e| return self.push("call:{s}:{s}", .{ e.id, e.name }),
+            .ToolResult => |e| return self.push("result:{s}", .{e.id}),
+            .ToolSkipped => |e| return self.push("skipped:{s}:{s}", .{ e.id, e.reason }),
+            .AssistantStart => return self.push("start", .{}),
+            .Delta => |e| return self.push("delta:{s}", .{e.text}),
+            else => return true,
+        }
+    }
+};
+
+test "agent run_turn emits ToolSkipped for tools of an interrupted stream" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = try testRegistry(arena);
+    defer registry.deinit();
+    http_client.stubReset(4);
+
+    const tool_body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"printf out\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"bash","arguments":"{\"command\":\"printf two\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const final_body =
+        \\data: {"choices":[{"delta":{"content":"Done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const bodies = [_][]const u8{ tool_body, final_body };
+    http_client.stubOnPostQueue("/v1/chat/completions", 200, &bodies);
+    const cfg = testConfig();
+    const system_prompt = "test system prompt";
+    const messages = [_]provider.Message{.{ .role = "user", .content = "run" }};
+    var control = TurnControl.init(arena, std.testing.io);
+    var ctx = SteerPendingCtx{ .allocator = arena, .control = &control };
+    var cb = callbackFor(SteerPendingCtx, &ctx);
+    cb.control = &control;
+    const outcome = try expectOk(Outcome, runTurn(
+        arena,
+        std.testing.io,
+        registry,
+        cfg,
+        system_prompt,
+        &messages,
+        context.Gauge.new(),
+        cb,
+    ));
+    // Both announced calls are retired with ToolSkipped, never executed, and
+    // the replacement stream still runs.
+    try std.testing.expectEqual(@as(usize, 5), ctx.events.items.len);
+    try std.testing.expectEqualStrings("pending:c1:bash", ctx.events.items[0]);
+    try std.testing.expectEqualStrings("skipped:c1:Interrupted by a new message before this tool ran.", ctx.events.items[1]);
+    try std.testing.expectEqualStrings("skipped:c2:Interrupted by a new message before this tool ran.", ctx.events.items[2]);
+    try std.testing.expectEqualStrings("start", ctx.events.items[3]);
+    try std.testing.expectEqualStrings("delta:Done", ctx.events.items[4]);
+    for (ctx.events.items) |ev| {
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "call:"));
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "result:"));
+        try std.testing.expect(!std.mem.startsWith(u8, ev, "pending:c2:"));
+    }
+    try std.testing.expectEqual(@as(usize, 3), outcome.messages.len);
+    try std.testing.expectEqualStrings("run", outcome.messages[0].content);
+    try std.testing.expectEqualStrings("steer", outcome.messages[1].content);
+    try std.testing.expectEqualStrings("Done", outcome.messages[2].content);
 }
 
 test "agent run_turn emits AssistantStart when steering restarts the first stream" {
