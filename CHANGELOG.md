@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Steering and background-result messages queued during a turn now either start another round or are rejected clearly once the turn closes, instead of being silently dropped when the turn finishes; compaction turns no longer expose a turn control to injection.
 - Shutting down the task manager (process exit or failure teardown) no longer marks running sub-agent tasks as intentional user stops: it cancels them, preserves their checkpoints for resume, and delivers a failed completion result.
+- Task tabs accept steering while the parent prompt is locked and keep their scrollback across new events; delayed status events no longer revive completed live rows, and `allow_background = false` blocks `Ctrl+B`/detach.
+- Hardened sub-agent state and tooling: bounded workspace checkpoint directory names, saturated `keep_days` expiry arithmetic, cancellation-safe permission registration, race-free task receipt/status snapshots, stream-read error reporting in `haha/run`, reserved `structured_output` tool name, no idle steering interrupt leakage into later Janet operations, and turn controllers that stay open across sub-agent nudge rounds.
 
 
 ## [0.0.3] - 2027-01-01
