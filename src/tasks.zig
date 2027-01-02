@@ -80,6 +80,7 @@ pub const StatusUpdate = struct {
     duration_ns: u64,
     stats: subagent.Stats,
     is_error: bool,
+    call_id: []const u8 = "",
 };
 
 pub const Completion = struct {
@@ -122,6 +123,7 @@ pub const TaskInfo = struct {
     result_text: ?[]const u8,
     is_error: bool,
     saved: bool,
+    call_id: []const u8 = "",
 
     pub fn clone(self: TaskInfo, allocator: std.mem.Allocator) !TaskInfo {
         return .{
@@ -140,6 +142,7 @@ pub const TaskInfo = struct {
             .result_text = if (self.result_text) |t| try allocator.dupe(u8, t) else null,
             .is_error = self.is_error,
             .saved = self.saved,
+            .call_id = try allocator.dupe(u8, self.call_id),
         };
     }
 };
@@ -149,6 +152,7 @@ fn freeTaskInfo(allocator: std.mem.Allocator, info: TaskInfo) void {
     allocator.free(info.description);
     allocator.free(info.subagent_type);
     allocator.free(info.model_spec);
+    allocator.free(info.call_id);
     if (info.result_text) |t| allocator.free(t);
 }
 
@@ -166,6 +170,8 @@ fn cloneTaskInfo(allocator: std.mem.Allocator, source: TaskInfo) !TaskInfo {
     errdefer allocator.free(subagent_type);
     const model_spec = try allocator.dupe(u8, source.model_spec);
     errdefer allocator.free(model_spec);
+    const call_id = try allocator.dupe(u8, source.call_id);
+    errdefer allocator.free(call_id);
     const result_text: ?[]const u8 = if (source.result_text) |t| try allocator.dupe(u8, t) else null;
     return .{
         .id = id,
@@ -183,6 +189,7 @@ fn cloneTaskInfo(allocator: std.mem.Allocator, source: TaskInfo) !TaskInfo {
         .result_text = result_text,
         .is_error = source.is_error,
         .saved = source.saved,
+        .call_id = call_id,
     };
 }
 
@@ -191,6 +198,7 @@ const Task = struct {
     input_arena: std.heap.ArenaAllocator,
     id: []const u8,
     description: []const u8,
+    call_id: []const u8 = "",
     prompt: []const u8,
     kind: subagent.Kind,
     model_spec: []const u8,
@@ -282,9 +290,9 @@ pub const TaskManager = struct {
         };
     }
 
-    fn runBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+    fn runBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8, call_id: []const u8) tool.SubagentReply {
         const self: *TaskManager = @ptrCast(@alignCast(ctx.?));
-        return self.handleRun(allocator, request_json);
+        return self.handleRunForCall(allocator, request_json, call_id);
     }
 
     fn messageBridge(ctx: ?*anyopaque, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
@@ -352,6 +360,7 @@ pub const TaskManager = struct {
         description: []u8,
         subagent_type: []u8,
         model_spec: []u8,
+        call_id: []u8,
         update: StatusUpdate,
 
         fn deinit(self: *StatusSnapshot, allocator: std.mem.Allocator) void {
@@ -359,6 +368,7 @@ pub const TaskManager = struct {
             allocator.free(self.description);
             allocator.free(self.subagent_type);
             allocator.free(self.model_spec);
+            allocator.free(self.call_id);
         }
     };
 
@@ -374,11 +384,14 @@ pub const TaskManager = struct {
         errdefer self.allocator.free(subagent_type);
         const model_spec = try self.allocator.dupe(u8, task.model_spec);
         errdefer self.allocator.free(model_spec);
+        const call_id = try self.allocator.dupe(u8, task.call_id);
+        errdefer self.allocator.free(call_id);
         return .{
             .id = id,
             .description = description,
             .subagent_type = subagent_type,
             .model_spec = model_spec,
+            .call_id = call_id,
             .update = .{
                 .id = id,
                 .description = description,
@@ -391,6 +404,7 @@ pub const TaskManager = struct {
                 .duration_ns = task.duration_ns,
                 .stats = task.stats,
                 .is_error = task.is_error,
+                .call_id = call_id,
             },
         };
     }
@@ -480,6 +494,10 @@ pub const TaskManager = struct {
     // ------------------------------------------------------------------
 
     pub fn handleRun(self: *TaskManager, allocator: std.mem.Allocator, request_json: []const u8) tool.SubagentReply {
+        return self.handleRunForCall(allocator, request_json, "");
+    }
+
+    pub fn handleRunForCall(self: *TaskManager, allocator: std.mem.Allocator, request_json: []const u8, call_id: []const u8) tool.SubagentReply {
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, request_json, .{}) catch |err| {
             return replyErr(allocator, "invalid subagent request: {s}", .{@errorName(err)});
         };
@@ -490,9 +508,9 @@ pub const TaskManager = struct {
         };
         const resume_value = fieldString(root, "resume");
         if (resume_value) |rid| {
-            return self.handleResume(allocator, root, rid);
+            return self.handleResume(allocator, root, rid, call_id);
         }
-        return self.spawnNew(allocator, root);
+        return self.spawnNew(allocator, root, call_id);
     }
 
     fn destroyUnstarted(self: *TaskManager, task: *Task) void {
@@ -502,7 +520,7 @@ pub const TaskManager = struct {
         self.allocator.destroy(task);
     }
 
-    fn spawnNew(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap) tool.SubagentReply {
+    fn spawnNew(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap, call_id: []const u8) tool.SubagentReply {
         const description_raw = fieldString(root, "description") orelse "";
         const prompt_raw = fieldString(root, "prompt") orelse "";
         if (std.mem.trim(u8, description_raw, " \t\r\n").len == 0) return replyErr(allocator, "invalid arguments for task: 'description' is required for a new task", .{});
@@ -569,6 +587,7 @@ pub const TaskManager = struct {
         }
 
         task.description = input.dupe(u8, description_raw) catch return replyErr(allocator, "out of memory", .{});
+        task.call_id = input.dupe(u8, call_id) catch return replyErr(allocator, "out of memory", .{});
         task.prompt = input.dupe(u8, prompt_raw) catch return replyErr(allocator, "out of memory", .{});
         task.model_cfg = model_cfg;
         task.model_cfg.model_spec = input.dupe(u8, model_cfg.model_spec) catch return replyErr(allocator, "out of memory", .{});
@@ -581,7 +600,7 @@ pub const TaskManager = struct {
         return self.startTask(allocator, task, false);
     }
 
-    fn handleResume(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap, raw_id: []const u8) tool.SubagentReply {
+    fn handleResume(self: *TaskManager, allocator: std.mem.Allocator, root: std.json.ObjectMap, raw_id: []const u8, call_id: []const u8) tool.SubagentReply {
         if (std.mem.trim(u8, raw_id, " \t\r\n").len == 0) {
             return replyErr(allocator, "invalid arguments for task: 'resume' must be a non-empty task id", .{});
         }
@@ -628,6 +647,7 @@ pub const TaskManager = struct {
             .err => |e| return replyErr(allocator, "{s}", .{e}),
         };
         task.id = in.dupe(u8, id_trim) catch return replyErr(allocator, "out of memory", .{});
+        task.call_id = in.dupe(u8, call_id) catch return replyErr(allocator, "out of memory", .{});
         task.description = if (fieldString(root, "description")) |d| (if (std.mem.trim(u8, d, " \t\r\n").len > 0) in.dupe(u8, d) catch return replyErr(allocator, "out of memory", .{}) else record.description) else record.description;
         task.prompt = if (fieldString(root, "prompt")) |p| in.dupe(u8, p) catch return replyErr(allocator, "out of memory", .{}) else "";
         task.kind = subagent.Kind.parse(record.subagent_type) orelse .research;
@@ -1119,6 +1139,7 @@ pub const TaskManager = struct {
                     .result_text = task.result_text,
                     .is_error = task.is_error,
                     .saved = false,
+                    .call_id = task.call_id,
                 });
                 out.append(allocator, info) catch |err| {
                     freeTaskInfo(allocator, info);
@@ -1385,6 +1406,7 @@ fn completeTaskImpl(manager: *TaskManager, task: *Task, outcome: ?*const subagen
         .duration_ns = task.duration_ns,
         .stats = task.stats,
         .is_error = task.is_error,
+        .call_id = task.call_id,
     };
     const background = task.background;
     const completion = Completion{
@@ -1668,6 +1690,9 @@ const TestSinkState = struct {
             self.allocator.free(c.description);
             self.allocator.free(c.text);
         }
+        for (self.statuses.items) |u| {
+            if (u.call_id.len > 0) self.allocator.free(u.call_id);
+        }
         self.completions.deinit(self.allocator);
         self.statuses.deinit(self.allocator);
     }
@@ -1690,9 +1715,13 @@ const TestSinkState = struct {
 
     fn onStatus(ctx: ?*anyopaque, update: StatusUpdate) void {
         const self: *TestSinkState = @ptrCast(@alignCast(ctx.?));
+        var copy = update;
+        copy.call_id = self.allocator.dupe(u8, update.call_id) catch "";
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.statuses.append(self.allocator, update) catch {};
+        self.statuses.append(self.allocator, copy) catch {
+            if (copy.call_id.len > 0) self.allocator.free(copy.call_id);
+        };
     }
 
     fn onResult(ctx: ?*anyopaque, completion: Completion) void {
@@ -1875,6 +1904,80 @@ test "task manager background task returns receipt and delivers completion" {
     // Successful tasks delete their checkpoint.
     const ckpt = try checkpoint.recordPath(a, base, "chat-1", id);
     try std.testing.expect(checkpoint.fileMtimeSeconds(std.testing.io, ckpt) == null);
+}
+
+test "task manager bridge forwards call id to status updates and task info" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const base = path_buf[0..base_len];
+    const rt = try testTasksRuntime(a, base, .{});
+    var sink_state = TestSinkState.init(std.testing.allocator, std.testing.io);
+    defer sink_state.deinit();
+    const manager = try TaskManager.init(std.testing.allocator, std.testing.io, rt, "chat-call-id", sink_state.sink());
+    defer manager.deinit();
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"linked done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    const bridge = manager.bridge();
+    const run_fn = bridge.run_fn orelse return error.TestUnexpectedResult;
+    var reply = try okReplyJson(a, run_fn(bridge.ctx, a, "{\"description\":\"linked\",\"prompt\":\"work\",\"background\":true}", "call-42"));
+    defer reply.deinit();
+    try std.testing.expect(!reply.value.object.get("is-error").?.bool);
+    const id = try a.dupe(u8, reply.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager, id, .done, 2000));
+
+    var saw_status = false;
+    sink_state.mutex.lockUncancelable(std.testing.io);
+    for (sink_state.statuses.items) |update| {
+        if (std.mem.eql(u8, update.call_id, "call-42")) saw_status = true;
+    }
+    sink_state.mutex.unlock(std.testing.io);
+    try std.testing.expect(saw_status);
+
+    const infos = try manager.listInfos(a);
+    defer freeInfos(a, infos);
+    var found_info = false;
+    for (infos) |info| {
+        if (std.mem.eql(u8, info.id, id)) {
+            found_info = true;
+            try std.testing.expectEqualStrings("call-42", info.call_id);
+            try std.testing.expectEqualStrings("linked", info.description);
+        }
+    }
+    try std.testing.expect(found_info);
+
+    http_client.stubReset(0);
+    http_client.stubOnPost("/v1/chat/completions", 200,
+        \\data: {"choices":[{"delta":{"content":"direct done"}}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    );
+    var direct = try okReplyJson(a, manager.handleRun(a, "{\"description\":\"direct\",\"prompt\":\"work\",\"background\":true}"));
+    defer direct.deinit();
+    const direct_id = try a.dupe(u8, direct.value.object.get("task-id").?.string);
+    try std.testing.expect(waitForTaskStatus(manager, direct_id, .done, 2000));
+    const direct_infos = try manager.listInfos(a);
+    defer freeInfos(a, direct_infos);
+    var found_direct = false;
+    for (direct_infos) |info| {
+        if (std.mem.eql(u8, info.id, direct_id)) {
+            found_direct = true;
+            try std.testing.expectEqual(@as(usize, 0), info.call_id.len);
+        }
+    }
+    try std.testing.expect(found_direct);
 }
 
 test "task manager foreground task returns result directly" {
